@@ -110,10 +110,20 @@ fn effective_bed_elevation(ground: f64, obstruction_top: Option<f64>) -> f64 {
     }
 }
 
+/// Fraction of a sub-segment by which obstruction tops are sampled inside its ends. An
+/// obstruction edge is a vertical face: sampling exactly on it would raise the bed of the
+/// neighbouring unobstructed sub-segment.
+const SPLIT_INSET: f64 = 1e-5;
+
 /// Parametric split points along a cross-section segment for blocked-obstruction boundaries.
+///
+/// Includes obstruction vertices and the points where an obstruction top crosses the
+/// ground line, so the effective bed is linear within every sub-segment.
 fn segment_blocked_t_splits(
     x1: f64,
+    y1: f64,
     x2: f64,
+    y2: f64,
     blocked: Option<&[BlockedObstruction]>,
 ) -> Vec<f64> {
     let mut splits = vec![0.0, 1.0];
@@ -137,6 +147,31 @@ fn segment_blocked_t_splits(
     }
     splits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+    let mut crossings = Vec::new();
+    for block in blocked.unwrap_or(&[]).iter().filter(|b| b.is_valid()) {
+        for pair in splits.windows(2) {
+            let (ta, tb) = (pair[0], pair[1]);
+            let inset = SPLIT_INSET * (tb - ta);
+            let height_above_ground = |t: f64| {
+                block
+                    .top_at(x1 + t * (x2 - x1))
+                    .map(|top| top - (y1 + t * (y2 - y1)))
+            };
+            if let (Some(ha), Some(hb)) =
+                (height_above_ground(ta + inset), height_above_ground(tb - inset))
+            {
+                if ha * hb < 0.0 {
+                    crossings.push(ta + (tb - ta) * ha / (ha - hb));
+                }
+            }
+        }
+    }
+    if !crossings.is_empty() {
+        splits.extend(crossings);
+        splits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    }
     splits
 }
 
@@ -536,7 +571,7 @@ impl CrossSection {
             let x2 = self.x[i + 1];
             let y2 = self.y[i + 1];
 
-            let splits = segment_blocked_t_splits(x1, x2, blocked);
+            let splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
             for split in splits.windows(2) {
                 let t1 = split[0];
                 let t2 = split[1];
@@ -545,8 +580,9 @@ impl CrossSection {
                 let sx2 = x1 + t2 * (x2 - x1);
                 let sy2 = y1 + t2 * (y2 - y1);
 
-                let eff_y1 = effective_bed_elevation(sy1, obstruction_top_at(sx1, blocked));
-                let eff_y2 = effective_bed_elevation(sy2, obstruction_top_at(sx2, blocked));
+                let eps = SPLIT_INSET * (sx2 - sx1);
+                let eff_y1 = effective_bed_elevation(sy1, obstruction_top_at(sx1 + eps, blocked));
+                let eff_y2 = effective_bed_elevation(sy2, obstruction_top_at(sx2 - eps, blocked));
 
                 let y_min_seg = eff_y1.min(eff_y2);
                 let y_max_seg = eff_y1.max(eff_y2);
@@ -1603,9 +1639,42 @@ mod tests {
         assert!(row_blocked.area < row_open.area);
         assert!(row_blocked.active_area < row_open.active_area);
         assert!(
-            row_open.area - row_blocked.area > 2.0,
-            "obstruction 12–18 m @ elev 2.0 should remove storage below WSEL 2.5"
+            (row_open.area - row_blocked.area - 1.0).abs() < 1e-3,
+            "obstruction 12–18 m @ elev 2.0 rises above the sloping bed only from x=16 to 18 (1.0 m²), removed {}",
+            row_open.area - row_blocked.area
         );
+    }
+
+    #[test]
+    fn blocked_obstruction_leaves_neighbouring_bed_unchanged() {
+        let block = |a: f64, b: f64, top: f64| BlockedObstruction {
+            stations: vec![a, b],
+            elevations: vec![top, top],
+        };
+        let area = |blocks: Vec<BlockedObstruction>| {
+            CrossSection {
+                station: 0.0,
+                x: vec![0.0, 0.0, 30.0, 30.0],
+                y: vec![8.0, 0.0, 0.0, 8.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                is_overbank: None,
+                coeff_contraction: None,
+                coeff_expansion: None,
+                blocked_obstructions: Some(blocks),
+                ineffective_flow_areas: None,
+                guide_banks: None,
+            }
+            .compute_properties_at_elevation(2.5)
+            .area
+        };
+        // Overtopped block mid-channel: 30×2.5 − 10×2.
+        let mid = area(vec![block(10.0, 20.0, 2.0)]);
+        assert!((mid - 55.0).abs() < 1e-3, "mid-channel block area {mid}");
+        // Fill on both sides above the water: only the 10 m opening conveys.
+        let sides = area(vec![block(0.0, 10.0, 5.0), block(20.0, 30.0, 5.0)]);
+        assert!((sides - 25.0).abs() < 1e-3, "side fill area {sides}");
     }
 
     #[test]
