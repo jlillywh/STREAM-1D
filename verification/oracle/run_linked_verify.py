@@ -429,6 +429,9 @@ def main() -> int:
 
     if scenario.mode == "steady":
         return _run_steady(scenario, args)
+    if scenario.mode == "unsteady" and not hasattr(st, "solve_unsteady"):
+        print("ERROR: this build of stream1d has no unsteady solver", file=sys.stderr)
+        return 2
     if scenario.mode == "unsteady":
         return _run_unsteady(scenario, args)
 
