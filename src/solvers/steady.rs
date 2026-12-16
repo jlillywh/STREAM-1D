@@ -448,40 +448,40 @@ pub struct SteadyInputs {
     pub bridge_deck_vent_types: Option<Vec<Vec<i32>>>,
     /// HEC-RAS BU (bridge upstream face) cross section per bridge. Overrides reach US geometry.
     #[serde(default)]
-    pub bridge_upstream_cross_sections: Option<Vec<CrossSection>>,
+    pub bridge_upstream_cross_sections: Option<Vec<Option<CrossSection>>>,
     /// HEC-RAS BD (bridge downstream face) cross section per bridge.
     #[serde(default)]
-    pub bridge_downstream_cross_sections: Option<Vec<CrossSection>>,
+    pub bridge_downstream_cross_sections: Option<Vec<Option<CrossSection>>>,
     /// Optional interior bridge cuts per bridge `[bridge][section]`, ordered US → DS.
     #[serde(default)]
     pub bridge_internal_cross_sections: Option<Vec<Vec<CrossSection>>>,
     /// Reach XS lateral `x` at bridge opening station 0 per bridge.
     #[serde(default)]
-    pub bridge_opening_reach_station_origins: Option<Vec<f64>>,
+    pub bridge_opening_reach_station_origins: Option<Vec<Option<f64>>>,
     /// Opening ↔ reach anchor mode per bridge: 0 = BU left `x`, 1 = reach river station, 2 = explicit lateral `x`.
     #[serde(default)]
     pub bridge_opening_anchor_modes: Option<Vec<i32>>,
     /// Longitudinal reach river station (user units) for anchor mode 1 per bridge.
     #[serde(default)]
-    pub bridge_opening_anchor_reach_stations: Option<Vec<f64>>,
+    pub bridge_opening_anchor_reach_stations: Option<Vec<Option<f64>>>,
     /// Explicit approach (upstream) cross section per bridge — HEC-RAS section 4 equivalent.
     #[serde(default)]
-    pub bridge_approach_cross_sections: Option<Vec<crate::geometry::CrossSection>>,
+    pub bridge_approach_cross_sections: Option<Vec<Option<crate::geometry::CrossSection>>>,
     /// Explicit departure (downstream exit) cross section per bridge.
     #[serde(default)]
-    pub bridge_departure_cross_sections: Option<Vec<crate::geometry::CrossSection>>,
+    pub bridge_departure_cross_sections: Option<Vec<Option<crate::geometry::CrossSection>>>,
     /// Reach river station of approach cut when `bridge_approach_cross_sections` is omitted.
     #[serde(default)]
-    pub bridge_approach_reach_stations: Option<Vec<f64>>,
+    pub bridge_approach_reach_stations: Option<Vec<Option<f64>>>,
     /// Reach river station of departure cut when `bridge_departure_cross_sections` is omitted.
     #[serde(default)]
-    pub bridge_departure_reach_stations: Option<Vec<f64>>,
+    pub bridge_departure_reach_stations: Option<Vec<Option<f64>>>,
     /// Guide banks on approach cut (reach lateral `x`); used when not on `CrossSection.guide_banks`.
     #[serde(default)]
-    pub bridge_approach_guide_banks: Option<Vec<crate::geometry::GuideBanks>>,
+    pub bridge_approach_guide_banks: Option<Vec<Option<crate::geometry::GuideBanks>>>,
     /// Guide banks on departure cut (reach lateral `x`).
     #[serde(default)]
-    pub bridge_departure_guide_banks: Option<Vec<crate::geometry::GuideBanks>>,
+    pub bridge_departure_guide_banks: Option<Vec<Option<crate::geometry::GuideBanks>>>,
     /// Unified roadway embankment per bridge (API v26). Composes deck, abutment, ineffective, blocked.
     #[serde(default)]
     pub bridge_roadway_embankments:
@@ -2379,7 +2379,14 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                             0.0
                         };
 
-                        let mut wsel_up_user = tw_wsel_user;
+                        // The water just upstream is not below critical depth. A steep culvert's tailwater can
+                        // be lower than the upstream bed, where the velocity head has no meaning.
+                        let lowest_up_user = if raw_units == UnitSystem::USCustomary {
+                            critical_wsels[i] / FT_TO_M
+                        } else {
+                            critical_wsels[i]
+                        };
+                        let mut wsel_up_user = tw_wsel_user.max(lowest_up_user);
                         let mut culvert_result = crate::solvers::culvert::CulvertSolveResult {
                             wsel: tw_wsel_user,
                             control_type: String::new(),
@@ -2489,7 +2496,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                                     tapered_throat_scale_number,
                                 },
                             );
-                            wsel_up_user = culvert_result.wsel;
+                            wsel_up_user = culvert_result.wsel.max(lowest_up_user);
                         }
 
                         if let Some(ref mut controls) = sub_culvert_control_types {
@@ -2788,7 +2795,14 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         }
 
                         let table_up = &densified_tables[i];
-                        let mut low = tw_wsel_user;
+                        // The water just upstream is not below critical depth. A steep culvert's tailwater can
+                        // be lower than the upstream bed, where the velocity head has no meaning.
+                        let lowest_up_user = if raw_units == UnitSystem::USCustomary {
+                            critical_wsels[i] / FT_TO_M
+                        } else {
+                            critical_wsels[i]
+                        };
+                        let mut low = tw_wsel_user.max(lowest_up_user);
                         let mut high = tw_wsel_user
                             + if raw_units == UnitSystem::USCustomary {
                                 200.0
@@ -5454,7 +5468,7 @@ mod tests {
             bridge_high_chords: Some(vec![7.0]),
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
-            bridge_opening_reach_station_origins: Some(vec![0.0]),
+            bridge_opening_reach_station_origins: Some(vec![Some(0.0)]),
             bridge_ineffective_left_stations_upstream: Some(vec![vec![5.0]]),
             bridge_ineffective_left_elevations_upstream: Some(vec![vec![3.0]]),
             bridge_ineffective_left_stations_downstream: Some(vec![vec![6.0]]),
@@ -5615,6 +5629,39 @@ mod tests {
         let wsel_inlet = result.culvert_wsel_inlet.expect("culvert_wsel_inlet");
         assert!((wsel_inlet[0] - hw_wsel).abs() < 0.05);
         assert!(result.culvert_barrel_velocities.expect("vel")[0] > 0.0);
+    }
+
+    #[test]
+    fn test_steep_culvert_headwater_is_above_the_upstream_bed() {
+        let section = |station: f64, bed: f64| CrossSection {
+            station,
+            x: vec![0.0, 12.0, 22.0, 34.0],
+            y: vec![bed + 6.0, bed, bed, bed + 6.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.025],
+            unit_system: UnitSystem::USCustomary,
+            ..Default::default()
+        };
+        // The tailwater (about 13.6) is below the upstream bed (17.5).
+        for (barrels, spans) in [(1, None), (3, None), (3, Some(vec![vec![8.0, 8.0, 5.0]]))] {
+            let inputs = SteadyInputs {
+                cross_sections: vec![section(400.0, 20.0), section(300.0, 17.5), section(200.0, 12.5), section(0.0, 10.0)],
+                flow_rate: 35.0,
+                regime: 0,
+                downstream_wsel: Some(12.0),
+                culvert_stations: Some(vec![250.0]),
+                culvert_shape_types: Some(vec![1]),
+                culvert_spans: Some(vec![8.0]),
+                culvert_rises: Some(vec![6.0]),
+                culvert_lengths: Some(vec![100.0]),
+                culvert_barrels: Some(vec![barrels]),
+                culvert_barrel_spans: spans,
+                ..Default::default()
+            };
+            let result = solve_steady(&inputs);
+            let critical = result.critical_wsel[1];
+            assert!(result.wsel[1] >= critical - 1e-3 && result.wsel[1] < 19.5, "{barrels} barrels: {} (critical {critical})", result.wsel[1]);
+        }
     }
 
     #[test]
@@ -6294,8 +6341,8 @@ mod tests {
             bridge_high_chords: Some(vec![7.0]),
             bridge_pier_widths: Some(vec![0.5]),
             bridge_num_piers: Some(vec![2]),
-            bridge_upstream_cross_sections: Some(vec![bu]),
-            bridge_downstream_cross_sections: Some(vec![bd]),
+            bridge_upstream_cross_sections: Some(vec![Some(bu)]),
+            bridge_downstream_cross_sections: Some(vec![Some(bd)]),
             ..Default::default()
         };
         let result = solve_steady(&inputs);
@@ -6916,7 +6963,7 @@ mod tests {
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
             bridge_opening_anchor_modes: Some(vec![1]),
-            bridge_opening_anchor_reach_stations: Some(vec![50.0]),
+            bridge_opening_anchor_reach_stations: Some(vec![Some(50.0)]),
             ..Default::default()
         });
         assert_eq!(result.wsel.len(), 3);
@@ -7044,13 +7091,13 @@ mod tests {
         use crate::geometry::{GuideBankPolyline, GuideBanks};
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_approach_guide_banks: Some(vec![GuideBanks {
+            bridge_approach_guide_banks: Some(vec![Some(GuideBanks {
                 left_polylines: vec![GuideBankPolyline {
                     stations: vec![0.0, 0.0],
                     elevations: vec![1.0, 2.0],
                 }],
                 ..Default::default()
-            }]),
+            })]),
             ..Default::default()
         };
         let warnings = crate::solvers::validate_steady_inputs(&inputs).warnings;

@@ -75,11 +75,11 @@ fn skew_offset_inputs(
     inputs.bridge_deck_stations = Some(vec![vec![0.0, OPENING_WIDTH_M]]);
     inputs.bridge_deck_low_elevations = Some(vec![vec![5.0, 5.0]]);
     inputs.bridge_deck_high_elevations = Some(vec![vec![7.0, 7.0]]);
-    inputs.bridge_opening_reach_station_origins = opening_origin.map(|o| vec![o]);
+    inputs.bridge_opening_reach_station_origins = opening_origin.map(|o| vec![Some(o)]);
     inputs.bridge_skew_angles = Some(vec![skew_deg]);
     inputs.bridge_pier_stations = pier_opening_stations.map(|v| vec![v]);
-    inputs.bridge_upstream_cross_sections = Some(vec![bu_face(52.0, 0.05)]);
-    inputs.bridge_downstream_cross_sections = Some(vec![bd_face(48.0, 0.0)]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(bu_face(52.0, 0.05))]);
+    inputs.bridge_downstream_cross_sections = Some(vec![Some(bd_face(48.0, 0.0))]);
     inputs
 }
 
@@ -250,9 +250,9 @@ fn skew_offset_validation_passes_when_opening_inside_parent_bu() {
     inputs.bridge_deck_stations = Some(vec![vec![20.0, 35.0]]);
     inputs.bridge_deck_low_elevations = Some(vec![vec![5.0, 5.0]]);
     inputs.bridge_deck_high_elevations = Some(vec![vec![7.0, 7.0]]);
-    inputs.bridge_opening_reach_station_origins = Some(vec![ORIGIN_OFFSET_M]);
+    inputs.bridge_opening_reach_station_origins = Some(vec![Some(ORIGIN_OFFSET_M)]);
     inputs.bridge_skew_angles = Some(vec![SKEW_DEG]);
-    inputs.bridge_upstream_cross_sections = Some(vec![bu_face(52.0, 0.05)]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(bu_face(52.0, 0.05))]);
     let result = validate_steady_inputs(&inputs);
     assert!(
         result.warnings.is_empty(),

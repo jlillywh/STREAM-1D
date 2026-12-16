@@ -646,12 +646,14 @@ pub fn interior_from_steady(
             .bridge_upstream_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         bd: inputs
             .bridge_downstream_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         internal: inputs
             .bridge_internal_cross_sections
             .as_ref()
@@ -662,7 +664,8 @@ pub fn interior_from_steady(
             .bridge_opening_reach_station_origins
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         opening_anchor_mode: inputs
             .bridge_opening_anchor_modes
             .as_ref()
@@ -673,37 +676,44 @@ pub fn interior_from_steady(
             .bridge_opening_anchor_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         approach: inputs
             .bridge_approach_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         departure: inputs
             .bridge_departure_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         approach_reach_station: inputs
             .bridge_approach_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         departure_reach_station: inputs
             .bridge_departure_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         approach_guide_banks: inputs
             .bridge_approach_guide_banks
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         departure_guide_banks: inputs
             .bridge_departure_guide_banks
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
     }
 }
 
@@ -1909,14 +1919,14 @@ mod tests {
         use crate::solvers::steady::SteadyInputs;
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_approach_guide_banks: Some(vec![GuideBanks {
+            bridge_approach_guide_banks: Some(vec![Some(GuideBanks {
                 left_toe: Some(GuideBankToe {
                     station: 12.0,
                     elevation: 0.0,
                 }),
                 ..Default::default()
-            }]),
-            bridge_departure_reach_stations: Some(vec![40.0]),
+            })]),
+            bridge_departure_reach_stations: Some(vec![Some(40.0)]),
             ..Default::default()
         };
         let interior = interior_from_steady(&inputs, 0);
@@ -2202,7 +2212,7 @@ mod tests {
             bridge_lengths: Some(vec![10.0]),
             bridge_ineffective_left_stations_upstream: Some(vec![vec![5.0]]),
             bridge_ineffective_left_elevations_upstream: Some(vec![vec![3.0]]),
-            bridge_opening_reach_station_origins: Some(vec![0.0]),
+            bridge_opening_reach_station_origins: Some(vec![Some(0.0)]),
             densify_reach_modifier_policy: Some(1),
             ..Default::default()
         };

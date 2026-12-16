@@ -292,32 +292,32 @@ export interface BridgeArrays {
   bridge_pier_nosing_lengths?: number[][];
   bridge_pier_nosing_widths?: number[][];
   /** HEC-RAS BU (bridge upstream face) cross section per bridge. */
-  bridge_upstream_cross_sections?: CrossSection[];
+  bridge_upstream_cross_sections?: (CrossSection | null)[];
   /** HEC-RAS BD (bridge downstream face) cross section per bridge. */
-  bridge_downstream_cross_sections?: CrossSection[];
+  bridge_downstream_cross_sections?: (CrossSection | null)[];
   /** Optional interior bridge cuts per bridge `[bridge][section]`, US → DS. */
   bridge_internal_cross_sections?: CrossSection[][];
   /** Reach XS lateral `x` at bridge opening station 0 per bridge (explicit anchor). */
-  bridge_opening_reach_station_origins?: number[];
+  bridge_opening_reach_station_origins?: (number | null)[];
   /**
    * Opening ↔ reach anchor mode per bridge: 0 = BU left `min(x)`, 1 = reach river station,
    * 2 = explicit lateral `x` (requires `bridge_opening_reach_station_origins`).
    */
   bridge_opening_anchor_modes?: number[];
   /** Longitudinal reach river station (user units) for anchor mode 1 per bridge. */
-  bridge_opening_anchor_reach_stations?: number[];
+  bridge_opening_anchor_reach_stations?: (number | null)[];
   /** Explicit approach (upstream) cross section per bridge — HEC-RAS section 4 equivalent. */
-  bridge_approach_cross_sections?: CrossSection[];
+  bridge_approach_cross_sections?: (CrossSection | null)[];
   /** Explicit departure (exit) cross section per bridge. */
-  bridge_departure_cross_sections?: CrossSection[];
+  bridge_departure_cross_sections?: (CrossSection | null)[];
   /** Reach river station of approach cut when explicit section omitted. */
-  bridge_approach_reach_stations?: number[];
+  bridge_approach_reach_stations?: (number | null)[];
   /** Reach river station of departure cut when explicit section omitted. */
-  bridge_departure_reach_stations?: number[];
+  bridge_departure_reach_stations?: (number | null)[];
   /** Guide banks on approach cut when not on `CrossSection.guide_banks`. */
-  bridge_approach_guide_banks?: GuideBanks[];
+  bridge_approach_guide_banks?: (GuideBanks | null)[];
   /** Guide banks on departure cut when not on `CrossSection.guide_banks`. */
-  bridge_departure_guide_banks?: GuideBanks[];
+  bridge_departure_guide_banks?: (GuideBanks | null)[];
   /**
    * Unified roadway embankment per bridge (API v26). Composes deck, abutment, ineffective,
    * and embankment blocked tops from grade profiles. See `equations.md` §G2.

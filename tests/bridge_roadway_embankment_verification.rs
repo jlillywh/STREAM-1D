@@ -96,9 +96,9 @@ fn base_bridge_steady_inputs(
     inputs.bridge_low_chords = Some(vec![5.0]);
     inputs.bridge_high_chords = Some(vec![6.5]);
     inputs.bridge_low_flow_methods = Some(vec![3]);
-    inputs.bridge_opening_reach_station_origins = Some(vec![10.0]);
-    inputs.bridge_upstream_cross_sections = Some(vec![bu]);
-    inputs.bridge_downstream_cross_sections = Some(vec![bd]);
+    inputs.bridge_opening_reach_station_origins = Some(vec![Some(10.0)]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(bu)]);
+    inputs.bridge_downstream_cross_sections = Some(vec![Some(bd)]);
     inputs.bridge_roadway_embankments = embankment.map(|e| vec![Some(e)]);
     inputs
 }
@@ -117,8 +117,8 @@ fn decomposed_parity_steady_inputs(
         Some(embankment),
     ));
     manual.bridge_roadway_embankments = None;
-    manual.bridge_upstream_cross_sections = Some(vec![bu]);
-    manual.bridge_downstream_cross_sections = Some(vec![bd]);
+    manual.bridge_upstream_cross_sections = Some(vec![Some(bu)]);
+    manual.bridge_downstream_cross_sections = Some(vec![Some(bd)]);
     manual
 }
 
@@ -133,6 +133,8 @@ fn explicit_bu_has_no_manual_blocked_before_compose() {
     );
     assert!(
         inputs.bridge_upstream_cross_sections.as_ref().unwrap()[0]
+            .as_ref()
+            .unwrap()
             .blocked_obstructions
             .is_none()
     );
@@ -252,7 +254,7 @@ fn interpolated_bu_gets_embankment_fill_without_manual_polylines() {
     open.bridge_low_chords = Some(vec![5.0]);
     open.bridge_high_chords = Some(vec![6.5]);
     open.bridge_low_flow_methods = Some(vec![3]);
-    open.bridge_opening_reach_station_origins = Some(vec![10.0]);
+    open.bridge_opening_reach_station_origins = Some(vec![Some(10.0)]);
     let mut filled = open.clone();
     filled.bridge_roadway_embankments = Some(vec![Some(typical_roadway_embankment())]);
 

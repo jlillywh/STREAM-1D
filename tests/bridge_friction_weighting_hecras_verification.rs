@@ -69,10 +69,10 @@ fn steady_inputs(case: &BenchmarkCase, friction_weighting: Option<Vec<i32>>) -> 
     inputs.bridge_low_flow_methods = Some(vec![3]);
     inputs.coeff_contraction = Some(0.0);
     inputs.coeff_expansion = Some(0.0);
-    inputs.bridge_upstream_cross_sections = Some(vec![bu]);
-    inputs.bridge_downstream_cross_sections = Some(vec![bd]);
-    inputs.bridge_approach_cross_sections = Some(vec![approach]);
-    inputs.bridge_departure_cross_sections = Some(vec![departure]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(bu)]);
+    inputs.bridge_downstream_cross_sections = Some(vec![Some(bd)]);
+    inputs.bridge_approach_cross_sections = Some(vec![Some(approach)]);
+    inputs.bridge_departure_cross_sections = Some(vec![Some(departure)]);
     inputs.bridge_friction_weighting = friction_weighting;
     inputs
 }

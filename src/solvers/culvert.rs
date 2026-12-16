@@ -880,15 +880,44 @@ pub(crate) fn barrel_q_for_wsel(params: &CulvertSolveParams, target_wsel: f64) -
     if target_wsel <= params.tw_wsel + 1e-9 {
         return 0.0;
     }
-    let mut low = 0.0;
-    let mut high = estimate_max_barrel_q(params).max(1.0);
-    for _ in 0..45 {
-        let mid = 0.5 * (low + high);
-        let hw = solve_culvert_barrel_internal(params, mid).wsel;
-        if hw < target_wsel - 1e-6 {
-            low = mid;
+    increasing_root(0.0, estimate_max_barrel_q(params).max(1.0), |q| {
+        solve_culvert_barrel_internal(params, q).wsel - target_wsel
+    })
+}
+
+/// Root of an increasing function between `low` and `high`, or the end nearest to it.
+/// False position, with a bisection every third step so that jumps in the function don't stall it.
+fn increasing_root(mut low: f64, mut high: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let mut f_low = f(low);
+    if f_low >= 0.0 {
+        return low;
+    }
+    let mut f_high = f(high);
+    if f_high <= 0.0 {
+        return high;
+    }
+    for step in 0..120 {
+        if high - low < 1e-8 {
+            break;
+        }
+        let x = if step % 3 == 2 {
+            0.5 * (low + high)
         } else {
-            high = mid;
+            (low - f_low * (high - low) / (f_high - f_low)).clamp(low, high)
+        };
+        let value = f(x);
+        if value.abs() < 1e-9 {
+            return x;
+        }
+        // Halving the weight of the end that stays keeps false position from creeping (Illinois method).
+        if value < 0.0 {
+            low = x;
+            f_low = value;
+            f_high *= 0.5;
+        } else {
+            high = x;
+            f_high = value;
+            f_low *= 0.5;
         }
     }
     0.5 * (low + high)
@@ -919,30 +948,33 @@ pub(crate) fn default_weir_length_user(params: &CulvertSolveParams) -> f64 {
 
 fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> BarrelSolveInternal {
     let geoms = resolve_barrel_geometries(base);
-    let barrel_bases: Vec<CulvertSolveParams> = geoms
+    // Equal barrels carry equal flow, so each size is solved once.
+    let mut sizes: Vec<((f64, f64), f64)> = Vec::new();
+    for size in geoms {
+        match sizes.iter_mut().find(|(known, _)| *known == size) {
+            Some((_, count)) => *count += 1.0,
+            None => sizes.push((size, 1.0)),
+        }
+    }
+    let barrel_bases: Vec<(CulvertSolveParams, f64)> = sizes
         .iter()
-        .map(|(span, rise)| barrel_params_for_geometry(base, *span, *rise))
+        .map(|((span, rise), count)| (barrel_params_for_geometry(base, *span, *rise), *count))
         .collect();
+    if let [(barrel, count)] = barrel_bases.as_slice() {
+        return solve_culvert_barrel_internal(barrel, q_total / count);
+    }
 
     let tw = base.tw_wsel;
-    let mut low = tw;
-    let mut high = tw
+    let highest = tw
         + if base.units == UnitSystem::Metric {
             60.0
         } else {
             200.0
         };
-
-    for _ in 0..50 {
-        let mid = 0.5 * (low + high);
-        let sum_q: f64 = barrel_bases.iter().map(|p| barrel_q_for_wsel(p, mid)).sum();
-        if sum_q < q_total {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    let wsel = 0.5 * (low + high);
+    let wsel = increasing_root(tw, highest, |level| {
+        let sum_q: f64 = barrel_bases.iter().map(|(p, count)| count * barrel_q_for_wsel(p, level)).sum();
+        sum_q - q_total
+    });
 
     let mut total_depth = 0.0;
     let mut total_vel = 0.0;
@@ -951,12 +983,13 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
     let mut max_inlet = 0.0f64;
     let mut max_outlet = 0.0f64;
 
-    for p in &barrel_bases {
-        let q_i = barrel_q_for_wsel(p, wsel);
-        if q_i < 1e-9 {
+    for (p, count) in &barrel_bases {
+        let q_barrel = barrel_q_for_wsel(p, wsel);
+        if q_barrel < 1e-9 {
             continue;
         }
-        let bi = solve_culvert_barrel_internal(p, q_i);
+        let bi = solve_culvert_barrel_internal(p, q_barrel);
+        let q_i = count * q_barrel;
         total_q += q_i;
         total_depth += bi.barrel_depth_ft * q_i;
         total_vel += bi.barrel_velocity_ft * q_i;
@@ -2239,6 +2272,9 @@ pub fn solve_culvert_from_headwater(
     }
 
     for _ in 0..50 {
+        if hi - lo < 1e-6 {
+            break;
+        }
         let mid = 0.5 * (lo + hi);
         if headwater_at(mid).wsel >= hw_wsel - 1e-4 {
             hi = mid;
@@ -3787,6 +3823,22 @@ mod tests {
         let no_skew = solve_culvert(&p).wsel;
         p.skew_deg = 25.0;
         assert!((solve_culvert(&p).wsel - no_skew).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_equal_barrels_match_the_general_search() {
+        let mut params = us_circular_baseline();
+        params.num_barrels = 3;
+        params.active_barrels = 3;
+        for q in [5.0, 60.0, 240.0, 600.0] {
+            let equal = solve_multi_barrel_barrels(&params, q);
+            // A negligible difference in size takes the general path.
+            params.barrel_spans = Some(vec![params.span, params.span, params.span + 1e-9]);
+            let general = solve_multi_barrel_barrels(&params, q);
+            params.barrel_spans = None;
+            assert!((equal.wsel - general.wsel).abs() < 1e-3, "q {q}: {} vs {}", equal.wsel, general.wsel);
+            assert!((equal.barrel_depth_ft - general.barrel_depth_ft).abs() < 1e-2);
+        }
     }
 
     #[test]
