@@ -21,6 +21,15 @@ pub fn validate_steady_inputs(inputs: &SteadyInputs) -> SteadyValidationResult {
     let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
     let mut warnings = validate_bridge_opening_lateral_extent(&inputs);
     warnings.extend(validate_bridge_guide_banks(&inputs));
+    if let Some(rates) = &inputs.flow_rates {
+        if rates.len() != inputs.cross_sections.len() {
+            warnings.push(format!(
+                "flow_rates has {} values for {} cross sections; sections without a value use flow_rate",
+                rates.len(),
+                inputs.cross_sections.len()
+            ));
+        }
+    }
     SteadyValidationResult { warnings }
 }
 

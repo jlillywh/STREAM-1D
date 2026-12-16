@@ -18,6 +18,7 @@ fn strip_junction_fields(inputs: &SteadyInputs) -> SteadyInputs {
         tributary_cross_sections: None,
         tributary_flow_rate: None,
         junction_main_station: None,
+        flow_rates: None,
         ..inputs.clone()
     }
 }
@@ -48,6 +49,27 @@ fn filter_main_upstream(sections: &[CrossSection], junction_station: f64) -> Vec
     out
 }
 
+/// Re-index per-section main-stem flows onto a filtered section list, adding `extra` to each.
+fn flow_rates_for_sections(
+    inputs: &SteadyInputs,
+    sections: &[CrossSection],
+    extra: f64,
+) -> Option<Vec<f64>> {
+    let rates = inputs.flow_rates.as_ref()?;
+    Some(
+        sections
+            .iter()
+            .map(|xs| {
+                find_section_index(&inputs.cross_sections, xs.station)
+                    .and_then(|idx| rates.get(idx))
+                    .copied()
+                    .unwrap_or(inputs.flow_rate)
+                    + extra
+            })
+            .collect(),
+    )
+}
+
 fn wsel_at_station(result: &SteadyResult, sections: &[CrossSection], station: f64) -> Option<f64> {
     find_section_index(sections, station).map(|idx| result.wsel[idx])
 }
@@ -56,6 +78,7 @@ fn wsel_at_station(result: &SteadyResult, sections: &[CrossSection], station: f6
 ///
 /// `flow_rate` is main-channel discharge upstream of the junction.
 /// `tributary_flow_rate` is added below the junction on the main stem.
+/// `flow_rates`, if set, are main-stem flows excluding this tributary.
 pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     let junction_station = inputs.junction_main_station.unwrap();
     let q_trib = inputs.tributary_flow_rate.unwrap();
@@ -86,6 +109,7 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     let mut ds_inputs = strip_junction_fields(inputs);
     ds_inputs.cross_sections = ds_sections.clone();
     ds_inputs.flow_rate = q_main + q_trib;
+    ds_inputs.flow_rates = flow_rates_for_sections(inputs, &ds_sections, q_trib);
     ds_inputs.regime = 0;
     ds_inputs.upstream_wsel = None;
     ds_inputs.upstream_bc_type = None;
@@ -104,6 +128,7 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     let mut us_inputs = strip_junction_fields(inputs);
     us_inputs.cross_sections = us_sections.clone();
     us_inputs.flow_rate = q_main;
+    us_inputs.flow_rates = flow_rates_for_sections(inputs, &us_sections, 0.0);
     us_inputs.regime = 0;
     us_inputs.downstream_wsel = Some(junction_wsel);
     us_inputs.downstream_bc_type = Some(0);
@@ -364,6 +389,31 @@ mod tests {
             coeff_contraction: None,
             coeff_expansion: None,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn junction_flow_rates_follow_sections_and_add_tributary() {
+        // Sections deliberately out of station order.
+        let inputs = SteadyInputs {
+            cross_sections: vec![
+                rect(0.0, 0.0, 0.02),
+                rect(300.0, 0.3, 0.02),
+                rect(100.0, 0.1, 0.02),
+                rect(200.0, 0.2, 0.02),
+            ],
+            flow_rate: 8.0,
+            flow_rates: Some(vec![12.0, 6.0, 10.0, 8.0]),
+            downstream_wsel: Some(2.0),
+            tributary_cross_sections: Some(vec![rect(100.0, 0.3, 0.02), rect(0.0, 0.1, 0.02)]),
+            tributary_flow_rate: Some(5.0),
+            junction_main_station: Some(100.0),
+            ..Default::default()
+        };
+        let result = solve_steady_junction(&inputs);
+        for (i, q) in [17.0, 6.0, 15.0, 8.0].into_iter().enumerate() {
+            let got = result.velocity[i] * result.area[i];
+            assert!((got - q).abs() < 1e-9, "section {i}: discharge {got}, expected {q}");
         }
     }
 

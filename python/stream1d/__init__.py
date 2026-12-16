@@ -201,7 +201,14 @@ class SteadyInputs:
         tributary_cross_sections: Optional[List[CrossSection]] = None,
         tributary_flow_rate: Optional[float] = None,
         junction_main_station: Optional[float] = None,
+        # Discharge at each cross section, in cross_sections order (overrides flow_rate)
+        flow_rates: Optional[List[float]] = None,
     ):
+        if flow_rates is not None and len(flow_rates) != len(cross_sections):
+            raise ValueError(
+                f"flow_rates has {len(flow_rates)} values for {len(cross_sections)} cross sections"
+            )
+        self.flow_rates = flow_rates
         self.cross_sections = cross_sections
         self.flow_rate = flow_rate
         self.num_slices = num_slices
@@ -443,6 +450,8 @@ class SteadyInputs:
             res['upstream_bc_rating_wsel'] = self.upstream_bc_rating_wsel
         if self.tributary_cross_sections is not None:
             res['tributary_cross_sections'] = [xs.to_dict() for xs in self.tributary_cross_sections]
+        if self.flow_rates is not None:
+            res['flow_rates'] = self.flow_rates
         if self.tributary_flow_rate is not None:
             res['tributary_flow_rate'] = self.tributary_flow_rate
         if self.junction_main_station is not None:

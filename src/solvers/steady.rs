@@ -752,7 +752,7 @@ fn interpolate_step_row(
     geometry_row_at_elevation(table, xs, elev, ineffective, None)
 }
 
-/// Steps from section 1 (known WSEL) to section 2 (unknown WSEL) using the Standard Step Method.
+/// [`solve_step_varying_flow`] with the same discharge at both sections.
 pub fn solve_step(
     table1: &GeometryTable,
     xs1: Option<&CrossSection>,
@@ -771,12 +771,56 @@ pub fn solve_step(
     use_channel1: bool,
     use_channel2: bool,
 ) -> Option<f64> {
+    solve_step_varying_flow(
+        table1,
+        xs1,
+        ineffective1,
+        y1,
+        table2,
+        xs2,
+        ineffective2,
+        z2_min,
+        yc2,
+        q,
+        q,
+        length,
+        default_contraction,
+        default_expansion,
+        is_subcritical,
+        use_channel1,
+        use_channel2,
+    )
+}
+
+/// Steps from section 1 (known WSEL) to section 2 (unknown WSEL) using the Standard Step Method.
+///
+/// Each velocity head uses the discharge at its own section, and reach friction uses the
+/// average conveyance form `((Q1 + Q2) / (K1 + K2))²`.
+pub fn solve_step_varying_flow(
+    table1: &GeometryTable,
+    xs1: Option<&CrossSection>,
+    ineffective1: Option<&IneffectiveFlowAreas>,
+    y1: f64, // WSEL 1
+    table2: &GeometryTable,
+    xs2: Option<&CrossSection>,
+    ineffective2: Option<&IneffectiveFlowAreas>,
+    z2_min: f64,
+    yc2: f64,
+    q1: f64, // discharge magnitude at section 1
+    q2: f64, // discharge magnitude at section 2
+    length: f64,
+    default_contraction: f64,
+    default_expansion: f64,
+    is_subcritical: bool,
+    use_channel1: bool,
+    use_channel2: bool,
+) -> Option<f64> {
     let row1 = interpolate_step_row(table1, xs1, ineffective1, y1);
     let area1 = step_flow_area(&row1, use_channel1, ineffective1);
     if area1 < 1e-6 {
         return None;
     }
-    let hv1 = row1.alpha * (q * q) / (2.0 * G_METRIC * area1 * area1);
+    let hv1 = row1.alpha * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
     let k1 = row1.conveyance;
 
     let target_residual = |y2: f64| -> Option<f64> {
@@ -785,14 +829,14 @@ pub fn solve_step(
         if area2 < 1e-6 {
             return None;
         }
-        let hv2 = row2.alpha * (q * q) / (2.0 * G_METRIC * area2 * area2);
+        let hv2 = row2.alpha * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
         let k2 = row2.conveyance;
 
         let k_avg = 0.5 * (k1 + k2);
         if k_avg < 1e-9 {
             return None;
         }
-        let sf = (q / k_avg).powi(2);
+        let sf = (0.5 * (q1 + q2) / k_avg).powi(2);
         let hf = length * sf;
 
         let contracting = hv2 > hv1;
@@ -2597,7 +2641,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         solved_hw_user
                     };
                 } else {
-                    sub_wsel[i] = solve_step(
+                    sub_wsel[i] = solve_step_varying_flow(
                         &densified_tables[i + 1],
                         densified_xs[i + 1].as_ref(),
                         structure_ineffective.get(&(i + 1)),
@@ -2607,7 +2651,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_ineffective.get(&i),
                         densified_z_mins[i],
                         ycs[i],
-                        q_local.abs(),
+                        densified_q[i + 1].abs(),
+                        densified_q[i].abs(),
                         length,
                         c_contraction,
                         c_expansion,
@@ -2629,12 +2674,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         // (iterate once to improve), which is conservative but smooth.
                         let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
                         let ds_area = ds_row.area.max(1e-6);
-                        let hv_ds = (q_local.abs() * q_local.abs()) / (2.0 * G_METRIC * ds_area * ds_area);
+                        let q_ds = densified_q[i + 1].abs();
+                        let hv_ds = (q_ds * q_ds) / (2.0 * G_METRIC * ds_area * ds_area);
                         let egl_ds = sub_wsel[i + 1] + hv_ds;
 
                         // Estimate friction slope from downstream conveyance
                         let k_ds = ds_row.conveyance.max(1e-9);
-                        let sf = (q_local.abs() / k_ds).powi(2);
+                        let sf = (0.5 * (q_local.abs() + q_ds) / k_ds).powi(2);
                         let egl_us = egl_ds + sf * length;
 
                         // First-pass upstream WSE (assume same velocity head as DS)
@@ -2757,7 +2803,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         coupled.wsel_down
                     };
                 } else {
-                    sub_wsel[i + 1] = solve_step(
+                    sub_wsel[i + 1] = solve_step_varying_flow(
                         &densified_tables[i],
                         densified_xs[i].as_ref(),
                         structure_ineffective.get(&i),
@@ -2767,7 +2813,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_ineffective.get(&(i + 1)),
                         densified_z_mins[i + 1],
                         ycs[i + 1],
-                        q_local.abs(),
+                        densified_q[i].abs(),
+                        densified_q[i + 1].abs(),
                         length,
                         c_contraction,
                         c_expansion,
@@ -3820,7 +3867,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         solved_tw_user
                     };
                 } else {
-                    super_wsel[i + 1] = solve_step(
+                    super_wsel[i + 1] = solve_step_varying_flow(
                         &densified_tables[i],
                         densified_xs[i].as_ref(),
                         structure_ineffective.get(&i),
@@ -3830,7 +3877,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_ineffective.get(&(i + 1)),
                         densified_z_mins[i + 1],
                         ycs[i + 1],
-                        q_local.abs(),
+                        densified_q[i].abs(),
+                        densified_q[i + 1].abs(),
                         length,
                         c_contraction,
                         c_expansion,
@@ -3948,7 +3996,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         tw_wsel_user
                     };
                 } else {
-                    super_wsel[i] = solve_step(
+                    super_wsel[i] = solve_step_varying_flow(
                         &densified_tables[i + 1],
                         densified_xs[i + 1].as_ref(),
                         structure_ineffective.get(&(i + 1)),
@@ -3958,7 +4006,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_ineffective.get(&i),
                         densified_z_mins[i],
                         ycs[i],
-                        q_local.abs(),
+                        densified_q[i + 1].abs(),
+                        densified_q[i].abs(),
                         length,
                         c_contraction,
                         c_expansion,
@@ -4236,7 +4285,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             ineffective_override,
         );
 
-        let velocity = if flow_area > 1e-6 { q / flow_area } else { 0.0 };
+        let q_section = densified_q[sorted_idx];
+        let velocity = if flow_area > 1e-6 { q_section / flow_area } else { 0.0 };
         let froude = if flow_area > 1e-6 && row.top_width > 1e-6 {
             let d_hydraulic = flow_area / row.top_width;
             velocity / (G_METRIC * d_hydraulic).sqrt()
@@ -4260,7 +4310,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         out_fr[orig_idx] = froude;
 
         let sf = if row.conveyance > 1e-6 {
-            (q / row.conveyance).powi(2)
+            (q_section / row.conveyance).powi(2)
         } else {
             0.0
         };
@@ -4475,8 +4525,37 @@ mod tests {
         let result = solve_steady(&inputs);
 
         assert_eq!(result.wsel[2], 1.2);
-        assert!(result.wsel[1] > 0.1);
-        assert!(result.wsel[0] > 0.2);
+        // Reported velocity must be each section's own discharge over its own area.
+        for (i, q) in [5.0, 10.0, 15.0].into_iter().enumerate() {
+            assert!((result.velocity[i] * result.area[i] - q).abs() < 1e-9);
+        }
+        // Energy balance for the 200 → 100 step, evaluated independently of the solver
+        // (rectangular section, default contraction/expansion coefficients disabled below).
+        let inputs = SteadyInputs {
+            coeff_contraction: Some(0.0),
+            coeff_expansion: Some(0.0),
+            num_slices: Some(400),
+            ..inputs
+        };
+        let result = solve_steady(&inputs);
+        let section = |i: usize, z: f64, q: f64| {
+            let depth = result.wsel[i] - z;
+            let area = 10.0 * depth;
+            let conveyance = area * (area / (10.0 + 2.0 * depth)).powf(2.0 / 3.0) / 0.02;
+            let energy = result.wsel[i] + (q / area).powi(2) / (2.0 * G_METRIC);
+            (energy, conveyance)
+        };
+        let sections = [section(0, 0.2, 5.0), section(1, 0.1, 10.0), section(2, 0.0, 15.0)];
+        for (up, down, q_sum) in [(0, 1, 15.0), (1, 2, 25.0)] {
+            let (e_up, k_up) = sections[up];
+            let (e_down, k_down) = sections[down];
+            let friction = 100.0 * (q_sum / (k_up + k_down) as f64).powi(2);
+            assert!(
+                (e_up - e_down - friction).abs() < 1e-3,
+                "step {up}->{down}: energy drop {} vs friction {friction}",
+                e_up - e_down
+            );
+        }
     }
 
     #[test]

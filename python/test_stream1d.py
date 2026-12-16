@@ -389,3 +389,27 @@ def test_steady_inputs_tapered_inlet_serialization():
     assert d['culvert_tapered_face_scale_numbers'] == [2]
     assert d['culvert_tapered_throat_chart_numbers'] == [57]
     assert d['culvert_tapered_throat_scale_numbers'] == [1]
+
+
+def _rect(station):
+    return st.CrossSection(
+        station=station, x=[0.0, 0.0, 30.0, 30.0], y=[8.0, 0.0, 0.0, 8.0],
+        n_stations=[0.0], n_values=[0.03], unit_system="Metric",
+    )
+
+
+def test_flow_rates_per_section():
+    flows = [15.0, 15.0, 60.0]
+    result = st.solve_steady(st.SteadyInputs(
+        cross_sections=[_rect(200.0), _rect(100.0), _rect(0.0)],
+        flow_rate=15.0, flow_rates=flows, downstream_wsel=1.5,
+    ))
+    for v, a, q in zip(result["velocity"], result["area"], flows):
+        assert v * a == pytest.approx(q)
+
+
+def test_flow_rates_length_mismatch():
+    with pytest.raises(ValueError, match="flow_rates has 1 values for 2"):
+        st.SteadyInputs(
+            cross_sections=[_rect(100.0), _rect(0.0)], flow_rate=15.0, flow_rates=[15.0],
+        )

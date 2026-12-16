@@ -352,6 +352,8 @@ export interface BridgeRoadwayEmbankment {
 export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   cross_sections: CrossSection[];
   flow_rate: number;
+  /** Discharge at each cross section, in `cross_sections` order. Overrides `flow_rate`. */
+  flow_rates?: number[];
   num_slices?: number;
   coeff_contraction?: number;
   coeff_expansion?: number;
