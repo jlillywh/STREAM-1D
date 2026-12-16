@@ -70,12 +70,7 @@ pub(crate) fn lookup_row(
     if let Some(xs) = xs {
         row_at_elevation(table, xs, wsel, ineffective, guide_banks)
     } else {
-        let row = table.interpolate(wsel);
-        GeometryRow {
-            active_area: row.area,
-            active_channel_area: row.channel_area,
-            ..row
-        }
+        table.interpolate(wsel)
     }
 }
 

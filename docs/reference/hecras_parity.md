@@ -11,8 +11,11 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Area | STREAM-1D |
 |------|-----------|
 | Steady GVF | Subcritical, supercritical, mixed; standard step |
+| Friction slope | Average conveyance (default), average slope, geometric, harmonic (`friction_slope_method`) |
+| Reach lengths | Channel plus left/right overbank, weighted by conveyance |
 | Steady junction | One tributary on main stem (subcritical) |
-| Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow, guide banks |
+| Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow, levees, guide banks |
+| Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`); no gates |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage |
 | Bridges | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
 
@@ -23,7 +26,6 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | 2D / coupled 1D–2D | **1D only** |
 | Multi-reach networks | Single reach; one tributary junction |
 | Storage, pumps, gates, lateral structures | Not modeled |
-| Standalone inline weirs | Bridge/culvert roadway weir only |
 | Culvert reverse flow | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
@@ -52,7 +54,11 @@ Intentional remaining differences vs HEC: [`development/pressure_weir_combined_f
 
 | Scenario | Gate |
 |----------|------|
-| `conspan_steady_linked` | ±0.04 ft |
+| `conspan_steady_linked` | ±0.03 ft |
+| `simple_channel` (open channel) | ±0.005 ft |
+| `reach_mild` (open channel) | ±0.03 ft |
+
+The Bald Eagle regression (178 sections, Rust suite) agrees within 0.17 ft on average and 1.5 ft at worst. Its fixture has no ineffective flow areas or overbank lengths.
 
 See [`verification/oracle/README.md`](../verification/oracle/README.md).
 

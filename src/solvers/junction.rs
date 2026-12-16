@@ -19,6 +19,12 @@ fn strip_junction_fields(inputs: &SteadyInputs) -> SteadyInputs {
         tributary_flow_rate: None,
         junction_main_station: None,
         flow_rates: None,
+        levee_left_stations: None,
+        levee_left_elevations: None,
+        levee_right_stations: None,
+        levee_right_elevations: None,
+        reach_lengths_left: None,
+        reach_lengths_right: None,
         ..inputs.clone()
     }
 }
@@ -70,6 +76,29 @@ fn flow_rates_for_sections(
     )
 }
 
+/// Copy levees and overbank lengths onto a filtered main-stem section list.
+fn copy_section_arrays(inputs: &SteadyInputs, sections: &[CrossSection], out: &mut SteadyInputs) {
+    let pick = |values: &Option<Vec<f64>>| {
+        values.as_ref().map(|v| {
+            sections
+                .iter()
+                .map(|xs| {
+                    find_section_index(&inputs.cross_sections, xs.station)
+                        .and_then(|idx| v.get(idx))
+                        .copied()
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        })
+    };
+    out.levee_left_stations = pick(&inputs.levee_left_stations);
+    out.levee_left_elevations = pick(&inputs.levee_left_elevations);
+    out.levee_right_stations = pick(&inputs.levee_right_stations);
+    out.levee_right_elevations = pick(&inputs.levee_right_elevations);
+    out.reach_lengths_left = pick(&inputs.reach_lengths_left);
+    out.reach_lengths_right = pick(&inputs.reach_lengths_right);
+}
+
 fn wsel_at_station(result: &SteadyResult, sections: &[CrossSection], station: f64) -> Option<f64> {
     find_section_index(sections, station).map(|idx| result.wsel[idx])
 }
@@ -110,6 +139,7 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     ds_inputs.cross_sections = ds_sections.clone();
     ds_inputs.flow_rate = q_main + q_trib;
     ds_inputs.flow_rates = flow_rates_for_sections(inputs, &ds_sections, q_trib);
+    copy_section_arrays(inputs, &ds_sections, &mut ds_inputs);
     ds_inputs.regime = 0;
     ds_inputs.upstream_wsel = None;
     ds_inputs.upstream_bc_type = None;
@@ -129,6 +159,7 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     us_inputs.cross_sections = us_sections.clone();
     us_inputs.flow_rate = q_main;
     us_inputs.flow_rates = flow_rates_for_sections(inputs, &us_sections, 0.0);
+    copy_section_arrays(inputs, &us_sections, &mut us_inputs);
     us_inputs.regime = 0;
     us_inputs.downstream_wsel = Some(junction_wsel);
     us_inputs.downstream_bc_type = Some(0);
@@ -251,7 +282,12 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
         us_result.inline_structure_q_weirs.as_deref(),
     );
 
+    let mut warnings = ds_result.warnings;
+    warnings.extend(us_result.warnings);
+    warnings.extend(trib_result.warnings.iter().map(|w| format!("Tributary: {w}")));
+
     SteadyResult {
+        warnings,
         wsel: out_wsel,
         critical_wsel: out_yc,
         velocity: out_vel,

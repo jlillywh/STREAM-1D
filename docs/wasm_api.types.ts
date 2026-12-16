@@ -378,6 +378,75 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   tributary_cross_sections?: CrossSection[];
   tributary_flow_rate?: number;
   junction_main_station?: number;
+  /** Roadway profile stations per culvert (optional). */
+  culvert_roadway_stations?: number[][];
+  /** Roadway profile elevations per culvert (optional). */
+  culvert_roadway_elevations?: number[][];
+  /** FHWA HDS-5 chart number per culvert (optional). */
+  culvert_chart_numbers?: number[];
+  /** FHWA HDS-5 scale number per culvert (optional). */
+  culvert_scale_numbers?: number[];
+  /** Tapered inlet type per culvert (0 = None, 1 = Side-Tapered, 2 = Slope-Tapered) (optional). */
+  culvert_tapered_types?: number[];
+  /** Tapered inlet face span/width per culvert (optional). */
+  culvert_tapered_face_spans?: number[];
+  /** Tapered inlet face rise/height per culvert (optional). */
+  culvert_tapered_face_rises?: number[];
+  /** Tapered inlet vertical drop (fall) from face/crest to throat per culvert (optional). */
+  culvert_tapered_falls?: number[];
+  /** Tapered inlet crest weir length for overtopping crest control per culvert (optional). */
+  culvert_tapered_crest_weir_lengths?: number[];
+  /** Tapered inlet crest discharge coefficient per culvert (optional). */
+  culvert_tapered_crest_weir_coeffs?: number[];
+  /** Tapered inlet face control FHWA HDS-5 chart number per culvert (optional). */
+  culvert_tapered_face_chart_numbers?: number[];
+  /** Tapered inlet face control FHWA HDS-5 scale number per culvert (optional). */
+  culvert_tapered_face_scale_numbers?: number[];
+  /** Tapered inlet throat control FHWA HDS-5 chart number per culvert (optional). */
+  culvert_tapered_throat_chart_numbers?: number[];
+  /** Tapered inlet throat control FHWA HDS-5 scale number per culvert (optional). */
+  culvert_tapered_throat_scale_numbers?: number[];
+  /** Inline structure stations (optional) */
+  inline_structure_stations?: number[];
+  /** Inline structure width/length (optional, in feet/meters) */
+  inline_structure_lengths?: number[];
+  /** Inline structure crest elevations (optional, in feet/meters) */
+  inline_structure_crest_elevs?: number[];
+  /** Inline structure weir discharge coefficients (optional) */
+  inline_structure_weir_coeffs?: number[];
+  /** Inline structure weir lengths (optional, in feet/meters) */
+  inline_structure_weir_lengths?: number[];
+  /** Upstream bounding cross-section river station per inline structure (optional) */
+  inline_structure_approach_reach_stations?: number[];
+  /** Downstream bounding cross-section river station per inline structure (optional) */
+  inline_structure_departure_reach_stations?: number[];
+  /** Roadway profile stations per inline structure (optional). */
+  inline_structure_roadway_stations?: number[][];
+  /** Roadway profile elevations per inline structure (optional). */
+  inline_structure_roadway_elevations?: number[][];
+  /** Deck vent left station per bridge `[bridge][vent]` (opening `s` frame). */
+  bridge_deck_vent_left_stations?: number[][];
+  bridge_deck_vent_right_stations?: number[][];
+  bridge_deck_vent_stations?: number[][];
+  bridge_deck_vent_widths?: number[][];
+  bridge_deck_vent_invert_elevations?: number[][];
+  bridge_deck_vent_soffit_elevations?: number[][];
+  bridge_deck_vent_discharge_coefficients?: number[][];
+  bridge_deck_vent_types?: number[][];
+  /** Left levee stations per cross section (optional, in user units) */
+  levee_left_stations?: number[];
+  /** Left levee elevations per cross section (optional, in user units) */
+  levee_left_elevations?: number[];
+  /** Right levee stations per cross section (optional, in user units) */
+  levee_right_stations?: number[];
+  /** Right levee elevations per cross section (optional, in user units) */
+  levee_right_elevations?: number[];
+  /** Left overbank distance from each cross section to the next one downstream (user units, `cross_sections` order). The channel distance is the station difference. Missing, zero or negative values use the channel distance. */
+  reach_lengths_left?: number[];
+  /** Right overbank distance from each cross section to the next one downstream. */
+  reach_lengths_right?: number[];
+  /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean. */
+  friction_slope_method?: number;
 }
 
 /** Non-fatal issues from `validateSteadyInputs` (parse errors still throw). */
@@ -389,6 +458,7 @@ export interface SteadyResult {
   wsel: number[];
   critical_wsel: number[];
   velocity: number[];
+  /** Wetted area including ineffective flow areas. `velocity` uses the active area only. */
   area: number[];
   froude: number[];
   top_width: number[];
@@ -406,6 +476,14 @@ export interface SteadyResult {
   culvert_barrel_depths?: number[];
   culvert_barrel_velocities?: number[];
   culvert_barrel_froude?: number[];
+  /** Conditions that make parts of the profile approximate. Empty for a clean solution. */
+  warnings: string[];
+  /** Solved upstream water surface elevation per inline structure (user units). */
+  inline_structure_wsel_inlet?: number[];
+  /** Solved downstream water surface elevation per inline structure (user units). */
+  inline_structure_wsel_outlet?: number[];
+  /** Solved weir discharge per inline structure (user units). */
+  inline_structure_q_weirs?: number[];
 }
 
 /** Inputs for `computeCulvertRatingCurve` — `q` in culvert fields is ignored. */

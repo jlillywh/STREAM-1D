@@ -83,7 +83,9 @@ fn test_baldeagle_regression() {
 
     let mut pass_count = 0;
     let mut fail_count = 0;
-    let max_allowed_difference = 4.5;
+    // The fixture lacks ineffective flow areas and overbank lengths, so a few steep or
+    // bridge-adjacent sections still differ by more than a foot.
+    let max_allowed_difference = 1.5;
 
     let mut discrepancies = Vec::new();
     let mut differences = Vec::new();
@@ -175,4 +177,6 @@ fn test_baldeagle_regression() {
         "Bald Eagle regression test failed: {} cross sections exceeded tolerance of ±{} ft",
         fail_count, max_allowed_difference
     );
+    assert!(mean_abs_diff <= 0.17, "mean difference {mean_abs_diff:.4} ft");
+    assert!(count_10 >= 105, "only {count_10} sections within 0.10 ft");
 }

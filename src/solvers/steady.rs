@@ -506,6 +506,19 @@ pub struct SteadyInputs {
     #[serde(default)]
     pub levee_right_elevations: Option<Vec<f64>>,
 
+    /// Left overbank distance from each cross section to the next one downstream (user units,
+    /// `cross_sections` order). The channel distance is the station difference. Missing, zero or
+    /// negative values use the channel distance.
+    #[serde(default)]
+    pub reach_lengths_left: Option<Vec<f64>>,
+    /// Right overbank distance from each cross section to the next one downstream.
+    #[serde(default)]
+    pub reach_lengths_right: Option<Vec<f64>>,
+    /// Friction slope averaging between sections: 0 = average conveyance (default),
+    /// 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean.
+    #[serde(default)]
+    pub friction_slope_method: Option<u8>,
+
     /// Optional tributary reach joining the main channel (steady subcritical today).
     #[serde(default)]
     pub tributary_cross_sections: Option<Vec<CrossSection>>,
@@ -534,6 +547,9 @@ pub struct SteadyResult {
     pub top_width: Vec<f64>,
     /// Energy grade line friction slope (dimensionless) at each cross-section.
     pub eg_slope: Vec<f64>,
+    /// Conditions that make parts of the profile approximate. Empty for a clean solution.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// Tributary reach WSEL at each tributary cross-section (if a junction was modeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tributary_wsel: Option<Vec<f64>>,
@@ -590,10 +606,52 @@ impl GeometryTable {
     }
 }
 
+/// Depth of minimum specific energy `y + αQ²/(2gA²)`, or `None` when it is not inside the table.
+///
+/// Overbanks make α change with depth and can give several local minima; as in HEC-RAS the one
+/// with the lowest energy is used.
+fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
+    let energy = |elev: f64| {
+        let row = table.interpolate(elev);
+        let area = flow_area_for_row(&row);
+        if area < 1e-6 {
+            return f64::INFINITY;
+        }
+        elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
+    };
+    let rows = &table.rows;
+    let best = (0..rows.len())
+        .min_by(|&a, &b| energy(rows[a].elevation).total_cmp(&energy(rows[b].elevation)))?;
+    if best == 0 || best + 1 == rows.len() {
+        return None;
+    }
+    let (mut low, mut high) = (rows[best - 1].elevation, rows[best + 1].elevation);
+    for _ in 0..50 {
+        let third = (high - low) / 3.0;
+        if energy(low + third) < energy(high - third) {
+            high -= third;
+        } else {
+            low += third;
+        }
+    }
+    Some(0.5 * (low + high) - rows[0].elevation)
+}
+
 /// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
 pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
     if table.rows.is_empty() {
         return 0.0;
+    }
+    // With α = 1 and no clipped area, minimum energy is the Froude condition solved below.
+    if q.abs() > 1e-9
+        && table
+            .rows
+            .iter()
+            .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area)
+    {
+        if let Some(depth) = minimum_energy_depth(table, q) {
+            return depth;
+        }
     }
     let y_min = table.rows[0].elevation;
     let y_max = table.rows[table.rows.len() - 1].elevation;
@@ -752,7 +810,86 @@ fn interpolate_step_row(
     geometry_row_at_elevation(table, xs, elev, ineffective, None)
 }
 
-/// [`solve_step_varying_flow`] with the same discharge at both sections.
+/// Averaging method for the friction slope between two sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrictionSlopeMethod {
+    #[default]
+    AverageConveyance,
+    AverageSlope,
+    GeometricMean,
+    HarmonicMean,
+}
+
+impl FrictionSlopeMethod {
+    pub fn from_option(v: Option<u8>) -> Self {
+        match v {
+            Some(1) => Self::AverageSlope,
+            Some(2) => Self::GeometricMean,
+            Some(3) => Self::HarmonicMean,
+            _ => Self::AverageConveyance,
+        }
+    }
+
+    /// Representative friction slope, or `None` when there is no conveyance to average.
+    fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
+        if 0.5 * (k1 + k2) < 1e-9 {
+            return None;
+        }
+        if self == Self::AverageConveyance {
+            return Some((0.5 * (q1 + q2) / (0.5 * (k1 + k2))).powi(2));
+        }
+        if k1 < 1e-9 || k2 < 1e-9 {
+            return None;
+        }
+        let (s1, s2) = ((q1 / k1).powi(2), (q2 / k2).powi(2));
+        Some(match self {
+            Self::AverageSlope => 0.5 * (s1 + s2),
+            Self::GeometricMean => (s1 * s2).sqrt(),
+            _ if s1 + s2 > 0.0 => 2.0 * s1 * s2 / (s1 + s2),
+            _ => 0.0,
+        })
+    }
+}
+
+/// Distances, loss coefficients and friction averaging for the reach between two sections.
+#[derive(Debug, Clone, Copy)]
+pub struct StepReach {
+    pub length_channel: f64,
+    pub length_left: f64,
+    pub length_right: f64,
+    pub contraction: f64,
+    pub expansion: f64,
+    pub friction: FrictionSlopeMethod,
+}
+
+impl StepReach {
+    /// Reach length weighted by the average discharge in the left overbank, channel and right
+    /// overbank of the two sections.
+    fn weighted_length(&self, q1: f64, row1: &GeometryRow, q2: f64, row2: &GeometryRow) -> f64 {
+        if self.length_left == self.length_channel && self.length_right == self.length_channel {
+            return self.length_channel;
+        }
+        let zone_flow = |zone: fn(&GeometryRow) -> f64| {
+            [(q1, row1), (q2, row2)]
+                .iter()
+                .filter(|(_, row)| row.conveyance > 1e-9)
+                .map(|(q, row)| q * zone(row) / row.conveyance)
+                .sum::<f64>()
+        };
+        let total = zone_flow(|row| row.conveyance);
+        if total <= 1e-12 {
+            return self.length_channel;
+        }
+        let left = zone_flow(|row| row.conveyance_left) / total;
+        let right = zone_flow(|row| row.conveyance_right) / total;
+        left * self.length_left
+            + right * self.length_right
+            + (1.0 - left - right) * self.length_channel
+    }
+}
+
+/// [`solve_step_varying_flow`] with the same discharge at both sections, equal overbank and
+/// channel lengths, and loss coefficients taken from the upstream section when it has them.
 pub fn solve_step(
     table1: &GeometryTable,
     xs1: Option<&CrossSection>,
@@ -771,6 +908,7 @@ pub fn solve_step(
     use_channel1: bool,
     use_channel2: bool,
 ) -> Option<f64> {
+    let upstream = if is_subcritical { xs2 } else { xs1 };
     solve_step_varying_flow(
         table1,
         xs1,
@@ -783,9 +921,24 @@ pub fn solve_step(
         yc2,
         q,
         q,
-        length,
-        default_contraction,
-        default_expansion,
+        &StepReach {
+            length_channel: length,
+            length_left: length,
+            length_right: length,
+            contraction: crate::geometry::ec_loss_coefficient(
+                true,
+                upstream,
+                default_contraction,
+                default_expansion,
+            ),
+            expansion: crate::geometry::ec_loss_coefficient(
+                false,
+                upstream,
+                default_contraction,
+                default_expansion,
+            ),
+            friction: FrictionSlopeMethod::default(),
+        },
         is_subcritical,
         use_channel1,
         use_channel2,
@@ -794,8 +947,8 @@ pub fn solve_step(
 
 /// Steps from section 1 (known WSEL) to section 2 (unknown WSEL) using the Standard Step Method.
 ///
-/// Each velocity head uses the discharge at its own section, and reach friction uses the
-/// average conveyance form `((Q1 + Q2) / (K1 + K2))²`.
+/// Each velocity head uses the discharge at its own section. Subcritical steps run against the
+/// flow (section 2 is upstream); supercritical steps run with it.
 pub fn solve_step_varying_flow(
     table1: &GeometryTable,
     xs1: Option<&CrossSection>,
@@ -808,9 +961,7 @@ pub fn solve_step_varying_flow(
     yc2: f64,
     q1: f64, // discharge magnitude at section 1
     q2: f64, // discharge magnitude at section 2
-    length: f64,
-    default_contraction: f64,
-    default_expansion: f64,
+    reach: &StepReach,
     is_subcritical: bool,
     use_channel1: bool,
     use_channel2: bool,
@@ -832,21 +983,15 @@ pub fn solve_step_varying_flow(
         let hv2 = row2.alpha * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
         let k2 = row2.conveyance;
 
-        let k_avg = 0.5 * (k1 + k2);
-        if k_avg < 1e-9 {
-            return None;
-        }
-        let sf = (0.5 * (q1 + q2) / k_avg).powi(2);
-        let hf = length * sf;
+        let sf = reach.friction.slope(q1, k1, q2, k2)?;
+        let hf = reach.weighted_length(q1, &row1, q2, &row2) * sf;
 
-        let contracting = hv2 > hv1;
-        let xs_higher_velocity = if hv2 >= hv1 { xs2 } else { xs1 };
-        let c_ec = crate::geometry::ec_loss_coefficient(
-            contracting,
-            xs_higher_velocity,
-            default_contraction,
-            default_expansion,
-        );
+        let (hv_upstream, hv_downstream) = if is_subcritical { (hv2, hv1) } else { (hv1, hv2) };
+        let c_ec = if hv_downstream > hv_upstream {
+            reach.contraction
+        } else {
+            reach.expansion
+        };
         let ho = c_ec * (hv2 - hv1).abs();
 
         if is_subcritical {
@@ -1384,6 +1529,48 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     }
 
     let dm = densified_tables.len();
+
+    // Overbank lengths and loss coefficients belong to the reach below a cross section, so every
+    // node down to the next section uses that section's values.
+    let friction = FrictionSlopeMethod::from_option(inputs.friction_slope_method);
+    let section_above = |s: f64| {
+        xs_list
+            .iter()
+            .rposition(|xs| xs.station >= s - STATION_TOL)
+            .unwrap_or(0)
+    };
+    let length_ratio = |lengths: &Option<Vec<f64>>, sorted: usize| {
+        if sorted + 1 >= m {
+            return 1.0;
+        }
+        let channel = xs_list[sorted].station - xs_list[sorted + 1].station;
+        lengths
+            .as_ref()
+            .and_then(|v| v.get(xs_with_indices[sorted].0))
+            .map(|&l| if raw_units == UnitSystem::USCustomary { l * FT_TO_M } else { l })
+            .filter(|&l| l > 0.0 && channel > 1e-9)
+            .map_or(1.0, |l| l / channel)
+    };
+    let step_reaches: Vec<StepReach> = (0..dm.saturating_sub(1))
+        .map(|i| {
+            let above = section_above(densified_stations[i]);
+            let length = densified_stations[i] - densified_stations[i + 1];
+            let source = densified_xs[i]
+                .as_ref()
+                .filter(|xs| xs.coeff_contraction.is_some() || xs.coeff_expansion.is_some())
+                .unwrap_or(&xs_list[above]);
+            StepReach {
+                length_channel: length,
+                length_left: length * length_ratio(&inputs.reach_lengths_left, above),
+                length_right: length * length_ratio(&inputs.reach_lengths_right, above),
+                contraction: source.coeff_contraction.unwrap_or(c_contraction),
+                expansion: source.coeff_expansion.unwrap_or(c_expansion),
+                friction,
+            }
+        })
+        .collect();
+    let step_reach = |i: usize| step_reaches[i];
+    let mut unbalanced_nodes = std::collections::BTreeSet::new();
 
     // Calculate critical depths and elevations for the densified grid
     let ycs: Vec<f64> = densified_tables
@@ -2653,14 +2840,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         ycs[i],
                         densified_q[i + 1].abs(),
                         densified_q[i].abs(),
-                        length,
-                        c_contraction,
-                        c_expansion,
+                        &step_reach(i),
                         true,
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
                     )
                     .unwrap_or_else(|| {
+                        unbalanced_nodes.insert(i);
                         // solve_step failed — typically because the upstream XS needs a WSE
                         // above its geometry table maximum (e.g. survey is too short for the flow).
                         // Fallback: extrapolate the upstream WSE from the downstream EGL using
@@ -2815,14 +3001,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         ycs[i + 1],
                         densified_q[i].abs(),
                         densified_q[i + 1].abs(),
-                        length,
-                        c_contraction,
-                        c_expansion,
+                        &step_reach(i),
                         true,
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
                     )
-                    .unwrap_or(critical_wsels[i + 1]);
+                    .unwrap_or_else(|| {
+                        unbalanced_nodes.insert(i + 1);
+                        critical_wsels[i + 1]
+                    });
                 }
             }
         }
@@ -3879,14 +4066,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         ycs[i + 1],
                         densified_q[i].abs(),
                         densified_q[i + 1].abs(),
-                        length,
-                        c_contraction,
-                        c_expansion,
+                        &step_reach(i),
                         false,
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
                     )
-                    .unwrap_or(critical_wsels[i + 1]);
+                    .unwrap_or_else(|| {
+                        unbalanced_nodes.insert(i + 1);
+                        critical_wsels[i + 1]
+                    });
                 }
             }
         }
@@ -4008,14 +4196,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         ycs[i],
                         densified_q[i + 1].abs(),
                         densified_q[i].abs(),
-                        length,
-                        c_contraction,
-                        c_expansion,
+                        &step_reach(i),
                         false,
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
                     )
-                    .unwrap_or(critical_wsels[i]);
+                    .unwrap_or_else(|| {
+                        unbalanced_nodes.insert(i);
+                        critical_wsels[i]
+                    });
                 }
             }
         }
@@ -4317,7 +4506,19 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         out_eg_slope[orig_idx] = sf;
     }
 
+    let warnings = profile_warnings(
+        inputs,
+        &xs_list,
+        &original_to_densified,
+        &wsel_metric,
+        &critical_wsels,
+        ds_wsel_metric,
+        &unbalanced_nodes,
+        flow_reverses,
+    );
+
     SteadyResult {
+        warnings,
         wsel: out_wsel,
         critical_wsel: out_yc,
         velocity: out_vel,
@@ -4340,6 +4541,89 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         inline_structure_wsel_outlet,
         inline_structure_q_weirs,
     }
+}
+
+/// Describe where the solved profile rests on an assumption instead of an energy balance.
+#[allow(clippy::too_many_arguments)]
+fn profile_warnings(
+    inputs: &SteadyInputs,
+    xs_list: &[CrossSection],
+    original_to_densified: &[usize],
+    wsel: &[f64],
+    critical: &[f64],
+    downstream_boundary: f64,
+    unbalanced: &std::collections::BTreeSet<usize>,
+    flow_reverses: bool,
+) -> Vec<String> {
+    let us_units = inputs
+        .cross_sections
+        .first()
+        .is_some_and(|xs| xs.unit_system == UnitSystem::USCustomary);
+    let (scale, unit) = if us_units { (1.0 / FT_TO_M, "ft") } else { (1.0, "m") };
+    let list = |stations: Vec<f64>| {
+        let shown: Vec<String> = stations
+            .iter()
+            .take(10)
+            .map(|s| format!("{:.2}", s * scale))
+            .collect();
+        match stations.len() {
+            n if n > 10 => format!("{} and {} more", shown.join(", "), n - 10),
+            _ => shown.join(", "),
+        }
+    };
+    let sections_where = |test: &dyn Fn(usize, usize) -> bool| -> Vec<f64> {
+        (0..xs_list.len())
+            .filter(|&i| test(i, original_to_densified[i]))
+            .map(|i| xs_list[i].station)
+            .collect()
+    };
+    let last = wsel.len() - 1;
+    let mut warnings = Vec::new();
+
+    if inputs.regime != 1 && !flow_reverses && downstream_boundary < critical[last] - 1e-6 {
+        warnings.push(format!(
+            "Downstream water level {:.2} {unit} is below critical depth; critical depth ({:.2} {unit}) was used.",
+            downstream_boundary * scale,
+            critical[last] * scale
+        ));
+    }
+    let invalid = sections_where(&|_, d| !wsel[d].is_finite());
+    if !invalid.is_empty() {
+        warnings.push(format!("No valid water level at station {}.", list(invalid)));
+    }
+    // A step can fail at an interpolated node; report it against the next section upstream.
+    let failed = sections_where(&|i, d| {
+        let end = original_to_densified.get(i + 1).copied().unwrap_or(last + 1);
+        unbalanced.range(d..end).next().is_some()
+    });
+    if !failed.is_empty() {
+        warnings.push(format!(
+            "Energy could not be balanced at station {}; the water level there is an estimate.",
+            list(failed)
+        ));
+    }
+    let at_critical =
+        sections_where(&|_, d| d != last && d != 0 && (wsel[d] - critical[d]).abs() < 2e-5);
+    if !at_critical.is_empty() {
+        warnings.push(format!(
+            "Water level defaulted to critical depth at station {}.",
+            list(at_critical)
+        ));
+    }
+    let overtopped = sections_where(&|i, d| {
+        let y = &xs_list[i].y;
+        match (y.first(), y.last()) {
+            (Some(left), Some(right)) => wsel[d] > left.min(*right) + 1e-6,
+            _ => false,
+        }
+    });
+    if !overtopped.is_empty() {
+        warnings.push(format!(
+            "Water level is above the end of the cross section at station {}; vertical walls were assumed.",
+            list(overtopped)
+        ));
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -6428,7 +6712,7 @@ mod tests {
     }
 
     #[test]
-    fn ec_loss_coefficient_uses_per_xs_value_at_higher_velocity_section() {
+    fn ec_loss_coefficient_prefers_section_value() {
         let mut xs_fast = metric_rect_channel(100.0, 0.0);
         xs_fast.x = vec![0.0, 0.0, 5.0, 5.0]; // narrow => higher velocity
         xs_fast.coeff_contraction = Some(0.5);
@@ -6447,10 +6731,10 @@ mod tests {
         let xs_ds = metric_rect_channel(0.0, 0.0);
         let mut xs_us_high = metric_rect_channel(100.0, 0.0);
         xs_us_high.x = vec![0.0, 0.0, 5.0, 5.0];
-        xs_us_high.coeff_contraction = Some(0.5);
+        xs_us_high.coeff_expansion = Some(0.5);
 
         let mut xs_us_low = xs_us_high.clone();
-        xs_us_low.coeff_contraction = Some(0.1);
+        xs_us_low.coeff_expansion = Some(0.1);
 
         let table_ds = xs_ds.generate_lookup_table(50);
         let table_us_high = xs_us_high.generate_lookup_table(50);
@@ -6474,13 +6758,13 @@ mod tests {
             yc,
             q,
             length,
+            0.1,
             reach_default,
-            0.3,
             true,
             false,
             false,
         )
-        .expect("high per-XS contraction");
+        .expect("high per-XS expansion");
         let wsel_low = solve_step(
             &table_ds,
             Some(&xs_ds),
@@ -6493,17 +6777,208 @@ mod tests {
             yc,
             q,
             length,
+            0.1,
             reach_default,
-            0.3,
             true,
             false,
             false,
         )
-        .expect("low per-XS contraction");
+        .expect("low per-XS expansion");
         assert!(
             wsel_high > wsel_low,
-            "higher contraction coeff at faster XS should increase upstream backwater: high={wsel_high}, low={wsel_low}"
+            "flow expands from the narrow upstream section, so its higher expansion coefficient should increase upstream backwater: high={wsel_high}, low={wsel_low}"
         );
+    }
+
+    fn two_section_reach(upstream_width: f64, downstream_width: f64) -> SteadyInputs {
+        let section = |station: f64, width: f64| {
+            let mut xs = metric_rect_channel(station, 0.0);
+            xs.x = vec![0.0, 0.0, width, width];
+            xs
+        };
+        SteadyInputs {
+            cross_sections: vec![section(50.0, upstream_width), section(0.0, downstream_width)],
+            flow_rate: 40.0,
+            downstream_wsel: Some(2.5),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn loss_coefficients_follow_flow_direction() {
+        let upstream_wsel = |us: f64, ds: f64, contraction: f64, expansion: f64| {
+            let inputs = SteadyInputs {
+                coeff_contraction: Some(contraction),
+                coeff_expansion: Some(expansion),
+                ..two_section_reach(us, ds)
+            };
+            solve_steady(&inputs).wsel[0]
+        };
+        // 30 m → 10 m: flow contracts, so only the contraction coefficient matters.
+        let base = upstream_wsel(30.0, 10.0, 0.0, 0.0);
+        assert!(upstream_wsel(30.0, 10.0, 0.5, 0.0) > base + 0.01);
+        assert_eq!(upstream_wsel(30.0, 10.0, 0.0, 0.5), base);
+        // 10 m → 30 m: flow expands.
+        let base = upstream_wsel(10.0, 30.0, 0.0, 0.0);
+        assert!(upstream_wsel(10.0, 30.0, 0.0, 0.5) > base + 0.01);
+        assert_eq!(upstream_wsel(10.0, 30.0, 0.5, 0.0), base);
+    }
+
+    #[test]
+    fn section_coefficients_apply_through_interpolated_nodes() {
+        let solve = |per_section: bool, max_spacing: Option<f64>| {
+            let mut inputs = SteadyInputs {
+                coeff_contraction: Some(if per_section { 0.0 } else { 0.6 }),
+                max_spacing,
+                ..two_section_reach(30.0, 10.0)
+            };
+            if per_section {
+                inputs.cross_sections[0].coeff_contraction = Some(0.6);
+            }
+            solve_steady(&inputs).wsel[0]
+        };
+        for spacing in [None, Some(10.0)] {
+            assert!((solve(true, spacing) - solve(false, spacing)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn friction_slope_methods_match_their_definitions() {
+        // Equal discharge, K ratio 2:1 → friction slopes 1 and 4.
+        let slope = |code: u8| {
+            FrictionSlopeMethod::from_option(Some(code))
+                .slope(2.0, 2.0, 2.0, 1.0)
+                .unwrap()
+        };
+        assert!((slope(0) - 16.0 / 9.0).abs() < 1e-12);
+        assert!((slope(1) - 2.5).abs() < 1e-12);
+        assert!((slope(2) - 2.0).abs() < 1e-12);
+        assert!((slope(3) - 1.6).abs() < 1e-12);
+        assert_eq!(FrictionSlopeMethod::from_option(None), FrictionSlopeMethod::AverageConveyance);
+    }
+
+    /// 10 m channel with wide, shallow overbanks on both sides.
+    fn compound_section(station: f64) -> CrossSection {
+        CrossSection {
+            x: vec![0.0, 0.0, 50.0, 50.0, 60.0, 60.0, 110.0, 110.0],
+            y: vec![6.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0, 6.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.04],
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..metric_rect_channel(station, 0.0)
+        }
+    }
+
+    #[test]
+    fn overbank_lengths_weight_the_reach_by_discharge() {
+        let solve = |left: Option<f64>, right: Option<f64>, spacing: Option<f64>| {
+            let inputs = SteadyInputs {
+                cross_sections: vec![compound_section(500.0), compound_section(0.0)],
+                flow_rate: 150.0,
+                downstream_wsel: Some(3.5),
+                reach_lengths_left: left.map(|l| vec![l, 0.0]),
+                reach_lengths_right: right.map(|l| vec![l, 0.0]),
+                max_spacing: spacing,
+                ..Default::default()
+            };
+            solve_steady(&inputs).wsel[0]
+        };
+        let base = solve(None, None, None);
+        assert_eq!(solve(Some(500.0), Some(500.0), None), base);
+        assert_eq!(solve(Some(0.0), Some(-1.0), None), base, "unset lengths use the channel");
+        // Symmetric overbanks: shortening either side has the same effect.
+        let left = solve(Some(250.0), None, None);
+        assert!(left < base - 1e-3);
+        assert!((solve(None, Some(250.0), None) - left).abs() < 1e-9);
+        // Interpolated nodes inherit the ratio.
+        assert!(solve(Some(250.0), None, Some(50.0)) < solve(None, None, Some(50.0)) - 1e-3);
+
+        // Weighted length against a hand calculation at one depth.
+        let row = compound_section(0.0).compute_properties_at_elevation(3.5);
+        let overbank = (50.0 * 1.5) * (75.0_f64 / 51.5).powf(2.0 / 3.0) / 0.04;
+        let wall_n_ratio = row.conveyance_left / overbank;
+        assert!((wall_n_ratio - 1.0).abs() < 0.02, "left overbank conveyance {wall_n_ratio}");
+        let reach = StepReach {
+            length_channel: 500.0,
+            length_left: 250.0,
+            length_right: 500.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::default(),
+        };
+        let expected = 500.0 - 250.0 * row.conveyance_left / row.conveyance;
+        assert!((reach.weighted_length(150.0, &row, 150.0, &row) - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn critical_depth_minimizes_energy_on_compound_sections() {
+        let table = compound_section(0.0).generate_lookup_table(200);
+        let q = 120.0;
+        let energy = |depth: f64| {
+            let row = table.interpolate(depth);
+            depth + row.alpha * (q / row.area).powi(2) / (2.0 * G_METRIC)
+        };
+        let critical = solve_critical_depth_table(&table, q);
+        let lowest = (20..600)
+            .map(|i| energy(i as f64 * 0.01))
+            .fold(f64::INFINITY, f64::min);
+        assert!((energy(critical) - lowest).abs() < 1e-3);
+        // A simple rectangle keeps the closed-form answer.
+        let rect = metric_rect_channel(0.0, 0.0);
+        let width = rect.x[2] - rect.x[1];
+        let expected = ((30.0 / width).powi(2) / G_METRIC).cbrt();
+        let got = solve_critical_depth_table(&rect.generate_lookup_table(200), 30.0);
+        assert!((got - expected).abs() < 2e-3, "{got} vs {expected}");
+    }
+
+    #[test]
+    fn levee_excludes_area_behind_it_from_velocity() {
+        let solve = |levee: Option<f64>| {
+            let mut inputs = SteadyInputs {
+                cross_sections: vec![compound_section(100.0), compound_section(0.0)],
+                flow_rate: 100.0,
+                downstream_wsel: Some(3.0),
+                ..Default::default()
+            };
+            if let Some(crest) = levee {
+                inputs.levee_left_stations = Some(vec![50.0; 2]);
+                inputs.levee_left_elevations = Some(vec![crest; 2]);
+            }
+            solve_steady(&inputs)
+        };
+        let open = solve(None);
+        let protected = solve(Some(5.0));
+        let overtopped = solve(Some(2.5));
+        // Downstream at WSEL 3: 130 m² in total, 50 m² of it behind the left levee.
+        assert!((open.velocity[1] - 100.0 / 130.0).abs() < 1e-3);
+        assert!((protected.velocity[1] - 100.0 / 80.0).abs() < 1e-3);
+        assert!((overtopped.velocity[1] - open.velocity[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn warnings_describe_assumed_water_levels() {
+        let clean = solve_steady(&two_section_reach(30.0, 30.0));
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+
+        let mut low_tailwater = two_section_reach(30.0, 30.0);
+        low_tailwater.downstream_wsel = Some(0.1);
+        let warnings = solve_steady(&low_tailwater).warnings;
+        assert!(warnings.iter().any(|w| w.contains("below critical depth")), "{warnings:?}");
+
+        // A steep reach has no subcritical balance upstream.
+        let mut steep = two_section_reach(30.0, 30.0);
+        steep.cross_sections[0].y = vec![15.0, 10.0, 10.0, 15.0];
+        steep.cross_sections.insert(0, metric_rect_channel(100.0, 20.0));
+        let warnings = solve_steady(&steep).warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("defaulted to critical depth at station 50.00")),
+            "{warnings:?}"
+        );
+
+        let mut high = two_section_reach(30.0, 30.0);
+        high.downstream_wsel = Some(9.0);
+        let warnings = solve_steady(&high).warnings;
+        assert!(warnings.iter().any(|w| w.contains("above the end")), "{warnings:?}");
     }
 
     #[test]

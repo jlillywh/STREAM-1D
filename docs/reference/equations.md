@@ -15,11 +15,14 @@ $$n_c = \left[ \frac{P_{bottom} n_{bottom}^{1.5} + P_{top} n_{top}^{1.5}}{P_{tot
 The Standard Step Method solves the 1D Energy Equation between two adjacent cross-sections:
 $$WSEL_2 + \alpha_2 \frac{V_2^2}{2g} = WSEL_1 + \alpha_1 \frac{V_1^2}{2g} + h_f + h_o$$
 where:
-* $\alpha_1, \alpha_2$ are velocity-head coefficients (implemented as $1.0$ in the Standard Step sweep). Culvert outlet-control energy uses $\alpha \approx 1.3$ on adjacent approach/departure velocities (see Section 5B).
-* Friction loss ($h_f$) is calculated using the average conveyance:
+* $\alpha_1, \alpha_2$ are velocity-head coefficients from the conveyance split between overbanks and channel. Culvert outlet-control energy uses $\alpha \approx 1.3$ on adjacent approach/departure velocities (see Section 5B).
+* Section 2 is the upstream section in a subcritical sweep. $L$ is the channel distance, or with `reach_lengths_left` / `reach_lengths_right` the flow-weighted mean of the left overbank, channel and right overbank distances.
+* Friction loss ($h_f$) uses the average conveyance by default; `friction_slope_method` selects the average, geometric mean or harmonic mean of the two friction slopes instead:
   $$h_f = L \bar{S}_f = L \left( \frac{Q}{\bar{K}} \right)^2, \quad \bar{K} = \frac{K_1 + K_2}{2}$$
 * Minor expansion/contraction losses are represented by $h_o$:
   $$h_o = C_{c/e} \left| \alpha_2 \frac{V_2^2}{2g} - \alpha_1 \frac{V_1^2}{2g} \right|$$
+  The contraction coefficient applies when the velocity head increases downstream, the expansion coefficient when it decreases. A section's own coefficients cover the reach from it to the next section downstream.
+* Critical depth is the depth of minimum specific energy $y + \alpha Q^2 / (2 g A^2)$.
 
 ### 3. Mixed Regime Selection (Specific Force / Momentum)
 For mixed regime profiles (`regime = 2`), subcritical and supercritical sweeps are both computed; at each cross-section the result with the **higher specific force** is selected:
