@@ -37,7 +37,9 @@ class CrossSection:
         ineffective_flow_areas: Optional[Dict[str, List[Dict[str, float]]]] = None,
         coeff_contraction: Optional[float] = None,
         coeff_expansion: Optional[float] = None,
+        guide_banks: Optional[Dict[str, Any]] = None,
     ):
+        self.guide_banks = guide_banks
         self.station = station
         self.x = x
         self.y = y
@@ -69,6 +71,8 @@ class CrossSection:
             res['coeff_contraction'] = self.coeff_contraction
         if self.coeff_expansion is not None:
             res['coeff_expansion'] = self.coeff_expansion
+        if self.guide_banks is not None:
+            res['guide_banks'] = self.guide_banks
         return res
 
 
@@ -76,8 +80,73 @@ def _cross_sections_to_dict(items: list) -> list:
     return [xs.to_dict() if hasattr(xs, "to_dict") else xs for xs in items]
 
 
+def _to_plain(value: Any) -> Any:
+    """Convert any `CrossSection` inside nested lists to its dict form."""
+    if isinstance(value, (list, tuple)):
+        return [_to_plain(v) for v in value]
+    return value.to_dict() if hasattr(value, "to_dict") else value
+
+
 def _internal_cross_sections_to_dict(items: list) -> list:
     return [_cross_sections_to_dict(group) for group in items]
+
+# Inputs given one value per cross section, in `cross_sections` order.
+_PER_SECTION_FIELDS = (
+    'flow_rates',
+    'levee_left_stations',
+    'levee_left_elevations',
+    'levee_right_stations',
+    'levee_right_elevations',
+    'reach_lengths_left',
+    'reach_lengths_right',
+)
+
+# Engine inputs accepted by `SteadyInputs(...)` as keyword arguments and passed through as given.
+# See docs/wasm_api.types.ts for types and docs/reference/api_changelog.md for meaning.
+_PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
+    'densify_reach_modifier_policy',
+    'culvert_approach_reach_stations',
+    'culvert_departure_reach_stations',
+    'culvert_roadway_stations',
+    'culvert_roadway_elevations',
+    'inline_structure_stations',
+    'inline_structure_lengths',
+    'inline_structure_crest_elevs',
+    'inline_structure_weir_coeffs',
+    'inline_structure_weir_lengths',
+    'inline_structure_approach_reach_stations',
+    'inline_structure_departure_reach_stations',
+    'inline_structure_roadway_stations',
+    'inline_structure_roadway_elevations',
+    'bridge_opening_blockage_factors',
+    'bridge_pier_debris_widths',
+    'bridge_pier_debris_heights',
+    'bridge_ice_thicknesses',
+    'bridge_ice_modes',
+    'bridge_deck_ice_thicknesses',
+    'bridge_pier_footing_top_elevations',
+    'bridge_pier_footing_widths',
+    'bridge_pier_footing_bottom_elevations',
+    'bridge_pier_nosing_lengths',
+    'bridge_pier_nosing_widths',
+    'bridge_deck_vent_left_stations',
+    'bridge_deck_vent_right_stations',
+    'bridge_deck_vent_stations',
+    'bridge_deck_vent_widths',
+    'bridge_deck_vent_invert_elevations',
+    'bridge_deck_vent_soffit_elevations',
+    'bridge_deck_vent_discharge_coefficients',
+    'bridge_deck_vent_types',
+    'bridge_approach_cross_sections',
+    'bridge_departure_cross_sections',
+    'bridge_approach_reach_stations',
+    'bridge_departure_reach_stations',
+    'bridge_approach_guide_banks',
+    'bridge_departure_guide_banks',
+    'bridge_roadway_embankments',
+    'friction_slope_method',
+)
+
 
 class SteadyInputs:
     def __init__(
@@ -203,11 +272,18 @@ class SteadyInputs:
         junction_main_station: Optional[float] = None,
         # Discharge at each cross section, in cross_sections order (overrides flow_rate)
         flow_rates: Optional[List[float]] = None,
+        **engine_fields: Any,
     ):
-        if flow_rates is not None and len(flow_rates) != len(cross_sections):
-            raise ValueError(
-                f"flow_rates has {len(flow_rates)} values for {len(cross_sections)} cross sections"
-            )
+        unknown = sorted(set(engine_fields) - set(_PASSTHROUGH_FIELDS))
+        if unknown:
+            raise TypeError(f"SteadyInputs got unexpected arguments: {', '.join(unknown)}")
+        for name in _PER_SECTION_FIELDS:
+            values = flow_rates if name == 'flow_rates' else engine_fields.get(name)
+            if values is not None and len(values) != len(cross_sections):
+                raise ValueError(
+                    f"{name} has {len(values)} values for {len(cross_sections)} cross sections"
+                )
+        self.engine_fields = engine_fields
         self.flow_rates = flow_rates
         self.cross_sections = cross_sections
         self.flow_rate = flow_rate
@@ -456,12 +532,16 @@ class SteadyInputs:
             res['tributary_flow_rate'] = self.tributary_flow_rate
         if self.junction_main_station is not None:
             res['junction_main_station'] = self.junction_main_station
+        for name, value in self.engine_fields.items():
+            if value is not None:
+                res[name] = _to_plain(value)
         return res
 
 def solve_steady(inputs: Any) -> dict:
     """
     Executes a steady-state gradually varied backwater sweep.
-    Returns a dictionary of result arrays (wsel, critical_wsel, velocity, area, top_width, froude, eg_slope).
+    Returns a dictionary of result arrays (wsel, critical_wsel, velocity, area, top_width, froude, eg_slope)
+    plus `warnings`, a list of messages about approximate parts of the profile (empty when clean).
     Inputs can be a SteadyInputs instance or a dictionary.
     """
     if hasattr(inputs, "to_dict"):

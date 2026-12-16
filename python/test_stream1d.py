@@ -413,3 +413,35 @@ def test_flow_rates_length_mismatch():
         st.SteadyInputs(
             cross_sections=[_rect(100.0), _rect(0.0)], flow_rate=15.0, flow_rates=[15.0],
         )
+
+
+def test_engine_fields_reach_the_solver():
+    def solve(**fields):
+        return st.solve_steady(st.SteadyInputs(
+            cross_sections=[_rect(200.0), _rect(100.0), _rect(0.0)],
+            flow_rate=60.0, downstream_wsel=1.5, **fields,
+        ))
+
+    base = solve()
+    assert base["warnings"] == []
+    assert solve(friction_slope_method=1)["wsel"][0] != base["wsel"][0]
+    weir = solve(
+        inline_structure_stations=[50.0], inline_structure_crest_elevs=[2.0],
+        inline_structure_weir_coeffs=[1.7], inline_structure_weir_lengths=[30.0],
+    )
+    assert weir["wsel"][1] > 2.0 > base["wsel"][1]
+
+
+def test_engine_fields_are_checked():
+    sections = [_rect(100.0), _rect(0.0)]
+    with pytest.raises(TypeError, match="unexpected arguments: flow_rat"):
+        st.SteadyInputs(cross_sections=sections, flow_rate=15.0, flow_rat=[1.0])
+    with pytest.raises(ValueError, match="reach_lengths_left has 1 values for 2"):
+        st.SteadyInputs(cross_sections=sections, flow_rate=15.0, reach_lengths_left=[1.0])
+
+
+def test_low_tailwater_warns():
+    result = st.solve_steady(st.SteadyInputs(
+        cross_sections=[_rect(100.0), _rect(0.0)], flow_rate=60.0, downstream_wsel=0.1,
+    ))
+    assert any("below critical depth" in w for w in result["warnings"])
