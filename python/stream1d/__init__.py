@@ -34,7 +34,7 @@ class CrossSection:
         unit_system: str = "Metric",
         is_overbank: Optional[List[bool]] = None,
         blocked_obstructions: Optional[List[Dict[str, List[float]]]] = None,
-        ineffective_flow_areas: Optional[Dict[str, List[Dict[str, float]]]] = None,
+        ineffective_flow_areas: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         coeff_contraction: Optional[float] = None,
         coeff_expansion: Optional[float] = None,
         guide_banks: Optional[Dict[str, Any]] = None,
@@ -145,6 +145,16 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'bridge_departure_guide_banks',
     'bridge_roadway_embankments',
     'friction_slope_method',
+    'bridge_computation_methods',
+    'bridge_upstream_distances',
+    'bridge_deck_stations_downstream',
+    'bridge_deck_low_elevations_downstream',
+    'bridge_deck_high_elevations_downstream',
+    'bridge_pier_drag_coeffs',
+    'bridge_yarnell_coeffs',
+    'bridge_min_weir_elevations',
+    'junction_method',
+    'junction_tributary_length',
 )
 
 

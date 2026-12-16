@@ -13,11 +13,12 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Steady GVF | Subcritical, supercritical, mixed; standard step |
 | Friction slope | Average conveyance (default), average slope, geometric, harmonic (`friction_slope_method`) |
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
-| Steady junction | One tributary on main stem (subcritical) |
-| Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow, levees, guide banks |
+| Steady junction | One tributary on main stem (subcritical); equal water level or energy method (`junction_method`) |
+| Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
 | Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`); no gates |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage |
-| Bridges | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
+| Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell or the highest; pressure/weir or energy for high flow |
+| Bridges, opening method | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
 
 ## Major gaps
 
@@ -54,11 +55,23 @@ Intentional remaining differences vs HEC: [`development/pressure_weir_combined_f
 
 | Scenario | Gate |
 |----------|------|
-| `conspan_steady_linked` | ±0.03 ft |
+| `conspan_steady_linked` | ±0.015 ft |
 | `simple_channel` (open channel) | ±0.005 ft |
 | `reach_mild` (open channel) | ±0.03 ft |
 
-The Bald Eagle regression (178 sections, Rust suite) agrees within 0.17 ft on average and 1.5 ft at worst. Its fixture has no ineffective flow areas or overbank lengths.
+Steady HEC-RAS example projects, compared in the Rust suite:
+
+| Project | Agreement |
+|---------|-----------|
+| Bald Eagle Creek: 178 sections, 10 bridges | 0.013 ft mean, 0.19 ft maximum |
+| Example 2, Beaver Creek, 14,000 cfs over the road | 0.05 ft mean, 0.31 ft maximum |
+| Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
+| Example 10, stream junction, energy method | within 0.01 ft |
+| Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
+
+Known difference: at a section with two critical depths, the two programs can choose different ones.
+
+Permanent ineffective areas follow the HEC-RAS manual ("water is allowed to go over top of the ineffective flow area"). The manual gives no formula for the wetted perimeter of that upper water; STREAM-1D uses the ground below it. No HEC-RAS example covers this case.
 
 See [`verification/oracle/README.md`](../verification/oracle/README.md).
 

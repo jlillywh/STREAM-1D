@@ -22,7 +22,10 @@ where:
 * Minor expansion/contraction losses are represented by $h_o$:
   $$h_o = C_{c/e} \left| \alpha_2 \frac{V_2^2}{2g} - \alpha_1 \frac{V_1^2}{2g} \right|$$
   The contraction coefficient applies when the velocity head increases downstream, the expansion coefficient when it decreases. A section's own coefficients cover the reach from it to the next section downstream.
+* Conveyance: the channel is one part. Each overbank has a new part after every dry gap and at every change of Manning's n, and the conveyances of the parts are added.
 * Critical depth is the depth of minimum specific energy $y + \alpha Q^2 / (2 g A^2)$.
+
+**Junction:** by default all reaches share the water level of the junction section. With `junction_method: 1`, the energy equation above is applied from the junction section, at the combined flow, to the last section of each upstream reach. The main-stem distance is the station difference and the tributary distance is `junction_tributary_length`.
 
 ### 3. Mixed Regime Selection (Specific Force / Momentum)
 For mixed regime profiles (`regime = 2`), subcritical and supercritical sweeps are both computed; at each cross-section the result with the **higher specific force** is selected:
@@ -110,7 +113,7 @@ Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInp
 #### B. Outlet Control (Energy losses)
 The outlet control upstream elevation is computed via energy headwater balance:
 $$WSEL_{outlet} = WSEL_{down} + \alpha_{down} \frac{V_{down}^2}{2g} + h_e + h_f + h_o - \alpha_{up} \frac{V_{up}^2}{2g}$$
-where $\alpha_{down} = \alpha_{up} \approx 1.3$ on contracted approach/departure channel velocities in outlet control:
+where $V$ and $\alpha$ are those of the sections next to the culvert (§7B). Inlet control gives an energy level, so $\alpha_{up} V_{up}^2 / 2g$ is subtracted from it too:
 * **Entrance Loss:** $h_e = K_e \frac{V_{barrel}^2}{2g}$
 * **Exit Loss (Velocity Head Recovery):** $h_o = K_x \max\left(0, \frac{V_{barrel}^2}{2g} - \alpha_{down} \frac{V_{down}^2}{2g}\right)$
 * **Friction Loss:** $h_f = L S_f$ (where friction slope $S_f$ utilizes composite Manning's $n_c$ and hydraulic radius $R_{barrel}$ evaluated at the barrel depth $y_{barrel} = \max(y_c, \min(D, y_{down}))$).
@@ -134,6 +137,14 @@ Before computing losses, the solver classifies low flow by comparing downstream 
 * **Class C** — completely supercritical through the bridge (downstream Froude $\geq 1$ below the low chord); solved with supercritical momentum and pier drag.
 
 Set `bridge_low_flow_methods` per bridge: `0` = auto (classify A/B/C; Class A uses Yarnell when piers are present, WSPRO when abutments dominate, else energy), `1` = Yarnell, `2` = momentum, `3` = energy (standard step through the obstructed opening), `4` = WSPRO (FHWA contracted-opening energy with discharge coefficient `C` from `bridge_wspro_coeffs`, default 0.8). Friction in energy/WSPRO uses opening length $L_{open}$ along the **BU → BD** path by default (`bridge_friction_weighting: 0`): explicit face `CrossSection.station` values (summing interior cuts when provided), else the densified BU–BD interval spacing, else `bridge_lengths` when faces coincide (legacy). With `bridge_friction_weighting: 1`, HEC-RAS three-segment friction adds approach→BU and BD→departure reaches (`bridge_approach_friction_lengths` / `bridge_departure_friction_lengths` override auto station spacing). Skew applies $L' = L/\cos\theta$ per segment. Interior bridge cuts split opening friction into sub-reaches with conveyance at each node (WSEL interpolated BU → BD). Class B uses energy/WSPRO (with segment friction) when momentum fails, when methods `3`/`4` are selected, or when `bridge_friction_weighting: 1` (momentum cannot represent approach/departure friction).
+
+#### A2. HEC-RAS four-section method (API v42)
+`bridge_computation_methods: 1` solves the bridge between the cross section above it (2) and the one below it (3). BU and BD, just inside the faces, take their ground from sections 2 and 3, with the deck, abutments and piers taken out. Deck, pier and abutment stations are cross-section stations in the geometry's units.
+
+* **Lengths:** section 2 to the deck is `bridge_upstream_distances`, the deck width is `bridge_lengths`, and the rest is below the bridge. The interval is not split by `max_spacing`.
+* **Low flow** (`bridge_low_flow_methods`): `3` energy through 3 → BD → BU → 2; `2` momentum, with pier drag, friction and bed weight; `1` Yarnell; `5`–`7` the highest upstream energy of energy + momentum, energy + Yarnell, or all three. The class (A, B, C) follows from the momentum at the most constricted section.
+* **High flow** (`bridge_high_flow_methods`): `1` keeps the energy method. `0` uses pressure flow (sluice gate until the downstream low chord is under water, then orifice) when its energy is higher than the low-flow answer, and combines it with weir flow over the road, reduced for submergence. `bridge_pressure_flow_coeffs_inlet: 0` uses the HEC-RAS coefficient curve.
+* **Outputs:** `bridge_flow_types` and `bridge_q_weirs`.
 
 #### B. Low Flow Pier Loss (Yarnell Equation, Class A)
 For Class A low flow with piers and auto/Yarnell method selected, the water surface rise from the downstream section to the upstream section is computed with the HEC-RAS Yarnell equation:
@@ -231,12 +242,13 @@ Optional `bridge_roadway_embankments[b]` (steady/unsteady) and `roadway_embankme
 
 #### H0. Geometry modifiers — blocked vs ineffective vs bridge ineffective
 
-Three HEC-RAS cross-section modifiers change how properties are computed. They are **not interchangeable**.
+These HEC-RAS cross-section modifiers change how properties are computed. They are **not interchangeable**.
 
 | Modifier | Where defined | Coordinate frame | Below threshold | Storage `area` | Conveyance `active_area` / `conveyance` |
 |----------|---------------|------------------|-----------------|----------------|----------------------------------------|
 | **Blocked obstruction** | `blocked_obstructions` on `CrossSection` | Reach lateral `x` | WSEL below obstruction **crest** | **Removed** (raises effective bed) | **Removed** |
 | **Normal ineffective** | `ineffective_flow_areas` (alias `ineffective_areas`) on `CrossSection` | Reach lateral `x` | WSEL `<` block **activation elevation** | **Retained** (ponds storage) | **Removed** in ineffective zones |
+| **Permanent ineffective** | a block with `permanent: true` | Reach lateral `x` | Same as normal ineffective | **Retained** | Below the activation elevation: **removed** at every water level. Above it: carries flow, with the ground below as its wetted perimeter |
 | **Bridge ineffective** | `bridge_ineffective_*` on steady/unsteady inputs; or `ineffective_flow_areas` on explicit BU/BD cuts | Opening station `s` (legacy fields, shifted by `bridge_opening_reach_station_origins`); reach `x` on BU/BD `CrossSection` | Same as normal ineffective | Same as normal ineffective | Same as normal ineffective |
 
 **Choosing a modifier**
@@ -397,6 +409,6 @@ When cross-sections are subdivided into channel and overbank zones (`is_overbank
 * **Implementation:** Geometry tables include a **`channel_area`** lookup (main channel only). At cross-sections adjacent to bridges and culverts, Standard Step and Yarnell pier losses use `channel_area` instead of total area where subdivision is present.
 
 #### B. Culvert Outlet Velocity Head ($\alpha$)
-In culvert **outlet control**, contracted approach/departure velocities use a velocity-head multiplier of $\alpha \approx 1.3$ on the downstream and upstream channel velocities when evaluating exit-loss and energy balance terms. The general Standard Step sweep between cross-sections uses $\alpha = 1.0$.
+The velocity heads next to a culvert use the active area and the velocity coefficient $\alpha$ of the section when it has its own ineffective areas. Any other section uses its channel area with $\alpha = 1$.
 
 ---

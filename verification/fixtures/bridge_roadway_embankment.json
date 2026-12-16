@@ -9,7 +9,7 @@
       "left_blocked_elevations_m": [1.5, 6.5],
       "right_blocked_stations_m": [20.0, 26.0],
       "right_blocked_elevations_m": [6.5, 1.5],
-      "expected_upstream_wsel_m": 2.502817
+      "expected_upstream_wsel_m": 2.520945
     }
   ]
 }

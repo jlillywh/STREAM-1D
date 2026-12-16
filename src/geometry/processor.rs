@@ -180,11 +180,15 @@ fn segment_blocked_t_splits(
     splits
 }
 
-/// One HEC-RAS normal ineffective-flow block (station boundary + activation elevation).
+/// One HEC-RAS ineffective-flow block (station boundary + activation elevation).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct IneffectiveBlock {
     pub station: f64,
     pub elevation: f64,
+    /// A normal block carries flow at full depth once the water is above `elevation`. With a
+    /// permanent block, the water below `elevation` never carries flow.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permanent: bool,
 }
 
 /// Ineffective-flow blocks per side (OR logic). See `docs/reference/equations.md` §H0.
@@ -197,6 +201,19 @@ pub struct IneffectiveFlowAreas {
 impl IneffectiveFlowAreas {
     pub fn is_configured(&self) -> bool {
         !self.left_blocks.is_empty() || !self.right_blocks.is_empty()
+    }
+
+    fn blocks_at(&self, x: f64) -> impl Iterator<Item = &IneffectiveBlock> {
+        let left = self.left_blocks.iter().filter(move |b| x < b.station);
+        left.chain(self.right_blocks.iter().filter(move |b| x > b.station))
+    }
+
+    /// Top of the permanently ineffective water at `x`, when the water level is above it.
+    pub fn permanent_top_at(&self, x: f64, wsel: f64) -> Option<f64> {
+        self.blocks_at(x)
+            .filter(|b| b.permanent && wsel >= b.elevation)
+            .map(|b| b.elevation)
+            .reduce(f64::max)
     }
 
     /// Combine two ineffective definitions with HEC-RAS OR semantics (any matching block applies).
@@ -224,6 +241,7 @@ impl IneffectiveFlowAreas {
             .map(|(&station, &elevation)| IneffectiveBlock {
                 station,
                 elevation,
+                permanent: false,
             })
             .collect()
     }
@@ -304,6 +322,7 @@ impl IneffectiveFlowAreas {
         let scale_block = |b: IneffectiveBlock| IneffectiveBlock {
             station: b.station * scale,
             elevation: b.elevation * scale,
+            permanent: b.permanent,
         };
         Self {
             left_blocks: self.left_blocks.iter().copied().map(scale_block).collect(),
@@ -554,19 +573,70 @@ impl CrossSection {
             };
         }
 
+        /// Totals for a zone, plus the subarea being filled. Overbanks have a subarea for every
+        /// wet piece cut off by dry ground and for every Manning's n, as in HEC-RAS.
+        #[derive(Default)]
         struct ZoneProperties {
             area: f64,
             perimeter: f64,
             top_width: f64,
-            sum_pn15: f64,
+            sub_area: f64,
+            sub_perimeter: f64,
+            sub_pn15: f64,
+            closed_conveyance: f64,
+            last_end: Option<(f64, f64)>,
         }
 
-        let mut lob = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
-        let mut ch  = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
-        let mut rob = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
-        let mut lob_active = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
-        let mut ch_active  = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
-        let mut rob_active = ZoneProperties { area: 0.0, perimeter: 0.0, top_width: 0.0, sum_pn15: 0.0 };
+        impl ZoneProperties {
+            fn subarea_conveyance(&self) -> f64 {
+                if self.sub_perimeter <= 1e-9 {
+                    return 0.0;
+                }
+                let comp_n = (self.sub_pn15 / self.sub_perimeter).powf(2.0 / 3.0);
+                if comp_n <= 1e-9 {
+                    return 0.0;
+                }
+                let r = self.sub_area / self.sub_perimeter;
+                (1.0 / comp_n) * self.sub_area * r.powf(2.0 / 3.0)
+            }
+
+            fn conveyance(&self) -> f64 {
+                self.closed_conveyance + self.subarea_conveyance()
+            }
+
+            fn add_wall(&mut self, height: f64, n: f64) {
+                self.perimeter += height;
+                self.sub_perimeter += height;
+                self.sub_pn15 += height * n.powf(1.5);
+            }
+
+            /// Adds the piece from `xa` to `xb`. With `split`, a gap before it or a new `n`
+            /// closes the subarea.
+            fn add(&mut self, xa: f64, xb: f64, area: f64, wetted: f64, n: f64, scale: f64, split: bool) {
+                if split {
+                    if let Some((end, last_n)) = self.last_end {
+                        if xa > end + 1e-6 || (n - last_n).abs() > 1e-9 {
+                            self.closed_conveyance += self.subarea_conveyance();
+                            (self.sub_area, self.sub_perimeter, self.sub_pn15) = (0.0, 0.0, 0.0);
+                        }
+                    }
+                }
+                self.last_end = Some((xb, n));
+                self.area += area * scale;
+                self.perimeter += wetted * scale;
+                self.top_width += (xb - xa).abs() * scale;
+                self.sub_area += area * scale;
+                self.sub_perimeter += wetted * scale;
+                self.sub_pn15 += wetted * n.powf(1.5) * scale;
+            }
+        }
+
+        let mut lob = ZoneProperties::default();
+        let mut ch  = ZoneProperties::default();
+        let mut rob = ZoneProperties::default();
+        let mut lob_active = ZoneProperties::default();
+        let mut ch_active  = ZoneProperties::default();
+        let mut rob_active = ZoneProperties::default();
 
         let mut is_subdivided = false;
         let mut left_bank_x = 0.0;
@@ -584,13 +654,43 @@ impl CrossSection {
             }
         }
 
+        // --- Vertical boundary walls at the survey edge points ---
+        // When WSE rises above the leftmost or rightmost survey point, the channel
+        // is bounded by an implicit vertical wall at that station.  These walls
+        // contribute wetted perimeter (which reduces R = A/P and therefore
+        // conveyance) but no additional area or top-width.  Without this term the
+        // conveyance jumped discontinuously as WSE crossed an edge elevation,
+        // causing the solver to snap WSE downward to compensate.
+        // Left edge wall  (x[0], y[0]), which belongs to the first subarea.
+        if elev > self.y[0] {
+            let wall_h = elev - self.y[0];
+            let n_left = self.get_manning_n(self.x[0]);
+            let (zone, zone_active) = if is_subdivided && self.x[0] >= left_bank_x {
+                // Edge is inside or right of channel bank — assign to ch or rob
+                if self.x[0] > right_bank_x {
+                    (&mut rob, &mut rob_active)
+                } else {
+                    (&mut ch, &mut ch_active)
+                }
+            } else {
+                (&mut lob, &mut lob_active)
+            };
+            zone.add_wall(wall_h, n_left);
+            zone_active.add_wall(wall_h, n_left);
+        }
+
         for i in 0..n_pts - 1 {
             let x1 = self.x[i];
             let y1 = self.y[i];
             let x2 = self.x[i + 1];
             let y2 = self.y[i + 1];
 
-            let splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
+            let mut splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
+            if let Some(i) = ineffective.filter(|_| x2 > x1) {
+                let edges = i.left_blocks.iter().chain(&i.right_blocks);
+                splits.extend(edges.map(|b| (b.station - x1) / (x2 - x1)).filter(|t| *t > 0.0 && *t < 1.0));
+                splits.sort_by(f64::total_cmp);
+            }
             for split in splits.windows(2) {
                 let t1 = split[0];
                 let t2 = split[1];
@@ -634,7 +734,6 @@ impl CrossSection {
                 let seg_area = 0.5 * (seg_height_a + seg_height_b) * seg_width;
                 let x_mid = 0.5 * (xa + xb);
                 let n_val = self.get_manning_n(x_mid);
-                let sum_pn15_contrib = seg_wetted_len * n_val.powf(1.5);
                 let is_ineffective = ineffective
                     .filter(|i| i.is_configured())
                     .map(|i| segment_is_ineffective(x_mid, elev, i))
@@ -662,107 +761,39 @@ impl CrossSection {
 
                 let active_scale = if is_ineffective || is_levee_inactive { 0.0 } else { guide_frac };
 
-                let add_active =
-                    |zone: &mut ZoneProperties, scale: f64| {
-                        if scale > 1e-9 {
-                            zone.area += seg_area * scale;
-                            zone.perimeter += seg_wetted_len * scale;
-                            zone.top_width += seg_width * scale;
-                            zone.sum_pn15 += sum_pn15_contrib * scale;
-                        }
-                    };
-
-                if is_subdivided {
-                    if x_mid < left_bank_x {
-                        lob.area += seg_area;
-                        lob.perimeter += seg_wetted_len;
-                        lob.top_width += seg_width;
-                        lob.sum_pn15 += sum_pn15_contrib;
-                        add_active(&mut lob_active, active_scale);
-                    } else if x_mid > right_bank_x {
-                        rob.area += seg_area;
-                        rob.perimeter += seg_wetted_len;
-                        rob.top_width += seg_width;
-                        rob.sum_pn15 += sum_pn15_contrib;
-                        add_active(&mut rob_active, active_scale);
-                    } else {
-                        ch.area += seg_area;
-                        ch.perimeter += seg_wetted_len;
-                        ch.top_width += seg_width;
-                        ch.sum_pn15 += sum_pn15_contrib;
-                        add_active(&mut ch_active, active_scale);
-                    }
+                let (zone, zone_active, split) = if is_subdivided && x_mid < left_bank_x {
+                    (&mut lob, &mut lob_active, true)
+                } else if is_subdivided && x_mid > right_bank_x {
+                    (&mut rob, &mut rob_active, true)
                 } else {
-                    ch.area += seg_area;
-                    ch.perimeter += seg_wetted_len;
-                    ch.top_width += seg_width;
-                    ch.sum_pn15 += sum_pn15_contrib;
-                    add_active(&mut ch_active, active_scale);
+                    (&mut ch, &mut ch_active, false)
+                };
+                zone.add(xa, xb, seg_area, seg_wetted_len, n_val, 1.0, split);
+                if active_scale > 1e-9 {
+                    let idle = ineffective
+                        .and_then(|i| i.permanent_top_at(x_mid, elev))
+                        .map_or(0.0, |top| mean_depth_below(top, ya, yb) * seg_width);
+                    zone_active.add(xa, xb, seg_area - idle, seg_wetted_len, n_val, active_scale, split);
                 }
             }
         }
 
-        // --- Vertical boundary walls at the survey edge points ---
-        // When WSE rises above the leftmost or rightmost survey point, the channel
-        // is bounded by an implicit vertical wall at that station.  These walls
-        // contribute wetted perimeter (which reduces R = A/P and therefore
-        // conveyance) but no additional area or top-width.  Without this term the
-        // conveyance jumped discontinuously as WSE crossed an edge elevation,
-        // causing the solver to snap WSE downward to compensate.
-        {
-            // Left edge wall  (x[0], y[0])
-            let left_edge_y = self.y[0];
-            if elev > left_edge_y {
-                let wall_h = elev - left_edge_y;
-                let n_left = self.get_manning_n(self.x[0]);
-                let wall_pn15 = wall_h * n_left.powf(1.5);
-                if is_subdivided && self.x[0] >= left_bank_x {
-                    // Edge is inside or right of channel bank — assign to ch or rob
-                    if self.x[0] > right_bank_x {
-                        rob.perimeter += wall_h;
-                        rob.sum_pn15  += wall_pn15;
-                        rob_active.perimeter += wall_h;
-                        rob_active.sum_pn15  += wall_pn15;
-                    } else {
-                        ch.perimeter += wall_h;
-                        ch.sum_pn15  += wall_pn15;
-                        ch_active.perimeter += wall_h;
-                        ch_active.sum_pn15  += wall_pn15;
-                    }
+        // Right edge wall  (x[n-1], y[n-1]), which belongs to the last subarea.
+        if elev > self.y[n_pts - 1] {
+            let wall_h = elev - self.y[n_pts - 1];
+            let n_right = self.get_manning_n(self.x[n_pts - 1]);
+            let (zone, zone_active) = if is_subdivided && self.x[n_pts - 1] <= right_bank_x {
+                // Edge is inside or left of channel bank — assign to ch or lob
+                if self.x[n_pts - 1] < left_bank_x {
+                    (&mut lob, &mut lob_active)
                 } else {
-                    lob.perimeter += wall_h;
-                    lob.sum_pn15  += wall_pn15;
-                    lob_active.perimeter += wall_h;
-                    lob_active.sum_pn15  += wall_pn15;
+                    (&mut ch, &mut ch_active)
                 }
-            }
-
-            // Right edge wall  (x[n-1], y[n-1])
-            let right_edge_y = self.y[n_pts - 1];
-            if elev > right_edge_y {
-                let wall_h = elev - right_edge_y;
-                let n_right = self.get_manning_n(self.x[n_pts - 1]);
-                let wall_pn15 = wall_h * n_right.powf(1.5);
-                if is_subdivided && self.x[n_pts - 1] <= right_bank_x {
-                    // Edge is inside or left of channel bank — assign to ch or lob
-                    if self.x[n_pts - 1] < left_bank_x {
-                        lob.perimeter += wall_h;
-                        lob.sum_pn15  += wall_pn15;
-                        lob_active.perimeter += wall_h;
-                        lob_active.sum_pn15  += wall_pn15;
-                    } else {
-                        ch.perimeter += wall_h;
-                        ch.sum_pn15  += wall_pn15;
-                        ch_active.perimeter += wall_h;
-                        ch_active.sum_pn15  += wall_pn15;
-                    }
-                } else {
-                    rob.perimeter += wall_h;
-                    rob.sum_pn15  += wall_pn15;
-                    rob_active.perimeter += wall_h;
-                    rob_active.sum_pn15  += wall_pn15;
-                }
-            }
+            } else {
+                (&mut rob, &mut rob_active)
+            };
+            zone.add_wall(wall_h, n_right);
+            zone_active.add_wall(wall_h, n_right);
         }
 
         let clip_active = ineffective.filter(|i| i.is_configured()).is_some()
@@ -781,20 +812,7 @@ impl CrossSection {
         } else {
             lob.top_width + ch.top_width + rob.top_width
         };
-        let get_conveyance = |zone: &ZoneProperties| -> f64 {
-            if zone.perimeter > 1e-9 {
-                let comp_n = (zone.sum_pn15 / zone.perimeter).powf(2.0 / 3.0);
-                if comp_n > 1e-9 {
-                    let r = zone.area / zone.perimeter;
-                    (1.0 / comp_n) * zone.area * r.powf(2.0 / 3.0)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            }
-        };
-
+        let get_conveyance = ZoneProperties::conveyance;
 
         let active_area = if clip_active {
             lob_active.area + ch_active.area + rob_active.area
@@ -867,17 +885,19 @@ impl CrossSection {
 /// OR-logic: any left block with `x < station` and WSEL `< elevation`, or any right block with
 /// `x > station` and WSEL `< elevation`, marks the segment ineffective (no conveyance; storage kept).
 fn segment_is_ineffective(x_mid: f64, elev: f64, ineffective: &IneffectiveFlowAreas) -> bool {
-    for block in &ineffective.left_blocks {
-        if x_mid < block.station && elev < block.elevation {
-            return true;
-        }
+    ineffective.blocks_at(x_mid).any(|b| elev < b.elevation)
+}
+
+/// Mean height of the part of a straight ground piece that lies below `top`.
+fn mean_depth_below(top: f64, ya: f64, yb: f64) -> f64 {
+    let (low, high) = (ya.min(yb), ya.max(yb));
+    if top >= high {
+        top - 0.5 * (low + high)
+    } else if top <= low {
+        0.0
+    } else {
+        0.5 * (top - low).powi(2) / (high - low)
     }
-    for block in &ineffective.right_blocks {
-        if x_mid > block.station && elev < block.elevation {
-            return true;
-        }
-    }
-    false
 }
 
 /// Resolve ineffective blocks for one cross section: optional face override plus `CrossSection` data.
@@ -1866,6 +1886,38 @@ mod tests {
         assert!((row.area - expected_area_m2).abs() < 5e-3, "Area: expected {}, got {}", expected_area_m2, row.area);
         assert!((row.perimeter - expected_perimeter_m).abs() < 1e-4, "Perimeter: expected {}, got {}", expected_perimeter_m, row.perimeter);
         assert!((row.top_width - expected_top_width_m).abs() < 1e-4, "Top width: expected {}, got {}", expected_top_width_m, row.top_width);
+    }
+
+    #[test]
+    fn permanent_ineffective_water_never_flows() {
+        let mut xs = CrossSection {
+            x: vec![0.0, 0.0, 10.0, 10.0, 30.0, 30.0],
+            y: vec![10.0, 2.0, 2.0, 0.0, 0.0, 10.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        // The block edge lies inside the second ground segment.
+        let areas = |permanent| IneffectiveFlowAreas {
+            left_blocks: vec![IneffectiveBlock { station: 20.0, elevation: 5.0, permanent }],
+            right_blocks: vec![],
+        };
+        let row = |xs: &CrossSection, z: f64| {
+            xs.compute_properties_at_elevation_with_ineffective(z, xs.ineffective_flow_areas.as_ref())
+        };
+        for permanent in [false, true] {
+            xs.ineffective_flow_areas = Some(areas(permanent));
+            assert!((row(&xs, 4.0).active_area - 40.0).abs() < 1e-9);
+            assert!((row(&xs, 4.0).area - 100.0).abs() < 1e-9);
+        }
+        // Above the block: 10 x 6 m on the right, plus the top metre over 20 m on the left.
+        let permanent = row(&xs, 6.0);
+        assert!((permanent.active_area - 80.0).abs() < 1e-9);
+        xs.ineffective_flow_areas = Some(areas(false));
+        let normal = row(&xs, 6.0);
+        assert!((normal.active_area - 160.0).abs() < 1e-9);
+        assert!(permanent.conveyance < normal.conveyance);
     }
 
     #[test]

@@ -88,10 +88,12 @@ fn build_conspan_inputs_from_json(v: &serde_json::Value) -> SteadyInputs {
             is_overbank: xs
                 .get("is_overbank")
                 .and_then(|v| Some(v.as_array()?.iter().map(|b| b.as_bool().unwrap()).collect())),
-            coeff_contraction: None,
-            coeff_expansion: None,
+            coeff_contraction: xs["coeff_contraction"].as_f64(),
+            coeff_expansion: xs["coeff_expansion"].as_f64(),
             blocked_obstructions: None,
-            ineffective_flow_areas: None,
+            ineffective_flow_areas: xs
+                .get("ineffective_flow_areas")
+                .map(|areas| serde_json::from_value(areas.clone()).unwrap()),
             guide_banks: None,
         });
     }
@@ -132,6 +134,9 @@ fn build_conspan_inputs_from_json(v: &serde_json::Value) -> SteadyInputs {
     let params = &v["parameters"];
     let mut inputs = SteadyInputs::default();
     inputs.cross_sections = cross_sections;
+    let lengths = |key: &str| xs_raw.iter().map(|xs| xs[key].as_f64()).collect();
+    inputs.reach_lengths_left = lengths("ds_reach_lob");
+    inputs.reach_lengths_right = lengths("ds_reach_rob");
     inputs.flow_rate = 1000.0;
     inputs.num_slices = Some(params["vertical_slices"].as_u64().unwrap_or(100) as usize);
     inputs.coeff_contraction = Some(0.1);

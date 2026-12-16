@@ -1784,8 +1784,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     } else {
         params.us_velocity
     };
-    // Apply velocity distribution coefficient alpha (~1.3 for contracted sections near culverts)
-    let us_vel_hd = (us_vel_ft * us_vel_ft) / (2.0 * G_ENGLISH) * 1.3;
+    let us_vel_hd = (us_vel_ft * us_vel_ft) / (2.0 * G_ENGLISH);
 
     let ds_vel_ft = if params.units == UnitSystem::Metric {
         params.ds_velocity / FT_TO_M
@@ -1886,6 +1885,8 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     if wsel_crest > wsel_inlet {
         wsel_inlet = wsel_crest;
     }
+    // Inlet control gives an energy level. Turn it into a water level, as for outlet control.
+    wsel_inlet -= us_vel_hd;
 
     let wsel_outlet = compute_gvf_outlet_control(
         &geom,

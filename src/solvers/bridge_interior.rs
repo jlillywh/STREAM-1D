@@ -26,7 +26,7 @@ fn shift_ineffective_stations(
 ) -> IneffectiveFlowAreas {
     let shift = |b: IneffectiveBlock| IneffectiveBlock {
         station: b.station + station_offset,
-        elevation: b.elevation,
+        ..b
     };
     IneffectiveFlowAreas {
         left_blocks: areas.left_blocks.iter().copied().map(shift).collect(),
@@ -1144,6 +1144,35 @@ fn bridge_length_user_steady(inputs: &crate::solvers::steady::SteadyInputs, b_id
         .unwrap_or(0.0)
 }
 
+/// Reach ends of bridge `b_idx`: its faces, or the cross sections around it for the four-section
+/// method.
+fn bridge_interval_ends(
+    inputs: &crate::solvers::steady::SteadyInputs,
+    b_idx: usize,
+    center: f64,
+    raw_units: UnitSystem,
+    interior: &BridgeInteriorInput,
+) -> BridgeFaceStations {
+    if crate::solvers::steady::bridge_uses_four_sections(inputs, b_idx) {
+        let stations = inputs.cross_sections.iter().map(|xs| xs.station);
+        let above = stations.clone().filter(|&s| s > center).fold(f64::INFINITY, f64::min);
+        let below = stations.filter(|&s| s <= center).fold(f64::NEG_INFINITY, f64::max);
+        if above.is_finite() && below.is_finite() {
+            return BridgeFaceStations {
+                bu_station_m: user_length_to_metric(above, raw_units),
+                bd_station_m: user_length_to_metric(below, raw_units),
+            };
+        }
+    }
+    resolve_bridge_face_stations_metric(
+        center,
+        raw_units,
+        interior.bu.as_ref(),
+        interior.bd.as_ref(),
+        bridge_length_user_steady(inputs, b_idx),
+    )
+}
+
 /// Insert BU/BD/internal nodes and return bridge interval index per bridge (`None` if unmatched).
 pub fn apply_bridge_reach_layout_steady(
     inputs: &crate::solvers::steady::SteadyInputs,
@@ -1162,14 +1191,11 @@ pub fn apply_bridge_reach_layout_steady(
 
     for (b_idx, &center) in centers.iter().enumerate() {
         let interior = interior_from_steady(inputs, b_idx);
-        let faces = resolve_bridge_face_stations_metric(
-            center,
-            raw_units,
-            interior.bu.as_ref(),
-            interior.bd.as_ref(),
-            bridge_length_user_steady(inputs, b_idx),
-        );
+        let faces = bridge_interval_ends(inputs, b_idx, center, raw_units, &interior);
         face_list.push(faces);
+        if crate::solvers::steady::bridge_uses_four_sections(inputs, b_idx) {
+            continue;
+        }
         all_cuts.extend(layout_cuts_for_bridge(
             &interior,
             faces,
@@ -1227,13 +1253,7 @@ pub fn re_resolve_bridge_intervals(
         .enumerate()
         .map(|(b_idx, &center)| {
             let interior = interior_from_steady(inputs, b_idx);
-            let faces = resolve_bridge_face_stations_metric(
-                center,
-                raw_units,
-                interior.bu.as_ref(),
-                interior.bd.as_ref(),
-                bridge_length_user_steady(inputs, b_idx),
-            );
+            let faces = bridge_interval_ends(inputs, b_idx, center, raw_units, &interior);
             find_bridge_face_interval(faces, stations)
         })
         .collect()

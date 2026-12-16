@@ -26,6 +26,6 @@
     "live_ras_optional": true,
     "notes": "ConSpan.csv is a profile export from running the linked .g01 + .p01 + .f01 project. Use --live-ras to re-run HEC-RAS when installed (requires ras-commander and a compatible HEC-RAS version)."
   },
-  "tolerance_ft": 0.03,
+  "tolerance_ft": 0.015,
   "quantity": "wsel"
 }

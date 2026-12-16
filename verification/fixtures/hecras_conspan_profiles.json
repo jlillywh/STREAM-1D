@@ -1,6 +1,6 @@
 {
   "source": "HEC-RAS ConSpan reach export (ConSpan.csv)",
-  "tolerance_ft": 0.06,
+  "tolerance_ft": 0.015,
   "project": "conspan_project_12.json",
   "profiles": [
     {

@@ -40,7 +40,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -71,7 +71,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 650.0,
+      "ds_reach_rob": 500.0
     },
     {
       "rm": 20.422,
@@ -112,7 +116,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -143,7 +147,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 650.0,
+      "ds_reach_rob": 500.0
     },
     {
       "rm": 20.308,
@@ -184,7 +192,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -215,7 +223,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 300.0,
+      "ds_reach_rob": 350.0
     },
     {
       "rm": 20.251,
@@ -256,7 +268,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -287,7 +299,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 70.0,
+      "ds_reach_rob": 70.0
     },
     {
       "rm": 20.238,
@@ -336,7 +352,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -371,7 +387,25 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.3,
+      "coeff_expansion": 0.5,
+      "ds_reach_lob": 57.0,
+      "ds_reach_rob": 57.0,
+      "ineffective_flow_areas": {
+        "left_blocks": [
+          {
+            "station": 976.0,
+            "elevation": 33.7
+          }
+        ],
+        "right_blocks": [
+          {
+            "station": 1024.0,
+            "elevation": 33.7
+          }
+        ]
+      }
     },
     {
       "rm": 20.227,
@@ -420,7 +454,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -455,7 +489,25 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.3,
+      "coeff_expansion": 0.5,
+      "ds_reach_lob": 100.0,
+      "ds_reach_rob": 100.0,
+      "ineffective_flow_areas": {
+        "left_blocks": [
+          {
+            "station": 979.0,
+            "elevation": 33.0
+          }
+        ],
+        "right_blocks": [
+          {
+            "station": 1021.0,
+            "elevation": 33.0
+          }
+        ]
+      }
     },
     {
       "rm": 20.208,
@@ -504,7 +556,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -539,7 +591,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.3,
+      "coeff_expansion": 0.5,
+      "ds_reach_lob": 100.0,
+      "ds_reach_rob": 100.0
     },
     {
       "rm": 20.189,
@@ -580,7 +636,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -611,7 +667,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 600.0,
+      "ds_reach_rob": 550.0
     },
     {
       "rm": 20.095,
@@ -652,7 +712,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -683,7 +743,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 500.0,
+      "ds_reach_rob": 450.0
     },
     {
       "rm": 20,
@@ -724,7 +788,7 @@
         0.04,
         0.04,
         0.04,
-        0.04,
+        0.1,
         0.1,
         0.1
       ],
@@ -755,7 +819,11 @@
         true
       ],
       "left_overbank_n": 0.1,
-      "right_overbank_n": 0.1
+      "right_overbank_n": 0.1,
+      "coeff_contraction": 0.1,
+      "coeff_expansion": 0.3,
+      "ds_reach_lob": 0.0,
+      "ds_reach_rob": 0.0
     }
   ],
   "culvert_stations": [

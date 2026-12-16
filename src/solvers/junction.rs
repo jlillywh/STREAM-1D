@@ -18,6 +18,8 @@ fn strip_junction_fields(inputs: &SteadyInputs) -> SteadyInputs {
         tributary_cross_sections: None,
         tributary_flow_rate: None,
         junction_main_station: None,
+        junction_method: None,
+        junction_tributary_length: None,
         flow_rates: None,
         levee_left_stations: None,
         levee_left_elevations: None,
@@ -148,7 +150,10 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     let junction_wsel = wsel_at_station(&ds_result, &ds_sections, junction_station)
         .expect("junction WSEL missing from downstream main solve");
 
-    // 2) Main channel upstream of junction: Q_main, downstream BC = junction WSEL
+    let by_energy = inputs.junction_method == Some(1);
+
+    // 2) Main channel upstream of junction: Q_main, downstream BC = junction WSEL. The energy
+    // method gives the junction section the combined flow, so the step across it has losses.
     let us_sections = filter_main_upstream(&inputs.cross_sections, junction_station);
     assert!(
         us_sections.len() >= 1,
@@ -159,6 +164,13 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     us_inputs.cross_sections = us_sections.clone();
     us_inputs.flow_rate = q_main;
     us_inputs.flow_rates = flow_rates_for_sections(inputs, &us_sections, 0.0);
+    if by_energy {
+        let mut flows = us_inputs.flow_rates.take().unwrap_or_else(|| vec![q_main; us_sections.len()]);
+        if let Some(last) = flows.last_mut() {
+            *last += q_trib;
+        }
+        us_inputs.flow_rates = Some(flows);
+    }
     copy_section_arrays(inputs, &us_sections, &mut us_inputs);
     us_inputs.regime = 0;
     us_inputs.downstream_wsel = Some(junction_wsel);
@@ -178,7 +190,27 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
     trib_inputs.culvert_stations = None;
     trib_inputs.bridge_stations = None;
 
-    let trib_result = solve_steady_single_reach(&trib_inputs);
+    if by_energy {
+        let mouth = trib_sections.iter().map(|xs| xs.station).fold(f64::INFINITY, f64::min);
+        let junction = find_section_index(&inputs.cross_sections, junction_station).unwrap();
+        let mut section = inputs.cross_sections[junction].clone();
+        section.station = mouth - inputs.junction_tributary_length.unwrap_or(0.0).max(0.01);
+        let combined = ds_inputs
+            .flow_rates
+            .as_ref()
+            .and_then(|q| q.get(find_section_index(&ds_sections, junction_station)?))
+            .copied()
+            .unwrap_or(q_main + q_trib);
+        let mut flows = vec![q_trib; trib_sections.len()];
+        flows.push(combined);
+        trib_inputs.cross_sections.push(section);
+        trib_inputs.flow_rates = Some(flows);
+    }
+
+    let mut trib_result = solve_steady_single_reach(&trib_inputs);
+    for values in [&mut trib_result.wsel, &mut trib_result.velocity, &mut trib_result.froude] {
+        values.truncate(trib_sections.len());
+    }
 
     // 4) Merge main-channel profiles back into original cross-section order
     let mut out_wsel = vec![0.0; inputs.cross_sections.len()];
@@ -288,6 +320,16 @@ pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
 
     SteadyResult {
         warnings,
+        bridge_flow_types: merge_culvert_controls(
+            inputs.bridge_stations.as_deref(),
+            ds_result.bridge_flow_types.as_deref(),
+            us_result.bridge_flow_types.as_deref(),
+        ),
+        bridge_q_weirs: merge_culvert_f64(
+            inputs.bridge_stations.as_deref(),
+            ds_result.bridge_q_weirs.as_deref(),
+            us_result.bridge_q_weirs.as_deref(),
+        ),
         wsel: out_wsel,
         critical_wsel: out_yc,
         velocity: out_vel,
@@ -391,6 +433,28 @@ mod tests {
             coeff_expansion: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn energy_method_adds_losses_across_the_junction() {
+        let mut inputs: SteadyInputs = serde_json::from_value(serde_json::json!({
+            "cross_sections": [], "flow_rate": 20.0, "num_slices": 100, "regime": 0,
+            "tributary_flow_rate": 10.0, "junction_main_station": 100.0, "downstream_wsel": 2.0,
+        }))
+        .unwrap();
+        inputs.cross_sections = vec![rect(200.0, 0.2, 0.03), rect(100.0, 0.1, 0.03), rect(0.0, 0.0, 0.03)];
+        inputs.tributary_cross_sections = Some(vec![rect(100.0, 0.2, 0.03), rect(0.0, 0.1, 0.03)]);
+        let level = solve_steady_junction(&inputs);
+        inputs.junction_method = Some(1);
+        inputs.junction_tributary_length = Some(50.0);
+        let energy = solve_steady_junction(&inputs);
+
+        assert_eq!(level.wsel[1], energy.wsel[1]);
+        let tributary = energy.tributary_wsel.unwrap();
+        assert_eq!(tributary.len(), 2);
+        // Slower water upstream stands higher than at the junction.
+        assert!(tributary[1] > level.tributary_wsel.unwrap()[1] + 0.01);
+        assert!(energy.wsel[0] > level.wsel[0]);
     }
 
     #[test]

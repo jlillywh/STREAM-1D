@@ -12,10 +12,12 @@ export interface BlockedObstruction {
   elevations: number[];
 }
 
-/** One normal ineffective-flow block (reach lateral `station`, activation `elevation`). */
+/** One ineffective-flow block (reach lateral `station`, activation `elevation`). */
 export interface IneffectiveBlock {
   station: number;
   elevation: number;
+  /** When true, the water below `elevation` never carries flow, even after the water rises above it. */
+  permanent?: boolean;
 }
 
 /** Normal ineffective flow (OR across blocks). See equations.md §H0. */
@@ -173,7 +175,28 @@ export interface BridgeArrays {
   bridge_abutment_left_top_profile_elevations?: number[][];
   bridge_abutment_right_top_profile_stations?: number[][];
   bridge_abutment_right_top_profile_elevations?: number[][];
-  /** Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO. */
+  /**
+   * 0 = STREAM-1D opening method (default). 1 = HEC-RAS four-section method: the bridge is solved
+   * between the cross sections on each side of it, and deck, pier and abutment stations are
+   * cross-section stations. See equations.md §A2.
+   */
+  bridge_computation_methods?: number[];
+  /** Four-section method: distance from the upstream cross section to the deck (default: centred). */
+  bridge_upstream_distances?: number[];
+  /** Four-section method: deck on the downstream face (default: the upstream deck). */
+  bridge_deck_stations_downstream?: number[][];
+  bridge_deck_low_elevations_downstream?: number[][];
+  bridge_deck_high_elevations_downstream?: number[][];
+  /** Four-section method: pier drag coefficient for momentum and pier K for Yarnell (default: from the pier shape). */
+  bridge_pier_drag_coeffs?: number[];
+  bridge_yarnell_coeffs?: number[];
+  /** Four-section method: lowest water level that can flow over the road (0 = the lowest high chord). */
+  bridge_min_weir_elevations?: number[];
+  /**
+   * Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO.
+   * Four-section method only: 5 = highest of energy and momentum, 6 = highest of energy and
+   * Yarnell, 7 = highest of all three. There, 0 and 4 use energy.
+   */
   bridge_low_flow_methods?: number[];
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
   bridge_high_flow_methods?: number[];
@@ -378,6 +401,10 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   tributary_cross_sections?: CrossSection[];
   tributary_flow_rate?: number;
   junction_main_station?: number;
+  /** 0 = same water level in all reaches at the junction (default), 1 = HEC-RAS energy method. */
+  junction_method?: number;
+  /** Energy method: distance from the last tributary section to the junction section. */
+  junction_tributary_length?: number;
   /** Roadway profile stations per culvert (optional). */
   culvert_roadway_stations?: number[][];
   /** Roadway profile elevations per culvert (optional). */
@@ -466,6 +493,9 @@ export interface SteadyResult {
   tributary_wsel?: number[];
   tributary_velocity?: number[];
   tributary_froude?: number[];
+  /** Four-section bridges only, aligned with `bridge_stations`: flow type and flow over the road. */
+  bridge_flow_types?: string[];
+  bridge_q_weirs?: number[];
   /** Tier 1 — aligned with `culvert_stations`; omitted when no culverts modeled */
   culvert_control_types?: CulvertControlType[];
   /** Tier 2a — inlet-control headwater per culvert */

@@ -1,4 +1,5 @@
 mod coupling;
+pub mod four_section;
 mod geometry;
 mod headwater;
 mod high_flow;
