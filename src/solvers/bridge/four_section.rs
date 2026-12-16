@@ -121,6 +121,8 @@ pub struct FourSectionBridge<'a> {
     pub weir_coeff: f64,
     pub max_submergence: f64,
     pub min_weir_elevation: Option<f64>,
+    /// Critical levels found so far, as (section, flow, level). Start empty.
+    pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, f64, f64)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,7 +156,7 @@ impl Props {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Section {
+pub(crate) enum Section {
     Two,
     Bu,
     Bd,
@@ -235,6 +237,15 @@ impl FourSectionBridge<'_> {
 
     /// Water level of least energy. Inside the bridge the search stops at the deck.
     fn critical(&self, section: Section, q: f64) -> f64 {
+        let known = self.critical_levels.borrow().iter().find(|k| k.0 == section && k.1 == q).map(|k| k.2);
+        known.unwrap_or_else(|| {
+            let level = self.find_critical(section, q);
+            self.critical_levels.borrow_mut().push((section, q, level));
+            level
+        })
+    }
+
+    fn find_critical(&self, section: Section, q: f64) -> f64 {
         let bed = self.bed(section);
         let ground_top = self.face(section).0.xs.y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let top = match section {
@@ -248,8 +259,9 @@ impl FourSectionBridge<'_> {
         let step = (top - bed).max(1e-3) / n as f64;
         let best = (1..=n)
             .map(|i| bed + i as f64 * step)
-            .min_by(|a, b| energy(*a).total_cmp(&energy(*b)))
-            .unwrap_or(top);
+            .map(|w| (w, energy(w)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(top, |(w, _)| w);
         let (mut low, mut high) = ((best - step).max(bed), (best + step).min(top));
         for _ in 0..40 {
             let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
@@ -576,17 +588,20 @@ fn sluice_coeff(ratio: f64) -> f64 {
 /// Ground elevation at `x`, taken from the piece on the side that `inset` points to.
 fn ground_between(xs: &CrossSection, x: f64, inset: f64) -> f64 {
     let probe = x + inset;
-    for i in 0..xs.x.len() - 1 {
-        let (a, b) = (xs.x[i], xs.x[i + 1]);
-        if b > a && probe >= a && probe <= b {
-            return xs.y[i] + (x - a) / (b - a) * (xs.y[i + 1] - xs.y[i]);
-        }
-    }
     if probe < xs.x[0] {
-        xs.y[0]
-    } else {
-        xs.y[xs.y.len() - 1]
+        return xs.y[0];
     }
+    // First piece with a width that contains the probe.
+    let end = if probe > xs.x[0] {
+        xs.x.partition_point(|&v| v < probe)
+    } else {
+        xs.x.partition_point(|&v| v <= probe)
+    };
+    if end >= xs.x.len() {
+        return xs.y[xs.y.len() - 1];
+    }
+    let (a, b) = (xs.x[end - 1], xs.x[end]);
+    xs.y[end - 1] + (x - a) / (b - a) * (xs.y[end] - xs.y[end - 1])
 }
 
 /// Length of vertical face between two wet spans that meet at the same station.
@@ -615,7 +630,7 @@ fn integrate(
         xs.blocked_obstructions.iter().flatten().chain(abutments).cloned().collect();
     // Water below the top of a permanent ineffective area never flows, so it acts as ground.
     if let Some(i) = ineffective {
-        let left = i.left_blocks.iter().map(|b| (b, x_min, b.station));
+        let left = i.left_blocks.iter().map(|b| (b, b.start.unwrap_or(x_min), b.station));
         let right = i.right_blocks.iter().map(|b| (b, b.station, x_max));
         for (b, from, to) in left.chain(right) {
             if b.permanent && wsel >= b.elevation && to > from {
@@ -633,7 +648,7 @@ fn integrate(
     breaks.extend(&xs.n_stations);
     blocked.iter().flat_map(|b| b.iter()).for_each(|b| breaks.extend(&b.stations));
     if let Some(i) = ineffective {
-        breaks.extend(i.left_blocks.iter().chain(&i.right_blocks).map(|b| b.station));
+        breaks.extend(i.edges());
     }
     breaks.retain(|x| (x_min..=x_max).contains(x));
     breaks.sort_by(|a, b| a.total_cmp(b));
@@ -702,10 +717,7 @@ fn integrate(
             let tm = 0.5 * (c[0] + c[1]);
             let width = (c[1] - c[0]) * (w[1] - w[0]);
             let x_mid = w[0] + tm * (w[1] - w[0]);
-            let ineff = ineffective.is_some_and(|i| {
-                i.left_blocks.iter().any(|b| x_mid < b.station && wsel < b.elevation)
-                    || i.right_blocks.iter().any(|b| x_mid > b.station && wsel < b.elevation)
-            });
+            let ineff = ineffective.is_some_and(|i| i.is_ineffective_at(x_mid, wsel));
             let zone = zone_at(x_mid);
             let n15 = xs.get_manning_n(x_mid).powf(1.5);
             // Bottom and top lines of the water under and over the deck.

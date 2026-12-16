@@ -185,6 +185,10 @@ fn segment_blocked_t_splits(
 pub struct IneffectiveBlock {
     pub station: f64,
     pub elevation: f64,
+    /// Other edge of a left block that does not reach the end of the section: the area covers only
+    /// `start..station`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
     /// A normal block carries flow at full depth once the water is above `elevation`. With a
     /// permanent block, the water below `elevation` never carries flow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -203,8 +207,22 @@ impl IneffectiveFlowAreas {
         !self.left_blocks.is_empty() || !self.right_blocks.is_empty()
     }
 
+    /// True when water at `x` carries no flow at this water level.
+    pub fn is_ineffective_at(&self, x: f64, wsel: f64) -> bool {
+        self.blocks_at(x).any(|b| wsel < b.elevation)
+    }
+
+    /// Stations where an area begins or ends.
+    pub fn edges(&self) -> impl Iterator<Item = f64> + '_ {
+        let blocks = self.left_blocks.iter().chain(&self.right_blocks);
+        blocks.flat_map(|b| b.start.into_iter().chain([b.station]))
+    }
+
     fn blocks_at(&self, x: f64) -> impl Iterator<Item = &IneffectiveBlock> {
-        let left = self.left_blocks.iter().filter(move |b| x < b.station);
+        let left = self
+            .left_blocks
+            .iter()
+            .filter(move |b| x < b.station && b.start.is_none_or(|start| x > start));
         left.chain(self.right_blocks.iter().filter(move |b| x > b.station))
     }
 
@@ -241,6 +259,7 @@ impl IneffectiveFlowAreas {
             .map(|(&station, &elevation)| IneffectiveBlock {
                 station,
                 elevation,
+                start: None,
                 permanent: false,
             })
             .collect()
@@ -322,6 +341,7 @@ impl IneffectiveFlowAreas {
         let scale_block = |b: IneffectiveBlock| IneffectiveBlock {
             station: b.station * scale,
             elevation: b.elevation * scale,
+            start: b.start.map(|start| start * scale),
             permanent: b.permanent,
         };
         Self {
@@ -687,8 +707,7 @@ impl CrossSection {
 
             let mut splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
             if let Some(i) = ineffective.filter(|_| x2 > x1) {
-                let edges = i.left_blocks.iter().chain(&i.right_blocks);
-                splits.extend(edges.map(|b| (b.station - x1) / (x2 - x1)).filter(|t| *t > 0.0 && *t < 1.0));
+                splits.extend(i.edges().map(|x| (x - x1) / (x2 - x1)).filter(|t| *t > 0.0 && *t < 1.0));
                 splits.sort_by(f64::total_cmp);
             }
             for split in splits.windows(2) {
@@ -885,7 +904,7 @@ impl CrossSection {
 /// OR-logic: any left block with `x < station` and WSEL `< elevation`, or any right block with
 /// `x > station` and WSEL `< elevation`, marks the segment ineffective (no conveyance; storage kept).
 fn segment_is_ineffective(x_mid: f64, elev: f64, ineffective: &IneffectiveFlowAreas) -> bool {
-    ineffective.blocks_at(x_mid).any(|b| elev < b.elevation)
+    ineffective.is_ineffective_at(x_mid, elev)
 }
 
 /// Mean height of the part of a straight ground piece that lies below `top`.
@@ -1889,6 +1908,29 @@ mod tests {
     }
 
     #[test]
+    fn ineffective_area_inside_a_section_covers_only_its_own_width() {
+        let channel = |areas: &str| -> CrossSection {
+            serde_json::from_str(&format!(
+                r#"{{"station":0,"x":[0,0,100,100],"y":[10,0,0,10],"n_stations":[0],"n_values":[0.03],"unit_system":"Metric","ineffective_flow_areas":{areas}}}"#
+            ))
+            .unwrap()
+        };
+        let row = |xs: &CrossSection, z: f64| {
+            xs.compute_properties_at_elevation_with_ineffective(z, xs.ineffective_flow_areas.as_ref())
+        };
+        let inside = channel(r#"{"left_blocks":[{"start":30,"station":50,"elevation":4}],"right_blocks":[]}"#);
+        assert!((row(&inside, 3.0).area - 300.0).abs() < 1e-6);
+        assert!((row(&inside, 3.0).active_area - 240.0).abs() < 1e-6);
+        assert!((row(&inside, 5.0).active_area - 500.0).abs() < 1e-6);
+        let permanent = channel(r#"{"left_blocks":[{"start":30,"station":50,"elevation":4,"permanent":true}],"right_blocks":[]}"#);
+        assert!((row(&permanent, 5.0).active_area - 420.0).abs() < 1e-6);
+        // Other units keep the same share of the section.
+        let areas = inside.ineffective_flow_areas.as_ref().unwrap();
+        let feet = areas.convert_units(UnitSystem::Metric, UnitSystem::USCustomary);
+        assert!((feet.left_blocks[0].start.unwrap() - 30.0 / FT_TO_M).abs() < 1e-9);
+    }
+
+    #[test]
     fn permanent_ineffective_water_never_flows() {
         let mut xs = CrossSection {
             x: vec![0.0, 0.0, 10.0, 10.0, 30.0, 30.0],
@@ -1900,7 +1942,7 @@ mod tests {
         };
         // The block edge lies inside the second ground segment.
         let areas = |permanent| IneffectiveFlowAreas {
-            left_blocks: vec![IneffectiveBlock { station: 20.0, elevation: 5.0, permanent }],
+            left_blocks: vec![IneffectiveBlock { station: 20.0, elevation: 5.0, start: None, permanent }],
             right_blocks: vec![],
         };
         let row = |xs: &CrossSection, z: f64| {

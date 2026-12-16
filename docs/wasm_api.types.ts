@@ -16,6 +16,8 @@ export interface BlockedObstruction {
 export interface IneffectiveBlock {
   station: number;
   elevation: number;
+  /** Left blocks only: other edge of an area inside the section, which then covers `start` to `station`. */
+  start?: number;
   /** When true, the water below `elevation` never carries flow, even after the water rises above it. */
   permanent?: boolean;
 }

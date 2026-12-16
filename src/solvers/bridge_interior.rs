@@ -26,6 +26,7 @@ fn shift_ineffective_stations(
 ) -> IneffectiveFlowAreas {
     let shift = |b: IneffectiveBlock| IneffectiveBlock {
         station: b.station + station_offset,
+        start: b.start.map(|start| start + station_offset),
         ..b
     };
     IneffectiveFlowAreas {

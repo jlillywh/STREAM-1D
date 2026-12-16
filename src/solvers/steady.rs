@@ -1207,7 +1207,11 @@ pub fn solve_step_varying_flow(
         let scan = |direction: f64, limit: f64| {
             let mut a = best_y + direction * 1e-4;
             let mut ra = target_residual(a)?;
-            while direction * (limit - a) > 0.0 {
+            // At most 50 m: a runaway level would otherwise never reach the limit.
+            for _ in 0..2500 {
+                if direction * (limit - a) <= 0.0 {
+                    break;
+                }
                 let b = a + direction * 0.02;
                 let rb = target_residual(b)?;
                 if ra * rb <= 0.0 {
@@ -1541,6 +1545,7 @@ fn four_section_bridge<'a>(
         },
         max_submergence: positive(&inputs.bridge_max_weir_submergence).unwrap_or(0.98),
         min_weir_elevation: positive(&inputs.bridge_min_weir_elevations).map(|z| z * scale),
+        critical_levels: Default::default(),
     }
 }
 
@@ -3152,6 +3157,10 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         // We seed A_us from the downstream area as a first approximation
                         // (iterate once to improve), which is conservative but smooth.
                         let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
+                        // Nothing conveys downstream, so there is no slope to extend.
+                        if ds_row.conveyance < 1e-6 {
+                            return critical_wsels[i];
+                        }
                         let ds_area = ds_row.area.max(1e-6);
                         let q_ds = densified_q[i + 1].abs();
                         let hv_ds = (q_ds * q_ds) / (2.0 * G_METRIC * ds_area * ds_area);
@@ -7291,6 +7300,22 @@ mod tests {
         assert!((open.velocity[1] - 100.0 / 130.0).abs() < 1e-3);
         assert!((protected.velocity[1] - 100.0 / 80.0).abs() < 1e-3);
         assert!((overtopped.velocity[1] - open.velocity[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn section_dry_behind_its_levee_does_not_run_away() {
+        // The levee is past the end of the middle section, so nothing conveys there.
+        let mut inputs = SteadyInputs {
+            cross_sections: vec![compound_section(300.0), compound_section(200.0), compound_section(100.0), compound_section(0.0)],
+            flow_rate: 100.0,
+            downstream_wsel: Some(3.0),
+            ..Default::default()
+        };
+        inputs.levee_left_stations = Some(vec![0.0, 0.0, 1e4, 0.0]);
+        inputs.levee_left_elevations = Some(vec![0.0, 0.0, 50.0, 0.0]);
+        let result = solve_steady(&inputs);
+        assert!(result.wsel.iter().all(|w| (0.0..20.0).contains(w)), "{:?}", result.wsel);
+        assert!(!result.warnings.is_empty());
     }
 
     #[test]

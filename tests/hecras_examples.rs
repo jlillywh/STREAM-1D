@@ -12,6 +12,8 @@ struct Case {
     hecras_wsel: Vec<Option<f64>>,
     hecras_tributary_wsel: Option<Vec<Option<f64>>>,
     bridge_flow_type: Option<String>,
+    /// Flow over the road above a culvert, in the units of the example.
+    culvert_road_flow: Option<f64>,
     max_mean: f64,
     max_difference: f64,
 }
@@ -47,6 +49,10 @@ fn hecras_example_projects() {
         }
         if let Some(expected) = case.bridge_flow_type {
             assert_eq!(result.bridge_flow_types, Some(vec![expected]), "{}", case.name);
+        }
+        if let Some(expected) = case.culvert_road_flow {
+            let road = result.culvert_q_weirs.unwrap_or_default().iter().sum::<f64>();
+            assert!((road - expected).abs() <= 1.5, "{}: {road} over the road, HEC-RAS {expected}", case.name);
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

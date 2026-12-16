@@ -2024,15 +2024,24 @@ pub(crate) fn roadway_profile_weir_flow(
         if w <= 0.0 {
             continue;
         }
-        let crest_ft = 0.5 * (elevations_ft[i] + elevations_ft[i + 1]);
-        let head = (wsel_ft - crest_ft).max(0.0);
-        if head < 1e-9 {
+        // Integrate over the wet part of the segment, where the head varies linearly.
+        let (h0, h1) = (wsel_ft - elevations_ft[i], wsel_ft - elevations_ft[i + 1]);
+        let (low, high) = (h0.min(h1), h0.max(h1));
+        if high < 1e-9 {
             continue;
         }
-        let tail_above = (tw_ft - crest_ft).max(0.0);
+        let wet = if low >= 0.0 { w } else { w * high / (high - low) };
+        let low = low.max(0.0);
+        let mean_head_power = if high - low > 1e-6 {
+            0.4 * (high.powf(2.5) - low.powf(2.5)) / (high - low)
+        } else {
+            high.powf(1.5)
+        };
+        let head = 0.5 * (low + high);
+        let tail_above = (tw_ft - (wsel_ft - head)).max(0.0);
         let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
         let factor = bradley_weir_submergence_factor(submergence_ratio);
-        total_q += cw_us * w * head.powf(1.5) * factor;
+        total_q += cw_us * wet * mean_head_power * factor;
     }
     total_q
 }
@@ -2042,6 +2051,20 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
     let mut params = params.clone();
     normalize_culvert_params(&mut params);
     let q_total = params.q;
+    // A crossing without a road profile sends empty lists when another crossing has one.
+    if params.roadway_stations.as_ref().is_some_and(|v| v.len() < 2) {
+        params.roadway_stations = None;
+        params.roadway_elevations = None;
+    }
+    // Flow over the road is driven by the energy grade upstream, not by the water surface.
+    let velocity_head_ft = {
+        let v = if params.units == UnitSystem::Metric {
+            params.us_velocity / FT_TO_M
+        } else {
+            params.us_velocity
+        };
+        v * v / (2.0 * G_ENGLISH)
+    };
 
     let roadway_stations_ft: Option<Vec<f64>> = params.roadway_stations.as_ref().map(|v| {
         if params.units == UnitSystem::Metric {
@@ -2127,6 +2150,7 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
     }
 
     let get_q_weir_cfs = |wsel_f: f64| -> f64 {
+        let wsel_f = wsel_f + velocity_head_ft;
         if let (Some(ref sts), Some(ref els)) = (&roadway_stations_ft, &roadway_elevations_ft) {
             roadway_profile_weir_flow(cw_us, wsel_f, tw_ft, sts, els, params.skew_deg)
         } else {
@@ -2142,7 +2166,7 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
         barrel_full.wsel
     };
 
-    if wsel_full_ft <= crest_ft + 1e-6 {
+    if wsel_full_ft + velocity_head_ft <= crest_ft + 1e-6 {
         return assemble_culvert_result(&params, &barrel_full, q_total, 0.0, last_control);
     }
 

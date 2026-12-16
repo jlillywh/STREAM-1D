@@ -20,6 +20,7 @@ fn blocks_from_station_elevation_pairs(pairs: &[serde_json::Value]) -> Result<Ve
             Ok(IneffectiveBlock {
                 station,
                 elevation,
+                start: None,
                 permanent: false,
             })
         })
@@ -56,6 +57,7 @@ fn parse_side_pair_arrays(
                 elevation: e
                     .as_f64()
                     .ok_or_else(|| format!("{elevations_key} values must be numbers"))?,
+                start: None,
                 permanent: false,
             })
         })
