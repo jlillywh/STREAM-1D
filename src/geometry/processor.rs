@@ -40,18 +40,23 @@ pub struct CrossSection {
 pub const DEFAULT_COEFF_CONTRACTION: f64 = 0.1;
 pub const DEFAULT_COEFF_EXPANSION: f64 = 0.3;
 
+/// Contraction or expansion coefficient for the reach between two sections.
+///
+/// `contracting` means the velocity head rises in the direction of flow. As in HEC-RAS, a
+/// section's coefficients apply to the reach from it to the next section downstream, so pass
+/// the upstream section.
 pub fn ec_loss_coefficient(
     contracting: bool,
-    xs_higher_velocity: Option<&CrossSection>,
+    upstream_xs: Option<&CrossSection>,
     reach_contraction: f64,
     reach_expansion: f64,
 ) -> f64 {
     if contracting {
-        xs_higher_velocity
+        upstream_xs
             .and_then(|section| section.coeff_contraction)
             .unwrap_or(reach_contraction)
     } else {
-        xs_higher_velocity
+        upstream_xs
             .and_then(|section| section.coeff_expansion)
             .unwrap_or(reach_expansion)
     }
@@ -110,10 +115,20 @@ fn effective_bed_elevation(ground: f64, obstruction_top: Option<f64>) -> f64 {
     }
 }
 
+/// Fraction of a sub-segment by which obstruction tops are sampled inside its ends. An
+/// obstruction edge is a vertical face: sampling exactly on it would raise the bed of the
+/// neighbouring unobstructed sub-segment.
+const SPLIT_INSET: f64 = 1e-5;
+
 /// Parametric split points along a cross-section segment for blocked-obstruction boundaries.
+///
+/// Includes obstruction vertices and the points where an obstruction top crosses the
+/// ground line, so the effective bed is linear within every sub-segment.
 fn segment_blocked_t_splits(
     x1: f64,
+    y1: f64,
     x2: f64,
+    y2: f64,
     blocked: Option<&[BlockedObstruction]>,
 ) -> Vec<f64> {
     let mut splits = vec![0.0, 1.0];
@@ -137,6 +152,31 @@ fn segment_blocked_t_splits(
     }
     splits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+    let mut crossings = Vec::new();
+    for block in blocked.unwrap_or(&[]).iter().filter(|b| b.is_valid()) {
+        for pair in splits.windows(2) {
+            let (ta, tb) = (pair[0], pair[1]);
+            let inset = SPLIT_INSET * (tb - ta);
+            let height_above_ground = |t: f64| {
+                block
+                    .top_at(x1 + t * (x2 - x1))
+                    .map(|top| top - (y1 + t * (y2 - y1)))
+            };
+            if let (Some(ha), Some(hb)) =
+                (height_above_ground(ta + inset), height_above_ground(tb - inset))
+            {
+                if ha * hb < 0.0 {
+                    crossings.push(ta + (tb - ta) * ha / (ha - hb));
+                }
+            }
+        }
+    }
+    if !crossings.is_empty() {
+        splits.extend(crossings);
+        splits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+    }
     splits
 }
 
@@ -288,12 +328,24 @@ pub struct GeometryRow {
     pub active_channel_area: f64,
     /// Velocity distribution coefficient alpha.
     pub alpha: f64,
+    /// Share of `conveyance` carried by the left overbank (0 when not subdivided).
+    #[serde(default)]
+    pub conveyance_left: f64,
+    /// Share of `conveyance` carried by the right overbank (0 when not subdivided).
+    #[serde(default)]
+    pub conveyance_right: f64,
 }
 
 /// A lookup table mapping elevation to geometric properties.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeometryTable {
     pub rows: Vec<GeometryRow>,
+    /// Left levee `(station, crest)` in metric, kept so that sections evaluated at each WSEL
+    /// (ineffective areas, obstructions, guide banks) also respect it.
+    #[serde(default)]
+    pub levee_left: Option<(f64, Option<f64>)>,
+    #[serde(default)]
+    pub levee_right: Option<(f64, Option<f64>)>,
 }
 
 impl CrossSection {
@@ -497,6 +549,8 @@ impl CrossSection {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                conveyance_left: 0.0,
+                conveyance_right: 0.0,
             };
         }
 
@@ -536,7 +590,7 @@ impl CrossSection {
             let x2 = self.x[i + 1];
             let y2 = self.y[i + 1];
 
-            let splits = segment_blocked_t_splits(x1, x2, blocked);
+            let splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
             for split in splits.windows(2) {
                 let t1 = split[0];
                 let t2 = split[1];
@@ -545,8 +599,9 @@ impl CrossSection {
                 let sx2 = x1 + t2 * (x2 - x1);
                 let sy2 = y1 + t2 * (y2 - y1);
 
-                let eff_y1 = effective_bed_elevation(sy1, obstruction_top_at(sx1, blocked));
-                let eff_y2 = effective_bed_elevation(sy2, obstruction_top_at(sx2, blocked));
+                let eps = SPLIT_INSET * (sx2 - sx1);
+                let eff_y1 = effective_bed_elevation(sy1, obstruction_top_at(sx1 + eps, blocked));
+                let eff_y2 = effective_bed_elevation(sy2, obstruction_top_at(sx2 - eps, blocked));
 
                 let y_min_seg = eff_y1.min(eff_y2);
                 let y_max_seg = eff_y1.max(eff_y2);
@@ -801,6 +856,8 @@ impl CrossSection {
             active_area,
             active_channel_area,
             alpha,
+            conveyance_left: if is_subdivided { k_lob } else { 0.0 },
+            conveyance_right: if is_subdivided { k_rob } else { 0.0 },
         }
     }
 }
@@ -894,16 +951,11 @@ pub fn row_at_elevation(
             ineffective_ref,
             xs.blocked_obstructions.as_deref(),
             guide,
-            None,
-            None,
+            table.levee_left,
+            table.levee_right,
         )
     } else {
-        let row = table.interpolate(elev);
-        GeometryRow {
-            active_area: row.area,
-            active_channel_area: row.channel_area,
-            ..row
-        }
+        table.interpolate(elev)
     }
 }
 
@@ -921,12 +973,7 @@ pub fn geometry_row_at_elevation(
             return row_at_elevation(table, xs, elev, ineffective_override, guide);
         }
     }
-    let row = table.interpolate(elev);
-    GeometryRow {
-        active_area: row.area,
-        active_channel_area: row.channel_area,
-        ..row
-    }
+    table.interpolate(elev)
 }
 
 /// First moment of submerged area about the water surface, ineffective-aware when modifiers apply.
@@ -1058,7 +1105,7 @@ impl CrossSection {
             rows.push(metric_xs.compute_properties_at_elevation(el));
         }
 
-        GeometryTable { rows }
+        GeometryTable { rows, levee_left: None, levee_right: None }
     }
 
     /// Generates the full lookup table for this cross-section including levee parameters.
@@ -1076,7 +1123,7 @@ impl CrossSection {
             rows.push(metric_xs.compute_properties_at_elevation_with_levees(el, levee_left, levee_right));
         }
 
-        GeometryTable { rows }
+        GeometryTable { rows, levee_left, levee_right }
     }
 
     pub fn compute_properties_at_elevation_with_levees(
@@ -1085,7 +1132,14 @@ impl CrossSection {
         levee_left: Option<(f64, Option<f64>)>,
         levee_right: Option<(f64, Option<f64>)>,
     ) -> GeometryRow {
-        self.compute_properties_at_elevation_with_modifiers(elev, None, None, None, levee_left, levee_right)
+        self.compute_properties_at_elevation_with_modifiers(
+            elev,
+            None,
+            self.blocked_obstructions.as_deref(),
+            None,
+            levee_left,
+            levee_right,
+        )
     }
 }
 
@@ -1105,6 +1159,8 @@ impl GeometryTable {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                conveyance_left: 0.0,
+                conveyance_right: 0.0,
             };
         }
 
@@ -1132,6 +1188,11 @@ impl GeometryTable {
             } else {
                 last.conveyance
             };
+            let conveyance_ratio = if last.conveyance > 1e-9 {
+                new_conveyance / last.conveyance
+            } else {
+                1.0
+            };
             return GeometryRow {
                 elevation: target_elev,
                 area: new_area,
@@ -1142,6 +1203,8 @@ impl GeometryTable {
                 active_area: last.active_area + last.top_width * dy,
                 active_channel_area: last.active_channel_area + last.top_width * dy,
                 alpha: last.alpha,
+                conveyance_left: last.conveyance_left * conveyance_ratio,
+                conveyance_right: last.conveyance_right * conveyance_ratio,
             };
         }
 
@@ -1177,6 +1240,8 @@ impl GeometryTable {
             active_area: r1.active_area + t * (r2.active_area - r1.active_area),
             active_channel_area: r1.active_channel_area + t * (r2.active_channel_area - r1.active_channel_area),
             alpha: r1.alpha + t * (r2.alpha - r1.alpha),
+            conveyance_left: r1.conveyance_left + t * (r2.conveyance_left - r1.conveyance_left),
+            conveyance_right: r1.conveyance_right + t * (r2.conveyance_right - r1.conveyance_right),
         }
     }
 
@@ -1260,10 +1325,12 @@ pub fn interpolate_geometry_table(
             active_area: (1.0 - t) * row1.active_area + t * row2.active_area,
             active_channel_area: (1.0 - t) * row1.active_channel_area + t * row2.active_channel_area,
             alpha: (1.0 - t) * row1.alpha + t * row2.alpha,
+            conveyance_left: (1.0 - t) * row1.conveyance_left + t * row2.conveyance_left,
+            conveyance_right: (1.0 - t) * row1.conveyance_right + t * row2.conveyance_right,
         });
     }
 
-    (GeometryTable { rows }, z_interp)
+    (GeometryTable { rows, levee_left: None, levee_right: None }, z_interp)
 }
 
 #[cfg(test)]
@@ -1603,9 +1670,42 @@ mod tests {
         assert!(row_blocked.area < row_open.area);
         assert!(row_blocked.active_area < row_open.active_area);
         assert!(
-            row_open.area - row_blocked.area > 2.0,
-            "obstruction 12–18 m @ elev 2.0 should remove storage below WSEL 2.5"
+            (row_open.area - row_blocked.area - 1.0).abs() < 1e-3,
+            "obstruction 12–18 m @ elev 2.0 rises above the sloping bed only from x=16 to 18 (1.0 m²), removed {}",
+            row_open.area - row_blocked.area
         );
+    }
+
+    #[test]
+    fn blocked_obstruction_leaves_neighbouring_bed_unchanged() {
+        let block = |a: f64, b: f64, top: f64| BlockedObstruction {
+            stations: vec![a, b],
+            elevations: vec![top, top],
+        };
+        let area = |blocks: Vec<BlockedObstruction>| {
+            CrossSection {
+                station: 0.0,
+                x: vec![0.0, 0.0, 30.0, 30.0],
+                y: vec![8.0, 0.0, 0.0, 8.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                is_overbank: None,
+                coeff_contraction: None,
+                coeff_expansion: None,
+                blocked_obstructions: Some(blocks),
+                ineffective_flow_areas: None,
+                guide_banks: None,
+            }
+            .compute_properties_at_elevation(2.5)
+            .area
+        };
+        // Overtopped block mid-channel: 30×2.5 − 10×2.
+        let mid = area(vec![block(10.0, 20.0, 2.0)]);
+        assert!((mid - 55.0).abs() < 1e-3, "mid-channel block area {mid}");
+        // Fill on both sides above the water: only the 10 m opening conveys.
+        let sides = area(vec![block(0.0, 10.0, 5.0), block(20.0, 30.0, 5.0)]);
+        assert!((sides - 25.0).abs() < 1e-3, "side fill area {sides}");
     }
 
     #[test]
@@ -1846,6 +1946,8 @@ mod tests {
     #[test]
     fn geometry_table_extrapolation_handles_degenerate_last_row() {
         let table = GeometryTable {
+            levee_left: None,
+            levee_right: None,
             rows: vec![GeometryRow {
                 elevation: 1.0,
                 area: 0.0,
@@ -1856,6 +1958,8 @@ mod tests {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                conveyance_left: 0.0,
+                conveyance_right: 0.0,
             }],
         };
         let above = table.interpolate(3.0);

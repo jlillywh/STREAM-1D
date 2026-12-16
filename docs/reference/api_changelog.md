@@ -1,9 +1,10 @@
 # API changelog
 
-JSON/Python input schema version (`api_version` in WASM metadata). Current version: **40**.
+JSON/Python input schema version (`api_version` in WASM metadata). Current version: **41**.
 
 | Version | Change |
 |---------|--------|
+| 41 | **Results change.** Contraction and expansion coefficients were applied to the wrong direction of flow change and are now correct (open channel and bridge energy method); per-section `coeff_contraction` / `coeff_expansion` apply from a section to the next one downstream. Critical depth on compound sections is the minimum-energy depth. Flow cut off by a levee no longer counts toward velocity. New inputs: `reach_lengths_left`, `reach_lengths_right` (overbank distance to the next section downstream), `friction_slope_method` (`0` average conveyance, `1` average friction slope, `2` geometric, `3` harmonic). New output: `warnings` on the steady result |
 | 40 | Tapered culverts and bridge deck blockage: `culvert_tapered_types`, `culvert_tapered_face_spans`, `culvert_tapered_face_rises`, `culvert_tapered_falls`, `culvert_tapered_crest_weir_lengths`, `culvert_tapered_crest_weir_coeffs`, `culvert_tapered_face_chart_numbers`, `culvert_tapered_face_scale_numbers`, `culvert_tapered_throat_chart_numbers`, `culvert_tapered_throat_scale_numbers` |
 | 39 | Left/Right levee support: `levee_left_stations`, `levee_left_elevations`, `levee_right_stations`, `levee_right_elevations` in `SteadyInputs` to enforce overbank flow restrictions below levee elevations |
 | 38 | Direct FHWA HDS-5 chart and scale selection for culverts: `culvert_chart_numbers`, `culvert_scale_numbers` in steady/unsteady inputs and metadata |

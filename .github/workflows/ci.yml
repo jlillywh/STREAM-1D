@@ -46,3 +46,27 @@ jobs:
 
       - name: Build stream1d and execute verification notebook
         run: python3 scripts/run_verification_notebook.py
+
+  python-and-oracle:
+    name: Python tests and HEC-RAS oracle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build stream1d
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install maturin pytest -r requirements.txt
+          .venv/bin/maturin develop --release --features python
+
+      - name: Python tests
+        run: PYTHONPATH=python .venv/bin/python -m pytest python -q
+
+      - name: HEC-RAS oracle
+        run: PYTHONPATH=python .venv/bin/python verification/oracle/scripts/run_oracle_ci.py

@@ -430,8 +430,8 @@ mod tests {
         let inputs = crate::solvers::steady::SteadyInputs::default();
         let mut stations = vec![100.0, 0.0];
         let mut tables = vec![
-            GeometryTable { rows: vec![] },
-            GeometryTable { rows: vec![] },
+            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
         ];
         let mut z_mins = vec![0.0, 0.0];
         let mut xs = vec![None, None];

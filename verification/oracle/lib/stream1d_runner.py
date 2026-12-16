@@ -11,12 +11,23 @@ import stream1d as st
 from .scenario import LinkedScenario
 
 
-from .culvert_mapper import culvert_fields_from_fixture_rows
+from .culvert_mapper import culvert_fields_from_fixture_rows, parsed_xs_ineffective_flow_areas
+from .hecras_geom_parser import ParsedCrossSection, parse_g01
 
 
-def _build_cross_sections(project: dict[str, Any]) -> list[st.CrossSection]:
+def _linked_sections(
+    scenario: LinkedScenario, project: dict[str, Any]
+) -> list[ParsedCrossSection]:
+    """Sections of the linked `.g01`, in fixture order."""
+    by_rm = {xs.rm: xs for xs in parse_g01(scenario.linked_files()["geometry"]).cross_sections}
+    return [by_rm[float(xs["rm"])] for xs in project["geometry_data"]]
+
+
+def _build_cross_sections(
+    project: dict[str, Any], linked: list[ParsedCrossSection]
+) -> list[st.CrossSection]:
     rows: list[st.CrossSection] = []
-    for xs in project["geometry_data"]:
+    for xs, source in zip(project["geometry_data"], linked):
         rows.append(
             st.CrossSection(
                 station=float(xs["station"]),
@@ -26,6 +37,9 @@ def _build_cross_sections(project: dict[str, Any]) -> list[st.CrossSection]:
                 n_values=[float(v) for v in xs["n_values"]],
                 unit_system=xs.get("unit_system", "USCustomary"),
                 is_overbank=xs.get("is_overbank"),
+                coeff_contraction=source.coeff_contraction,
+                coeff_expansion=source.coeff_expansion,
+                ineffective_flow_areas=parsed_xs_ineffective_flow_areas(source),
             )
         )
     return rows
@@ -48,7 +62,8 @@ def load_project_bundle(scenario: LinkedScenario) -> tuple[dict[str, Any], dict[
 def run_steady_profiles(scenario: LinkedScenario) -> list[dict[str, Any]]:
     """Run STREAM-1D steady for each profile in the linked scenario."""
     project, profiles_file = load_project_bundle(scenario)
-    cross_sections = _build_cross_sections(project)
+    linked = _linked_sections(scenario, project)
+    cross_sections = _build_cross_sections(project, linked)
     culvert_fields = _build_culvert_fields(project)
     station_list = [float(xs["station"]) for xs in project["geometry_data"]]
     params = project.get("parameters", {})
@@ -63,6 +78,8 @@ def run_steady_profiles(scenario: LinkedScenario) -> list[dict[str, Any]]:
             downstream_wsel=float(profile["downstream_wsel_ft"]),
             max_spacing=float(params.get("max_spacing", 100.0)),
             downstream_bc_type=0,
+            reach_lengths_left=[xs.length_left for xs in linked],
+            reach_lengths_right=[xs.length_right for xs in linked],
             **culvert_fields,
         )
         result = st.solve_steady(inputs)

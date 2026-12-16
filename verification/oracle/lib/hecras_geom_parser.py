@@ -24,6 +24,8 @@ class ParsedCrossSection:
     bank_left: float | None = None
     bank_right: float | None = None
     ineff_blocks: list[tuple[float, float, float]] = field(default_factory=list)
+    length_left: float = 0.0
+    length_right: float = 0.0
 
 
 @dataclass
@@ -302,6 +304,8 @@ def parse_g01(path: Path) -> ParsedGeometry:
                     reach=current_reach,
                     rm=rm,
                     ch=ch,
+                    length_left=float(sub[2] or 0.0) if len(sub) > 2 else 0.0,
+                    length_right=float(sub[4] or 0.0) if len(sub) > 4 else 0.0,
                     x=[],
                     y=[],
                     n_stations=[],

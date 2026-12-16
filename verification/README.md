@@ -2,8 +2,6 @@
 
 Regression benchmarks against external references: **HEC-RAS exports**, **bundled RAS projects**, or **hand-derived goldens**.
 
-**Open-channel unsteady results (STREAM vs HEC-RAS table):** open the verification notebook on Binder — [**Section 6 — Q ramp, no structures**](https://mybinder.org/v2/gh/jlillywh/STREAM-1D/main?filepath=python%2Fstream1d_verification.ipynb) (scroll to *§6 Open-channel unsteady Q ramp*). Local: `python3 scripts/run_verification_notebook.py`.
-
 ```bash
 bash verification/run.sh                              # Rust fixture suites
 bash verification/oracle/run_oracle.sh                # linked HEC-RAS oracle
@@ -23,16 +21,12 @@ Fixtures: [`fixtures/`](fixtures/). Index: [`manifest.json`](manifest.json).
 
 ## Linked oracle (high level)
 
-STREAM-1D inputs are mapped from the same geometry as a bundled HEC-RAS project. Compare WSEL (steady profile or unsteady timeseries) against a committed reference file.
+STREAM-1D inputs are mapped from the same geometry as a bundled HEC-RAS project. Compare WSEL against a committed reference file.
 
 | Check | Scenario | Notes |
 |-------|----------|-------|
-| Open channel (known stage DS) | `reach_mild_unsteady_linked.json` | No structures; CI via `run_oracle_ci.py` |
-| Open channel (constant Q) | `simple_channel_unsteady_linked.json` | 4-XS trapezoid; friction-slope DS; CI |
-| Open channel (Q ramp) | `simple_channel_ramp_unsteady_linked.json` | Same geometry; Q ramp transient; CI |
-| Culvert steady | `conspan_steady_linked.json` | ±0.04 ft certification |
-| Culvert unsteady (mode 4) | `conspan_unsteady_ramp_matrix_mode4.json` | **CI gate** — overall max \|Δ\| ≤ 0.12 ft vs HEC |
-| Culvert unsteady (mode 2) | `conspan_unsteady_ramp_matrix.json` | Diagnostic matrix only |
+| Culvert steady | `conspan_steady_linked.json` | ±0.03 ft; CI |
+| Open channel steady | `python/test_hecras_open_channel.py` | ±0.005 and ±0.03 ft; CI |
 
 Details: [`oracle/README.md`](oracle/README.md).
 

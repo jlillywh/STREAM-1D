@@ -27,7 +27,7 @@ struct BenchmarkCase {
     approach_width_m: f64,
     guide_left_toe_m: f64,
     guide_right_toe_m: f64,
-    coeff_contraction: f64,
+    coeff_expansion: f64,
     expected_hw_reach_only_m: f64,
     expected_hw_guided_m: f64,
 }
@@ -69,8 +69,8 @@ fn steady_inputs(case: &BenchmarkCase, with_guide_banks: bool) -> SteadyInputs {
     inputs.bridge_weir_coeffs = Some(vec![1.44]);
     inputs.bridge_orifice_coeffs = Some(vec![0.5]);
     inputs.bridge_low_flow_methods = Some(vec![3]);
-    inputs.coeff_contraction = Some(case.coeff_contraction);
-    inputs.coeff_expansion = Some(0.0);
+    inputs.coeff_contraction = Some(0.0);
+    inputs.coeff_expansion = Some(case.coeff_expansion);
     inputs.bridge_upstream_cross_sections = Some(vec![bu]);
     inputs.bridge_downstream_cross_sections = Some(vec![bd]);
     inputs.bridge_approach_cross_sections = Some(vec![approach]);

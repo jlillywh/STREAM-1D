@@ -1027,7 +1027,7 @@ fn test_guide_banks_narrow_approach_raises_energy_headwater() {
     );
 }
 #[test]
-fn test_approach_narrowing_vs_reach_only_contraction_coefficient() {
+fn test_approach_narrowing_adds_expansion_loss_into_bridge() {
     let q = 20.0;
     let tw = 2.5;
     let table_up = rectangular_table(10.0, 0.0, 50);
@@ -1035,8 +1035,8 @@ fn test_approach_narrowing_vs_reach_only_contraction_coefficient() {
     let sections = approach_sections_with_guide_banks(20.0, 8.0, 12.0);
     let coupling = BridgeCouplingParams {
         low_flow_method: 3,
-        coeff_contraction: 0.3,
-        coeff_expansion: 0.0,
+        coeff_contraction: 0.0,
+        coeff_expansion: 0.3,
         length: 50.0,
         ..Default::default()
     };
@@ -1088,7 +1088,7 @@ fn test_approach_narrowing_vs_reach_only_contraction_coefficient() {
     let (props_open, _) =
         obstructed_opening_at_wsel(&geom_guided, &table_up, &table_down, opening_wsel);
     let a_open = props_open.a_eff.max(1e-5);
-    let k = coupling.coeff_contraction;
+    let k = coupling.coeff_expansion;
 
     let h_reach_only =
         k * (velocity_head(q, a_bu) - velocity_head(q, a_open)).max(0.0);
@@ -1101,11 +1101,11 @@ fn test_approach_narrowing_vs_reach_only_contraction_coefficient() {
     );
     assert!(
         h_approach_narrowed > h_reach_only + 1e-4,
-        "approach narrowing should increase coeff_contraction loss: reach={h_reach_only}, guided={h_approach_narrowed}"
+        "approach narrowing should increase coeff_expansion loss: reach={h_reach_only}, guided={h_approach_narrowed}"
     );
     assert!(
         hw_guided > hw_reach_only + 1e-4,
-        "narrowed approach should raise headwater vs reach-only contraction: reach_hw={hw_reach_only}, guided_hw={hw_guided}"
+        "narrowed approach should raise headwater vs reach-only: reach_hw={hw_reach_only}, guided_hw={hw_guided}"
     );
 
     // At the reach-only solution, applying the narrowed approach loss would require more headwater.

@@ -17,6 +17,16 @@ use super::section::BridgeFrictionWeighting;
 use super::opening::base_flow_area;
 use super::types::{BridgeHeadwaterSolve, LowFlowClass, LowFlowMethod, PierShape};
 
+/// Energy loss for a velocity-head change in the flow direction: contraction where flow speeds
+/// up, expansion where it slows down.
+fn velocity_change_loss(geom: &BridgeGeometry, hv_from: f64, hv_to: f64) -> f64 {
+    if hv_to > hv_from {
+        geom.coeff_contraction * (hv_to - hv_from)
+    } else {
+        geom.coeff_expansion * (hv_from - hv_to)
+    }
+}
+
 pub(crate) fn solve_low_flow_energy_or_wspro(
     q_metric: f64,
     tw_m: f64,
@@ -64,25 +74,12 @@ pub(crate) fn solve_low_flow_energy_or_wspro(
             let hv_approach = velocity_head(q_metric, a_approach);
             let hv_bridge = velocity_head(q_metric, a_bridge);
             let hv_departure = velocity_head(q_metric, a_departure);
-            let h_contract = if hv_approach > hv_bridge {
-                geom.coeff_contraction * (hv_approach - hv_bridge)
-            } else {
-                0.0
-            };
-            let h_expand = if hv_bridge > hv_departure {
-                geom.coeff_expansion * (hv_bridge - hv_departure)
-            } else {
-                0.0
-            };
-            h_contract + h_expand
+            velocity_change_loss(geom, hv_approach, hv_bridge)
+                + velocity_change_loss(geom, hv_bridge, hv_departure)
         } else {
             let hv_up = velocity_head(q_metric, props_up.a_eff);
             let hv_down = velocity_head(q_metric, props_down.a_eff);
-            if hv_up > hv_down {
-                geom.coeff_contraction * (hv_up - hv_down)
-            } else {
-                geom.coeff_expansion * (hv_down - hv_up)
-            }
+            velocity_change_loss(geom, hv_up, hv_down)
         };
         e_up - e_down - hf - h_other
     };

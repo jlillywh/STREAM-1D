@@ -80302,6 +80302,7 @@
     "num_slices": 100,
     "regime": 2,
     "downstream_wsel": 543.35,
+    "friction_slope_method": 1,
     "coeff_contraction": 0.1,
     "coeff_expansion": 0.3,
     "max_spacing": 100,
