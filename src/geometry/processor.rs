@@ -953,7 +953,7 @@ impl CrossSection {
             let sum = add_zone(k_lob, a_lob) + add_zone(k_ch, a_ch) + add_zone(k_rob, a_rob);
             let denom = conveyance.powi(3) / active_area.powi(2);
             if denom > 1e-9 {
-                (sum / denom).max(1.0).min(10.0)
+                (sum / denom).max(1.0)
             } else {
                 1.0
             }

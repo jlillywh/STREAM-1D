@@ -99,6 +99,18 @@ struct Project {
 #[test]
 fn hecras_baxter_river() {
     let json = include_str!("../verification/fixtures/hecras_baxter.json");
+    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.03, 0.1) });
+}
+
+/// 178 sections and 10 bridges, solved with the average friction slope. The piers of some bridges
+/// taper or stand elsewhere at the downstream face, and one bridge has sloping abutments.
+#[test]
+fn hecras_bald_eagle_creek() {
+    check_project(include_str!("../verification/fixtures/hecras_bald_eagle.json"), |_| (0.004, 0.03));
+}
+
+/// `limits` gives the largest mean and single difference (ft) for a profile.
+fn check_project(json: &str, limits: impl Fn(usize) -> (f64, f64)) {
     let project: Project = serde_json::from_str(json).expect("fixture");
     for reach in project.reaches {
         for (i, profile) in reach.profiles.into_iter().enumerate() {
@@ -113,7 +125,7 @@ fn hecras_baxter_river() {
             let mean = differences.iter().sum::<f64>() / differences.len() as f64;
             let max = differences.iter().copied().fold(0.0, f64::max);
             println!("{name}: mean {mean:.3}, max {max:.3}");
-            let (mean_limit, max_limit) = if i < 2 { (0.005, 0.01) } else { (0.03, 0.1) };
+            let (mean_limit, max_limit) = limits(i);
             assert!(mean <= mean_limit && max <= max_limit, "{name}: mean {mean:.3}, max {max:.3}");
             assert_eq!(result.bridge_flow_types, Some(profile.bridge_flow_types), "{name}");
             let lateral: Vec<f64> = result.lateral_structures.iter().flatten().map(|s| s.q_weir).collect();

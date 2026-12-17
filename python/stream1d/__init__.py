@@ -157,6 +157,7 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'bridge_deck_low_elevations_downstream',
     'bridge_deck_high_elevations_downstream',
     'bridge_pier_drag_coeffs',
+    'bridge_pier_stations_downstream',
     'bridge_yarnell_coeffs',
     'bridge_min_weir_elevations',
     'junction_method',

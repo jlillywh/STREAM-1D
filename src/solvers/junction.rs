@@ -163,7 +163,7 @@ impl Node {
 
     /// Energy level at a water level, both metric.
     pub(crate) fn energy(&self, level: f64) -> f64 {
-        let row = self.table.interpolate(level - self.bed);
+        let row = self.table.interpolate(level);
         let area = flow_area_for_row(&row);
         if area < 1e-6 { level } else { level + row.alpha * (self.q / area).powi(2) / (2.0 * G_METRIC) }
     }

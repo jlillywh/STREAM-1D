@@ -275,6 +275,8 @@ export interface BridgeArrays {
   bridge_skew_angles?: number[];
   /** Pier centerline stations across opening per bridge `[bridge][pier]`. */
   bridge_pier_stations?: number[][];
+  /** Four-section bridges: the same piers at the downstream face, where their stations differ. */
+  bridge_pier_stations_downstream?: number[][];
   /** Pier top width (perpendicular to flow) per bridge `[bridge][pier]` — linear taper with `bridge_pier_bottom_widths`. */
   bridge_pier_top_widths?: number[][];
   bridge_pier_bottom_widths?: number[][];

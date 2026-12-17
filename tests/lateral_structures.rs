@@ -177,3 +177,35 @@ fn unusable_lateral_structures_are_named() {
     assert!(refused(LateralStructure { weir_stations: vec![], weir_elevations: vec![], ..sound.clone() }).contains("crest"));
     assert!(refused(LateralStructure { weir_coeff: Some(-1.0), ..sound }).contains("coefficient"));
 }
+
+/// Fast, shallow flow: the energy level is well above the water, and so is the flow over the side.
+#[test]
+fn the_energy_level_can_drive_the_flow() {
+    let river = with(SteadyInputs::default(), |i| {
+        i.cross_sections = vec![section(100.0, 0.0, 50.0, 0.0, 20.0), section(0.0, 0.0, 50.0, 0.0, 20.0)];
+        i.flow_rate = 3000.0;
+        i.downstream_wsel = Some(6.0);
+        i.lateral_flow_removed = Some(false);
+    });
+    let flow = |use_energy| {
+        let weir = LateralStructure {
+            upstream_station: 100.0,
+            weir_stations: vec![0.0, 100.0],
+            weir_elevations: vec![4.0; 2],
+            use_energy,
+            ..Default::default()
+        };
+        let result = try_solve_steady(&with(river.clone(), |i| i.lateral_structures = Some(vec![weir]))).expect("solves");
+        let heads: Vec<f64> = result
+            .wsel
+            .iter()
+            .zip(&result.velocity)
+            .map(|(w, v)| w - 4.0 + if use_energy { v * v / (2.0 * 32.174) } else { 0.0 })
+            .collect();
+        let expected = 2.0 * 100.0 * (0.5 * (heads[0] + heads[1])).powf(1.5);
+        let q = result.lateral_structures.expect("flow")[0].q_weir;
+        assert!((q / expected - 1.0).abs() < 1e-2, "{q} {expected}");
+        q
+    };
+    assert!(flow(true) > 1.5 * flow(false));
+}

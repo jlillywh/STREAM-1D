@@ -416,6 +416,9 @@ pub struct SteadyInputs {
     /// Pier centerline stations across opening per bridge `[bridge][pier]` (deck station frame).
     #[serde(default)]
     pub bridge_pier_stations: Option<Vec<Vec<f64>>>,
+    /// Four-section bridges: the same piers at the downstream face, where their stations differ.
+    #[serde(default)]
+    pub bridge_pier_stations_downstream: Option<Vec<Vec<f64>>>,
     /// Pier top width (perpendicular to flow) per bridge `[bridge][pier]` — linear taper with `bridge_pier_bottom_widths`.
     #[serde(default)]
     pub bridge_pier_top_widths: Option<Vec<Vec<f64>>>,
@@ -969,7 +972,7 @@ impl FrictionSlopeMethod {
     }
 
     /// Representative friction slope, or `None` when there is no conveyance to average.
-    fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
+    pub(crate) fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
         if 0.5 * (k1 + k2) < 1e-9 {
             return None;
         }
@@ -1531,8 +1534,8 @@ fn four_section_bridge<'a>(
     .unwrap_or_else(|| deck_up.clone());
 
     let width = pick(&inputs.bridge_pier_widths, b_idx).unwrap_or(0.0);
-    let piers = pick(&inputs.bridge_pier_stations, b_idx)
-        .unwrap_or_default()
+    let piers_at = |stations: Vec<f64>| -> Vec<FacePier> {
+        stations
         .into_iter()
         .enumerate()
         .map(|(i, station)| {
@@ -1554,7 +1557,12 @@ fn four_section_bridge<'a>(
                 widths: metric(widths),
             }
         })
-        .collect();
+        .collect()
+    };
+    let mut piers = piers_at(pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default());
+    let mut piers_down = pick(&inputs.bridge_pier_stations_downstream, b_idx)
+        .filter(|s| s.len() == piers.len() && !s.is_empty())
+        .map(piers_at);
 
     let abutments = [
         (
@@ -1586,6 +1594,9 @@ fn four_section_bridge<'a>(
     let mut lengths = [before, opening, total - opening - before];
     if reversed {
         std::mem::swap(&mut deck_up, &mut deck_down);
+        if let Some(down) = &mut piers_down {
+            std::mem::swap(&mut piers, down);
+        }
         lengths.reverse();
     }
     let shape = crate::solvers::bridge::PierShape::from_i32(
@@ -1599,10 +1610,12 @@ fn four_section_bridge<'a>(
         deck_up,
         deck_down,
         piers,
+        piers_down,
         abutments,
         lengths,
         contraction: reach.contraction,
         expansion: reach.expansion,
+        friction: reach.friction,
         low_flow: match pick(&inputs.bridge_low_flow_methods, b_idx).unwrap_or(0) {
             1 => LowFlowChoice::Yarnell,
             2 => LowFlowChoice::Momentum,

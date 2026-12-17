@@ -7,6 +7,7 @@ HEC-RAS results, so junctions, storage areas and lateral weirs do not need to be
 """
 import argparse
 import json
+import os
 import sys
 
 import h5py
@@ -76,7 +77,7 @@ def read_section(g, i):
 
 def read_bridge(g, i):
     head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
-    b = {"rm": head[1], "piers": []}
+    b = {"rm": head[1], "piers": [], "abutments": []}
     while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
         i += 1
         line = g.lines[i]
@@ -94,7 +95,12 @@ def read_bridge(g, i):
             f = line.split("=")[1].split(",")
             w, at = g.values(i + 1, int(f[2]))
             z, at = g.values(at, int(f[2]))
-            b["piers"].append((float(f[1]), w, z))
+            b["piers"].append((float(f[1]), w, z, float(f[3])))
+        elif line.startswith("Abutment Skew"):
+            count = int(line.split("=")[1].split(",")[1])
+            x, at = g.values(i + 1, count)
+            z, at = g.values(at, count)
+            b["abutments"].append((x, z))
         elif line.startswith("BR Coef="):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
     return b
@@ -257,7 +263,14 @@ def bridge_fields(bridges, station):
     for side, tail in (("up", ""), ("down", "_downstream")):
         for k, name in enumerate(("stations", "high_elevations", "low_elevations")):
             out[f"bridge_deck_{name}{tail}"] = [x[side][k] for x in b]
+    if any(x["abutments"] for x in b):
+        # The side of an abutment is the side on which it is highest.
+        for side in ("left", "right"):
+            own = [[a for a in x["abutments"] if (a[1][0] >= a[1][-1]) == (side == "left")] for x in b]
+            for k, name in enumerate(("stations", "elevations")):
+                out[f"bridge_abutment_{side}_top_profile_{name}"] = [a[0][k] if a else [] for a in own]
     out["bridge_pier_stations"] = [[p[0] for p in x["piers"]] for x in b]
+    out["bridge_pier_stations_downstream"] = [[p[3] for p in x["piers"]] for x in b]
     out["bridge_pier_width_elevations"] = [[p[2] for p in x["piers"]] for x in b]
     out["bridge_pier_width_values"] = [[p[1] for p in x["piers"]] for x in b]
     return out
@@ -273,8 +286,10 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     out, levees = [], []
     for xs, s in zip(sections, at):
         left, right = xs["banks"]
-        blocks = [{"station": b[1], "elevation": b[2] if b[2] is not None else 1e6, "start": b[0] or 0.0, "permanent": b[3]}
-                  for b in xs["ineffective"] if b[1] is not None]
+        # A blank end, or one left of the start, means the end of the section.
+        blocks = [{"station": b[1] if (b[1] or 0.0) > (b[0] or 0.0) else xs["x"][-1],
+                   "elevation": b[2] if b[2] is not None else 1e6, "start": b[0] or 0.0, "permanent": b[3]}
+                  for b in xs["ineffective"] if b[0] or b[1]]
         out.append({
             "station": s, "x": xs["x"], "y": xs["y"], "unit_system": units,
             "n_stations": xs["n_stations"], "n_values": xs["n_values"],
@@ -300,6 +315,14 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     if reach["inline"] and openings is not None:
         p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
     return p
+
+
+def friction_method(path):
+    """Engine value of the friction slope method in a plan file; its numbers are one higher."""
+    for line in Lines(path).lines:
+        if line.startswith("Friction Slope Method="):
+            return max(int(line.split("=")[1]) - 1, 0)
+    return 0
 
 
 def hecras_results(path):
@@ -331,6 +354,8 @@ def main():
     reaches = read_geometry(args.geometry)
     names, ras = hecras_results(args.results)
     openings = read_gate_openings(args.flow) if args.flow else None
+    plan = args.results.removesuffix(".hdf")
+    friction = friction_method(plan) if os.path.exists(plan) else 0
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -341,6 +366,7 @@ def main():
             get = lambda key: ras[key][profile][rows].astype(float)
             levels = get("wsel")
             p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
+            p["friction_slope_method"] = friction
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0

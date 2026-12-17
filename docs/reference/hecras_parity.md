@@ -64,6 +64,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 
 | Project | Agreement |
 |---------|-----------|
+| Bald Eagle Creek: 178 sections, 10 bridges, average friction slope | 0.003 ft mean, 0.03 ft maximum; every bridge within 0.005 ft |
 | Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
 | Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
 | Bald Eagle Creek: 178 sections, 10 bridges | 0.013 ft mean, 0.19 ft maximum |

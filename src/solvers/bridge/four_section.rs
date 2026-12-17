@@ -9,6 +9,7 @@ use crate::geometry::{
     flow_area_for_row, geometry_row_at_elevation, obstruction_top_at, BlockedObstruction,
     CrossSection, GeometryTable,
 };
+use crate::solvers::steady::FrictionSlopeMethod;
 use crate::utils::G_METRIC;
 
 use super::high_flow::bradley_weir_submergence_factor;
@@ -71,6 +72,14 @@ impl FacePier {
         self.widths[n - 1]
     }
 
+    /// Length of both sides between two elevations, along their slope.
+    fn side_length(&self, bottom: f64, top: f64) -> f64 {
+        let mut levels = vec![bottom];
+        levels.extend(self.elevations.iter().copied().filter(|z| *z > bottom && *z < top));
+        levels.push(top);
+        levels.windows(2).map(|w| 2.0 * (w[1] - w[0]).hypot(0.5 * (self.width_at(w[1]) - self.width_at(w[0])))).sum()
+    }
+
     /// Area and first moment about the water surface between `bottom` and `top`.
     fn area_and_moment(&self, bottom: f64, top: f64, wsel: f64) -> (f64, f64) {
         const N: usize = 20;
@@ -104,12 +113,15 @@ pub struct FourSectionBridge<'a> {
     pub deck_up: FaceDeck,
     pub deck_down: FaceDeck,
     pub piers: Vec<FacePier>,
+    /// Piers of the downstream face, where they stand at other stations.
+    pub piers_down: Option<Vec<FacePier>>,
     /// Solid fill inside the opening, given by its top line in cross-section stations.
     pub abutments: Vec<BlockedObstruction>,
     /// Section 2 to BU, BU to BD, BD to section 3.
     pub lengths: [f64; 3],
     pub contraction: f64,
     pub expansion: f64,
+    pub friction: FrictionSlopeMethod,
     pub low_flow: LowFlowChoice,
     pub high_flow_energy: bool,
     pub drag_coeff: f64,
@@ -207,6 +219,13 @@ impl Zone {
 }
 
 impl FourSectionBridge<'_> {
+    fn face_piers(&self, section: Section) -> &[FacePier] {
+        match (section, &self.piers_down) {
+            (Section::Two | Section::Bd, Some(piers)) => piers,
+            _ => &self.piers,
+        }
+    }
+
     fn face(&self, section: Section) -> (&ReachSection<'_>, &FaceDeck) {
         match section {
             Section::Two | Section::Bu => (&self.upstream, &self.deck_up),
@@ -233,7 +252,7 @@ impl FourSectionBridge<'_> {
             }
             Section::Bu | Section::Bd => {
                 let (reach, deck) = self.face(section);
-                integrate(reach.xs, deck, &self.piers, &self.abutments, wsel)
+                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel)
             }
         };
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
@@ -339,7 +358,7 @@ impl FourSectionBridge<'_> {
         let residual = |w2: f64| {
             let p2 = self.props(to, w2)?;
             let h2 = p2.velocity_head(q);
-            let sf = (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2);
+            let sf = self.friction.slope(q, p1.conveyance, q, p2.conveyance)?;
             let (upstream, downstream) = if subcritical { (h2, h1) } else { (h1, h2) };
             let c = if downstream > upstream { self.contraction } else { self.expansion };
             let loss = length * sf + c * (h2 - h1).abs();
@@ -474,7 +493,7 @@ impl FourSectionBridge<'_> {
             high: vec![1e6; deck.stations.len() + 4],
         };
         let wsel = self.low_chord_max(face) - 1e-6;
-        let p = integrate(reach.xs, &closed, &self.piers, &self.abutments, wsel);
+        let p = integrate(reach.xs, &closed, self.face_piers(face), &self.abutments, wsel);
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
@@ -875,8 +894,11 @@ fn integrate(
         out.pier_area += area;
         out.pier_moment += moment;
         part.flow.area -= area;
-        part.flow.perimeter += 2.0 * (top - bottom);
-        part.flow.pn15 += 2.0 * (top - bottom) * n15;
+        // The sides of the pier are wet instead of the bed under it.
+        let wetted = pier.side_length(bottom, top) - pier.width_at(bottom);
+        let wetted = wetted.max(0.01 * part.flow.perimeter - part.flow.perimeter);
+        part.flow.perimeter += wetted;
+        part.flow.pn15 = (part.flow.pn15 + wetted * n15).max(0.0);
         if wsel <= low {
             out.top_width -= pier.width_at(wsel);
         }
