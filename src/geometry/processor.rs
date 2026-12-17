@@ -392,6 +392,8 @@ pub struct GeometryTable {
 
 /// Shallowest depth (m) a lookup table is read at.
 const MIN_DEPTH: f64 = 0.001;
+/// Distance (m) between the table rows just below and just above a jump.
+const JUMP_WIDTH: f64 = 1e-6;
 
 /// Heights above the top of a section where its table has rows, as fractions of its depth.
 const HEIGHTS_ABOVE: [f64; 10] = [0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 2.0, 4.0];
@@ -526,6 +528,44 @@ impl CrossSection {
         unique_elevations
     }
 
+    /// Water levels where area, width or conveyance jump: ground that floods all at once, ground
+    /// that joins two pools, and the tops of obstructions and levees.
+    fn jump_elevations(
+        &self,
+        levee_left: Option<(f64, Option<f64>)>,
+        levee_right: Option<(f64, Option<f64>)>,
+    ) -> Vec<f64> {
+        let y = &self.y;
+        let mut out = Vec::new();
+        for i in 0..y.len() {
+            let flat = y.get(i + 1).is_some_and(|next| (next - y[i]).abs() < JUMP_WIDTH);
+            let peak = i > 0 && i + 1 < y.len() && y[i] >= y[i - 1] && y[i] >= y[i + 1];
+            if flat || peak {
+                out.push(y[i]);
+            }
+        }
+        for block in self.blocked_obstructions.iter().flatten() {
+            out.extend(block.elevations.iter().copied());
+        }
+        for (station, top) in levee_left.into_iter().chain(levee_right) {
+            out.extend(top.or_else(|| self.ground_elevation_at(station)));
+        }
+        out
+    }
+
+    /// True when HEC-RAS divides the main channel where Manning's n changes: every side between two
+    /// changes, or a change and a bank, is flatter than 5 to 1. Otherwise it blends the values.
+    fn channel_divides_at_n(&self, left_bank: f64, right_bank: f64) -> bool {
+        let mut at = vec![left_bank];
+        at.extend(self.n_stations.iter().copied().filter(|&s| s > left_bank && s < right_bank));
+        at.push(right_bank);
+        at.len() > 2
+            && at.windows(2).all(|w| match (self.interpolate_y_at_x(w[0]), self.interpolate_y_at_x(w[1])) {
+                (Some(a), Some(b)) => w[1] - w[0] >= 5.0 * (b - a).abs(),
+                _ => false,
+            })
+    }
+
     /// Linearly interpolates the profile elevation (Y) at a given station (X).
     fn interpolate_y_at_x(&self, x_target: f64) -> Option<f64> {
         let n_pts = self.x.len();
@@ -611,6 +651,14 @@ impl CrossSection {
             };
         }
 
+        /// What starts a new subarea.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Split {
+            Never,
+            N,
+            GapsAndN,
+        }
+
         /// Totals for a zone, plus the subarea being filled. Overbanks have a subarea for every
         /// wet piece cut off by dry ground and for every Manning's n, as in HEC-RAS.
         #[derive(Default)]
@@ -648,12 +696,12 @@ impl CrossSection {
                 self.sub_pn15 += height * n.powf(1.5);
             }
 
-            /// Adds the piece from `xa` to `xb`. With `split`, a gap before it or a new `n`
-            /// closes the subarea.
-            fn add(&mut self, xa: f64, xb: f64, area: f64, wetted: f64, n: f64, scale: f64, split: bool) {
-                if split {
+            /// Adds the piece from `xa` to `xb`. `split` says what closes the subarea before it.
+            fn add(&mut self, xa: f64, xb: f64, area: f64, wetted: f64, n: f64, scale: f64, split: Split) {
+                if split != Split::Never {
                     if let Some((end, last_n)) = self.last_end {
-                        if xa > end + 1e-6 || (n - last_n).abs() > 1e-9 {
+                        let gap = split == Split::GapsAndN && xa > end + 1e-6;
+                        if gap || (n - last_n).abs() > 1e-9 {
                             self.closed_conveyance += self.subarea_conveyance();
                             (self.sub_area, self.sub_perimeter, self.sub_pn15) = (0.0, 0.0, 0.0);
                         }
@@ -691,6 +739,8 @@ impl CrossSection {
                 }
             }
         }
+
+        let channel_divides = is_subdivided && self.channel_divides_at_n(left_bank_x, right_bank_x);
 
         // --- Vertical boundary walls at the survey edge points ---
         // When WSE rises above the leftmost or rightmost survey point, the channel
@@ -807,12 +857,13 @@ impl CrossSection {
 
                 let active_scale = if is_ineffective || is_levee_inactive { 0.0 } else { guide_frac };
 
+                // Dry ground does not divide the main channel.
                 let (zone, zone_active, split) = if is_subdivided && x_mid < left_bank_x {
-                    (&mut lob, &mut lob_active, true)
+                    (&mut lob, &mut lob_active, Split::GapsAndN)
                 } else if is_subdivided && x_mid > right_bank_x {
-                    (&mut rob, &mut rob_active, true)
+                    (&mut rob, &mut rob_active, Split::GapsAndN)
                 } else {
-                    (&mut ch, &mut ch_active, false)
+                    (&mut ch, &mut ch_active, if channel_divides { Split::N } else { Split::Never })
                 };
                 zone.add(xa, xb, seg_area, seg_wetted_len, n_val, 1.0, split);
                 if active_scale > 1e-9 {
@@ -1163,16 +1214,7 @@ impl CrossSection {
 
     /// Generates the full lookup table for this cross-section.
     pub fn generate_lookup_table(&self, num_uniform_slices: usize) -> GeometryTable {
-        let metric_xs = self.to_metric();
-        let elevs = metric_xs.get_slicing_elevations(num_uniform_slices);
-
-        let mut rows = Vec::new();
-        for &el in &elevs {
-            rows.push(metric_xs.compute_properties_at_elevation(el));
-        }
-
-        let above = metric_xs.rows_above(&elevs, None, None);
-        GeometryTable { rows, above, levee_left: None, levee_right: None }
+        self.generate_lookup_table_with_levees(num_uniform_slices, None, None)
     }
 
     /// Properties above the survey, where the section goes on between vertical walls.
@@ -1202,7 +1244,16 @@ impl CrossSection {
         levee_right: Option<(f64, Option<f64>)>,
     ) -> GeometryTable {
         let metric_xs = self.to_metric();
-        let elevs = metric_xs.get_slicing_elevations(num_uniform_slices);
+        let mut elevs = metric_xs.get_slicing_elevations(num_uniform_slices);
+        // A row on each side of every jump, so that no row in between mixes the two.
+        let (bed, top) = (elevs.first().copied(), elevs.last().copied());
+        for z in metric_xs.jump_elevations(levee_left, levee_right) {
+            if bed.is_some_and(|bed| z > bed) && top.is_some_and(|top| z < top - JUMP_WIDTH) {
+                elevs.extend([z, z + JUMP_WIDTH]);
+            }
+        }
+        elevs.sort_by(f64::total_cmp);
+        elevs.dedup_by(|b, a| (*b - *a).abs() < 0.5 * JUMP_WIDTH);
 
         let mut rows = Vec::new();
         for &el in &elevs {
