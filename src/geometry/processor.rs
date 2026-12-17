@@ -555,7 +555,7 @@ impl CrossSection {
 
     /// True when HEC-RAS divides the main channel where Manning's n changes: every side between two
     /// changes, or a change and a bank, is flatter than 5 to 1. Otherwise it blends the values.
-    fn channel_divides_at_n(&self, left_bank: f64, right_bank: f64) -> bool {
+    pub(crate) fn channel_divides_at_n(&self, left_bank: f64, right_bank: f64) -> bool {
         let mut at = vec![left_bank];
         at.extend(self.n_stations.iter().copied().filter(|&s| s > left_bank && s < right_bank));
         at.push(right_bank);

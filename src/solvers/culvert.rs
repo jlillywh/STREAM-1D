@@ -2136,37 +2136,6 @@ fn barrel_control_type(barrel: &BarrelSolveInternal) -> String {
     }
 }
 
-const BRADLEY_SUBMERGENCE_PCT: [f64; 12] = [
-    0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 95.0, 98.0,
-];
-const BRADLEY_FLOW_FACTOR: [f64; 12] = [
-    1.0, 1.0, 0.99, 0.97, 0.94, 0.90, 0.84, 0.75, 0.62, 0.40, 0.22, 0.08,
-];
-
-fn bradley_weir_submergence_factor(submergence_ratio: f64) -> f64 {
-    if submergence_ratio <= 0.0 {
-        return 1.0;
-    }
-    if submergence_ratio >= 1.0 {
-        return 0.0;
-    }
-    let pct = submergence_ratio * 100.0;
-    if pct > 98.0 {
-        // Linearly interpolate from 0.08 at 98% to 0.0 at 100%
-        let t = (pct - 98.0) / (100.0 - 98.0);
-        return 0.08 * (1.0 - t);
-    }
-    for i in 1..BRADLEY_SUBMERGENCE_PCT.len() {
-        if pct <= BRADLEY_SUBMERGENCE_PCT[i] {
-            let t = (pct - BRADLEY_SUBMERGENCE_PCT[i - 1])
-                / (BRADLEY_SUBMERGENCE_PCT[i] - BRADLEY_SUBMERGENCE_PCT[i - 1]);
-            return BRADLEY_FLOW_FACTOR[i - 1]
-                + t * (BRADLEY_FLOW_FACTOR[i] - BRADLEY_FLOW_FACTOR[i - 1]);
-        }
-    }
-    0.0
-}
-
 pub(crate) fn weir_flow_us(
     cw: f64,
     length_ft: f64,
@@ -2180,7 +2149,7 @@ pub(crate) fn weir_flow_us(
     }
     let tail_above = (tw_ft - crest_ft).max(0.0);
     let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
-    let factor = bradley_weir_submergence_factor(submergence_ratio);
+    let factor = crate::solvers::bridge::bradley_weir_submergence_factor(submergence_ratio);
     cw * length_ft * head.powf(1.5) * factor
 }
 
@@ -2218,7 +2187,7 @@ pub(crate) fn roadway_profile_weir_flow(
         let head = 0.5 * (low + high);
         let tail_above = (tw_ft - (wsel_ft - head)).max(0.0);
         let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
-        let factor = bradley_weir_submergence_factor(submergence_ratio);
+        let factor = crate::solvers::bridge::bradley_weir_submergence_factor(submergence_ratio);
         total_q += cw_us * wet * mean_head_power * factor;
     }
     total_q
@@ -4112,8 +4081,8 @@ mod tests {
         // E.g. at wsel = 15.0:
         // Unsubmerged weir flow (crest 14.15, tw 12.0)
         let q_unsub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 12.0);
-        // Submerged weir flow (crest 14.15, tw 14.4)
-        let q_sub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 14.4);
+        // Submerged weir flow (crest 14.15, tw 14.9): 88% submerged
+        let q_sub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 14.9);
         assert!(
             q_sub < q_unsub,
             "Submerged weir flow {} should be less than unsubmerged {}",

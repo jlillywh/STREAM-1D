@@ -443,15 +443,35 @@ impl FourSectionBridge<'_> {
         }
     }
 
+    /// Properties of the opening under the deck, full to the highest low chord. Water over the
+    /// road and past the ends of the deck is not part of it.
+    fn full_opening(&self, face: Section) -> Option<Props> {
+        let (reach, deck) = self.face(face);
+        let (first, last) = (*deck.stations.first()?, *deck.stations.last()?);
+        let padded = |ends: [f64; 2], inner: &[f64], outer: [f64; 2]| {
+            [&ends[..], inner, &outer[..]].concat()
+        };
+        let closed = FaceDeck {
+            stations: padded([reach.xs.x[0].min(first), first], &deck.stations, [last, reach.xs.x.last()?.max(last)]),
+            low: padded([-1e6; 2], &deck.low, [-1e6; 2]),
+            high: vec![1e6; deck.stations.len() + 4],
+        };
+        let wsel = self.low_chord_max(face) - 1e-6;
+        let p = integrate(reach.xs, &closed, &self.piers, &self.abutments, wsel);
+        (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
+    }
+
     /// Flow through the full opening for a given energy at section 2.
     fn pressure_flow(&self, energy: f64, tailwater: f64, bd: f64, q: f64) -> f64 {
         let low = self.low_chord_max(Section::Bu);
-        let Some(open) = self.props(Section::Bu, low - 1e-6) else {
+        let Some(open) = self.full_opening(Section::Bu) else {
             return 0.0;
         };
-        if bd >= self.low_chord_max(Section::Bd) - 1e-4 {
+        if bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4 {
             let head = (energy - tailwater).max(0.0);
-            return self.orifice_coeff * open.area * (2.0 * G_METRIC * head).sqrt();
+            // Full on both sides: the smaller opening controls.
+            let area = self.full_opening(Section::Bd).map_or(open.area, |p| p.area.min(open.area));
+            return self.orifice_coeff * area * (2.0 * G_METRIC * head).sqrt();
         }
         // Sluice gate flow: only the upstream side of the deck touches the water.
         let z = (open.area + open.pier_area) / (open.top_width + self.pier_width(low)).max(1e-3);
@@ -469,40 +489,48 @@ impl FourSectionBridge<'_> {
         self.piers.iter().map(|p| p.width_at(z)).sum()
     }
 
-    /// Flow over the deck and road, and the largest submergence along the crest.
+    /// Weir flow over the road and its submergence, for a given energy at section 2. Both faces of
+    /// the bridge are tried and the one that lets less water over controls, as in HEC-RAS.
     fn weir_flow(&self, energy: f64, tailwater: f64) -> (f64, f64) {
-        let (reach, deck) = self.face(Section::Bu);
+        if energy <= self.min_weir_elevation() {
+            return (0.0, 0.0);
+        }
+        let up = self.face_weir_flow(Section::Bu, energy, tailwater);
+        let down = self.face_weir_flow(Section::Bd, energy, tailwater);
+        if down.0 < up.0 { down } else { up }
+    }
+
+    /// [`Self::weir_flow`] for one face. Past the ends of the deck the ground is the weir. The
+    /// submergence is that of each strip, averaged by flow.
+    fn face_weir_flow(&self, face: Section, energy: f64, tailwater: f64) -> (f64, f64) {
+        let (reach, deck) = self.face(face);
         let xs = reach.xs;
         let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
         let mut breaks: Vec<f64> = deck.stations.iter().chain(&xs.x).copied().collect();
         breaks.retain(|x| (x_min..=x_max).contains(x));
         breaks.sort_by(|a, b| a.total_cmp(b));
-        let lowest = self.min_weir_elevation();
-        let submergence = if energy > lowest {
-            ((tailwater - lowest) / (energy - lowest)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let factor = bradley_weir_submergence_factor(submergence);
-        let mut q = 0.0;
-        if energy <= lowest {
-            return (0.0, 0.0);
-        }
+        let (mut flow, mut submerged) = (0.0, 0.0);
         for w in breaks.windows(2).filter(|w| w[1] - w[0] > 1e-9) {
-            let Some([(_, ha), (_, hb)]) = deck.chords_between(w[0], w[1]) else {
-                continue;
-            };
+            let road = deck.chords_between(w[0], w[1]).map(|[(_, a), (_, b)]| (a, b));
             const N: usize = 8;
             for i in 0..N {
                 let t = (i as f64 + 0.5) / N as f64;
                 let ground = ground_between(xs, w[0] + t * (w[1] - w[0]), 0.0);
-                let head = energy - (ha + t * (hb - ha)).max(ground);
+                let crest = road.map_or(ground, |(a, b)| (a + t * (b - a)).max(ground));
+                let head = energy - crest;
                 if head > 0.0 {
-                    q += self.weir_coeff * factor * head.powf(1.5) * (w[1] - w[0]) / N as f64;
+                    let submergence = ((tailwater - crest) / head).clamp(0.0, 1.0);
+                    let q = self.weir_coeff
+                        * bradley_weir_submergence_factor(submergence)
+                        * head.powf(1.5)
+                        * (w[1] - w[0])
+                        / N as f64;
+                    flow += q;
+                    submerged += q * submergence;
                 }
             }
         }
-        (q, submergence)
+        (flow, if flow > 0.0 { submerged / flow } else { 1.0 })
     }
 
     fn min_weir_elevation(&self) -> f64 {
@@ -666,6 +694,7 @@ fn integrate(
         let last = flags.iter().rposition(|&f| !f)?;
         Some((xs.x[first], xs.x[last]))
     });
+    let channel_divides = banks.is_some_and(|(l, r)| xs.channel_divides_at_n(l, r));
     let zone_at = |x: f64| match banks {
         Some((l, _)) if x < l => 0,
         Some((_, r)) if x > r => 2,
@@ -749,11 +778,13 @@ fn integrate(
                 spans = [None; 2];
             }
 
-            // HEC-RAS treats the channel as one part. An overbank has a new part after every dry
+            // The channel is one part unless its roughness divides it. An overbank has a new part after every dry
             // gap and every change of roughness.
             if spans.iter().any(|s| s.is_some()) {
                 let continues = parts.last().is_some_and(|p| {
-                    p.zone == zone && (zone == 1 || (previous[0].or(previous[1]).is_some() && previous_n15 == n15))
+                    p.zone == zone
+                        && (previous_n15 == n15 || (zone == 1 && !channel_divides))
+                        && (zone == 1 || previous[0].or(previous[1]).is_some())
                 });
                 if !continues {
                     parts.push(Part { zone, start: x_mid - 0.5 * width, end: x_mid, flow: Zone::default() });
