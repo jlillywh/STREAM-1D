@@ -15,7 +15,7 @@ use crate::utils::G_METRIC;
 use super::high_flow::bradley_weir_submergence_factor;
 
 /// Step used to find the first water level that balances, as a share of the search range.
-const SEARCH_STEPS: usize = 400;
+pub(crate) const SEARCH_STEPS: usize = 400;
 
 /// Deck and roadway outline across one face, in cross-section stations.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +112,8 @@ pub struct FourSectionBridge<'a> {
     pub downstream: ReachSection<'a>,
     pub deck_up: FaceDeck,
     pub deck_down: FaceDeck,
+    /// Levels tried in the search for a solution, usually [`SEARCH_STEPS`].
+    pub search_steps: usize,
     pub piers: Vec<FacePier>,
     /// Piers of the downstream face, where they stand at other stations.
     pub piers_down: Option<Vec<FacePier>>,
@@ -291,7 +293,7 @@ impl FourSectionBridge<'_> {
         let energy = |w: f64| {
             self.props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
         };
-        let n = SEARCH_STEPS;
+        let n = self.search_steps;
         let step = (top - bed).max(1e-3) / n as f64;
         let best = (1..=n)
             .map(|i| bed + i as f64 * step)
@@ -299,7 +301,7 @@ impl FourSectionBridge<'_> {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map_or(top, |(w, _)| w);
         let (mut low, mut high) = ((best - step).max(bed), (best + step).min(top));
-        for _ in 0..40 {
+        while high - low > 1e-7 {
             let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
             if energy(a) < energy(b) {
                 high = b;
@@ -312,10 +314,10 @@ impl FourSectionBridge<'_> {
 
     /// First water level going away from critical depth where `residual` changes sign.
     fn root_from(&self, start: f64, end: f64, residual: impl Fn(f64) -> Option<f64>) -> Option<f64> {
-        let step = (end - start) / SEARCH_STEPS as f64;
+        let step = (end - start) / self.search_steps as f64;
         let mut a = start;
         let mut ra = residual(a);
-        for i in 1..=SEARCH_STEPS {
+        for i in 1..=self.search_steps {
             let b = start + i as f64 * step;
             let rb = residual(b);
             if let (Some(x), Some(y)) = (ra, rb) {
@@ -323,15 +325,7 @@ impl FourSectionBridge<'_> {
                     return Some(a);
                 }
                 if x * y <= 0.0 {
-                    let (mut lo, mut hi, sign) = (a, b, x.signum());
-                    for _ in 0..50 {
-                        let mid = 0.5 * (lo + hi);
-                        match residual(mid) {
-                            Some(r) if r * sign > 0.0 => lo = mid,
-                            _ => hi = mid,
-                        }
-                    }
-                    return Some(0.5 * (lo + hi));
+                    return Some(refine((a, x), (b, y), |w| residual(w)));
                 }
             }
             (a, ra) = (b, rb);
@@ -497,16 +491,21 @@ impl FourSectionBridge<'_> {
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
+    fn full_downstream(&self, tailwater: f64, q: f64) -> bool {
+        let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
+        bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4
+    }
+
     /// Flow through the full opening for a given energy at section 2.
-    fn pressure_flow(&self, energy: f64, tailwater: f64, bd: f64, q: f64) -> f64 {
+    fn pressure_flow(&self, openings: &[Option<Props>; 2], energy: f64, tailwater: f64, bd: f64, q: f64) -> f64 {
         let low = self.low_chord_max(Section::Bu);
-        let Some(open) = self.full_opening(Section::Bu) else {
+        let [Some(open), down] = openings else {
             return 0.0;
         };
         if bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4 {
             let head = (energy - tailwater).max(0.0);
             // Full on both sides: the smaller opening controls.
-            let area = self.full_opening(Section::Bd).map_or(open.area, |p| p.area.min(open.area));
+            let area = down.as_ref().map_or(open.area, |p| p.area.min(open.area));
             return self.orifice_coeff * area * (2.0 * G_METRIC * head).sqrt();
         }
         // Sluice gate flow: only the upstream side of the deck touches the water.
@@ -577,12 +576,13 @@ impl FourSectionBridge<'_> {
     /// Upstream energy at which pressure flow plus weir flow carries `q`.
     pub(crate) fn pressure_weir_energy(&self, tailwater: f64, q: f64, with_weir: bool) -> f64 {
         let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
+        let openings = [self.full_opening(Section::Bu), self.full_opening(Section::Bd)];
         let carried = |energy: f64| {
             let weir = if with_weir { self.weir_flow(energy, tailwater).0 } else { 0.0 };
-            self.pressure_flow(energy, tailwater, bd, q) + weir
+            self.pressure_flow(&openings, energy, tailwater, bd, q) + weir
         };
         let (mut low, mut high) = (self.bed(Section::Two), tailwater.max(self.min_weir_elevation()) + 50.0);
-        for _ in 0..60 {
+        while high - low > 1e-8 {
             let mid = 0.5 * (low + high);
             if carried(mid) < q {
                 low = mid;
@@ -620,8 +620,9 @@ impl FourSectionBridge<'_> {
         if submergence > self.max_submergence {
             return energy_result();
         }
-        // Pressure flow only takes over once it needs more energy than open flow.
-        if q_weir <= 0.0 && energy < low_energy {
+        // While the downstream face is open, pressure flow only takes over once it needs more energy
+        // than open flow. An opening that is full on both sides has no open flow.
+        if q_weir <= 0.0 && energy < low_energy && !self.full_downstream(tailwater, q) {
             return low_result;
         }
         FourSectionResult {
@@ -640,6 +641,42 @@ impl FourSectionBridge<'_> {
             regime: "low_c",
             q_weir: 0.0,
         }
+    }
+}
+
+/// Root between two points with residuals of opposite sign: false position (Illinois), with a
+/// bisection wherever that makes slow progress or the residual has no value.
+fn refine((mut a, mut ra): (f64, f64), (mut b, mut rb): (f64, f64), residual: impl Fn(f64) -> Option<f64>) -> f64 {
+    let sign = ra.signum();
+    let (mut wa, mut wb) = (ra, rb);
+    for k in 0..100 {
+        if (b - a).abs() < 1e-10 || ra == 0.0 || rb == 0.0 {
+            break;
+        }
+        let guess = a + wa / (wa - wb) * (b - a);
+        let mid = if k % 3 == 2 || !guess.is_finite() { 0.5 * (a + b) } else { guess };
+        match residual(mid) {
+            Some(r) if r * sign > 0.0 => {
+                (a, ra, wa) = (mid, r, r);
+                wb *= 0.5;
+            }
+            Some(r) => {
+                (b, rb, wb) = (mid, r, r);
+                wa *= 0.5;
+            }
+            None => {
+                // No value counts as the far side.
+                (b, wb) = (mid, -sign * ra.abs());
+                rb = wb;
+            }
+        }
+    }
+    if ra == 0.0 {
+        a
+    } else if rb == 0.0 {
+        b
+    } else {
+        0.5 * (a + b)
     }
 }
 

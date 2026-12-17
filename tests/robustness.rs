@@ -601,6 +601,12 @@ fn random_reaches_obey_physics() {
         // Where a section has two critical depths, rounding can pick the other one.
         let at_critical = |r: &SteadyResult| r.warnings.iter().any(|w| w.contains("critical"));
 
+        // A level right at the top of a levee can be found with and without the land behind it.
+        let at_levee = [&case.inputs.levee_left_elevations, &case.inputs.levee_right_elevations]
+            .into_iter()
+            .flatten()
+            .any(|tops| tops.iter().zip(&base.wsel).any(|(top, w)| (top - w).abs() < 1e-6));
+
         // The same river written down differently.
         let frames = [
             ("datum", Frame { dz: -300.0, ..PLAIN }),
@@ -618,7 +624,7 @@ fn random_reaches_obey_physics() {
             match run(&build(seed, frame).inputs) {
                 Ok(other) => {
                     let gap = level_gap(&base, PLAIN, &other, frame);
-                    let switched = gap < 2.0 && at_critical(&base) && at_critical(&other);
+                    let switched = gap < 2.0 && (at_levee || at_critical(&base) && at_critical(&other));
                     if !(gap < 0.02) && !switched {
                         fail(&format!("changes with {name}"), gap, format!("{:?}", base.warnings.len()));
                     }

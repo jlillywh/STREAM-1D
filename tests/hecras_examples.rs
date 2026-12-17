@@ -137,3 +137,30 @@ fn check_project(json: &str, limits: impl Fn(usize) -> (f64, f64)) {
         }
     }
 }
+
+#[derive(serde::Deserialize)]
+struct BridgeLevels {
+    inputs: SteadyInputs,
+    flow_tailwater_headwater: Vec<[f64; 3]>,
+}
+
+/// An opening that is under water on both sides is in pressure flow, also when open flow would
+/// need more energy, so more flow cannot lower the level.
+#[test]
+fn hecras_butte_creek_bridge() {
+    let json = include_str!("../verification/fixtures/hecras_butte_creek_bridge.json");
+    let bridge: BridgeLevels = serde_json::from_str(json).expect("fixture");
+    let solve = |flow: f64, tailwater: f64| {
+        let mut inputs = bridge.inputs.clone();
+        inputs.flow_rate = flow;
+        inputs.downstream_wsel = Some(tailwater);
+        solve_steady(&inputs)
+    };
+    for &[flow, tailwater, headwater] in &bridge.flow_tailwater_headwater {
+        let result = solve(flow, tailwater);
+        assert_eq!(result.bridge_flow_types, Some(vec!["pressure".to_string()]));
+        assert!((result.wsel[0] - headwater).abs() < 0.04, "{flow} cfs: {} ft, HEC-RAS {headwater}", result.wsel[0]);
+    }
+    let levels: Vec<f64> = (0..20).map(|i| solve(300.0 + 10.0 * i as f64, 80.5).wsel[0]).collect();
+    assert!(levels.windows(2).all(|w| w[1] >= w[0]), "{levels:?}");
+}

@@ -508,6 +508,10 @@ pub struct SteadyInputs {
     pub(crate) bridge_composed_embankment_blocked:
         Option<Vec<Option<crate::solvers::bridge_roadway_compose::ComposedEmbankmentBlocked>>>,
 
+    /// Coarser search for the many bridge solutions of an unsteady simulation (runtime).
+    #[serde(skip)]
+    pub(crate) bridge_search_steps: Option<usize>,
+
     /// Downstream boundary condition type (0 = Known WSEL, 1 = Critical Depth, 2 = Normal Depth, 3 = Rating Curve)
     #[serde(default)]
     pub downstream_bc_type: Option<i32>,
@@ -1616,6 +1620,7 @@ fn four_section_bridge<'a>(
         contraction: reach.contraction,
         expansion: reach.expansion,
         friction: reach.friction,
+        search_steps: inputs.bridge_search_steps.unwrap_or(crate::solvers::bridge::four_section::SEARCH_STEPS),
         low_flow: match pick(&inputs.bridge_low_flow_methods, b_idx).unwrap_or(0) {
             1 => LowFlowChoice::Yarnell,
             2 => LowFlowChoice::Momentum,
