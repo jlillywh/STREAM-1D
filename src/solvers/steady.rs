@@ -658,7 +658,7 @@ fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
         }
         elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
     };
-    let rows = &table.rows;
+    let rows: Vec<&GeometryRow> = table.rows.iter().chain(&table.above).collect();
     let best = (0..rows.len())
         .min_by(|&a, &b| energy(rows[a].elevation).total_cmp(&energy(rows[b].elevation)))?;
     if best == 0 || best + 1 == rows.len() {
@@ -679,7 +679,11 @@ fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
 /// `table` with the ineffective areas, obstructions and guide banks of `xs` applied to every row.
 fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
     let row = |r: &GeometryRow| geometry_row_at_elevation(table, Some(xs), r.elevation, None, None);
-    GeometryTable { rows: table.rows.iter().map(row).collect(), ..table.clone() }
+    GeometryTable {
+        rows: table.rows.iter().map(row).collect(),
+        above: table.above.iter().map(row).collect(),
+        ..table.clone()
+    }
 }
 
 /// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
@@ -1544,7 +1548,9 @@ fn four_section_bridge<'a>(
             weir.unwrap_or(1.44)
         },
         max_submergence: positive(&inputs.bridge_max_weir_submergence).unwrap_or(0.98),
-        min_weir_elevation: positive(&inputs.bridge_min_weir_elevations).map(|z| z * scale),
+        min_weir_elevation: pick(&inputs.bridge_min_weir_elevations, b_idx)
+            .filter(|&z| z != 0.0)
+            .map(|z| z * scale),
         critical_levels: Default::default(),
     }
 }
@@ -1612,21 +1618,17 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
     // Generate geometry tables using original indices to lookup levee settings
     let tables: Vec<GeometryTable> = xs_with_indices.iter().map(|(orig_idx, xs)| {
-        let left_sta = inputs.levee_left_stations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&s| s > 0.0);
-        let left_elev = inputs.levee_left_elevations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&e| e > 0.0);
-        let right_sta = inputs.levee_right_stations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&s| s > 0.0);
-        let right_elev = inputs.levee_right_elevations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&e| e > 0.0);
-        
-        let left_levee = left_sta.map(|s| {
-            let s_m = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
-            let e_m = left_elev.map(|e| if raw_units == UnitSystem::USCustomary { e * FT_TO_M } else { e });
-            (s_m, e_m)
-        });
-        let right_levee = right_sta.map(|s| {
-            let s_m = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
-            let e_m = right_elev.map(|e| if raw_units == UnitSystem::USCustomary { e * FT_TO_M } else { e });
-            (s_m, e_m)
-        });
+        let levee = |stations: &Option<Vec<f64>>, elevations: &Option<Vec<f64>>| {
+            // Zero stands for "not given": a section without a levee has both at zero, and a
+            // levee without its own elevation takes the ground there.
+            let at = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(*orig_idx)).copied().unwrap_or(0.0);
+            let (station, elevation) = (at(stations), at(elevations));
+            let scale = if raw_units == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+            (station != 0.0 || elevation != 0.0)
+                .then(|| (station * scale, (elevation != 0.0).then_some(elevation * scale)))
+        };
+        let left_levee = levee(&inputs.levee_left_stations, &inputs.levee_left_elevations);
+        let right_levee = levee(&inputs.levee_right_stations, &inputs.levee_right_elevations);
 
         xs.generate_lookup_table_with_levees(num_slices, left_levee, right_levee)
     }).collect();

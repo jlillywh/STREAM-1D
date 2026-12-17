@@ -378,6 +378,9 @@ pub struct GeometryRow {
 /// A lookup table mapping elevation to geometric properties.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeometryTable {
+    /// Rows above the top of the survey, between the vertical walls assumed there.
+    #[serde(default)]
+    pub above: Vec<GeometryRow>,
     pub rows: Vec<GeometryRow>,
     /// Left levee `(station, crest)` in metric, kept so that sections evaluated at each WSEL
     /// (ineffective areas, obstructions, guide banks) also respect it.
@@ -386,6 +389,12 @@ pub struct GeometryTable {
     #[serde(default)]
     pub levee_right: Option<(f64, Option<f64>)>,
 }
+
+/// Shallowest depth (m) a lookup table is read at.
+const MIN_DEPTH: f64 = 0.001;
+
+/// Heights above the top of a section where its table has rows, as fractions of its depth.
+const HEIGHTS_ABOVE: [f64; 10] = [0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 2.0, 4.0];
 
 impl CrossSection {
     /// Converts this cross-section to Metric (SI) units internally.
@@ -476,6 +485,15 @@ impl CrossSection {
             elevations.push(y_min);
             if y_max > y_min {
                 elevations.push(y_max);
+            }
+        }
+
+        // Shallow flow changes fast with depth: halve the spacing down to the bed.
+        if let Some(&second) = elevations.get(1) {
+            let mut depth = 0.5 * (second - y_min);
+            while depth > 2.0 * MIN_DEPTH {
+                elevations.push(y_min + depth);
+                depth *= 0.5;
             }
         }
 
@@ -706,9 +724,18 @@ impl CrossSection {
             let y2 = self.y[i + 1];
 
             let mut splits = segment_blocked_t_splits(x1, y1, x2, y2, blocked);
-            if let Some(i) = ineffective.filter(|_| x2 > x1) {
-                splits.extend(i.edges().map(|x| (x - x1) / (x2 - x1)).filter(|t| *t > 0.0 && *t < 1.0));
-                splits.sort_by(f64::total_cmp);
+            if x2 > x1 {
+                // Ineffective areas, levees and Manning's n can change between survey points.
+                let edges = ineffective
+                    .into_iter()
+                    .flat_map(|i| i.edges())
+                    .chain(levee_left.into_iter().chain(levee_right).map(|(x, _)| x))
+                    .chain(self.n_stations.iter().copied());
+                let before = splits.len();
+                splits.extend(edges.map(|x| (x - x1) / (x2 - x1)).filter(|t| *t > 1e-9 && *t < 1.0 - 1e-9));
+                if splits.len() > before {
+                    splits.sort_by(f64::total_cmp);
+                }
             }
             for split in splits.windows(2) {
                 let t1 = split[0];
@@ -1144,7 +1171,27 @@ impl CrossSection {
             rows.push(metric_xs.compute_properties_at_elevation(el));
         }
 
-        GeometryTable { rows, levee_left: None, levee_right: None }
+        let above = metric_xs.rows_above(&elevs, None, None);
+        GeometryTable { rows, above, levee_left: None, levee_right: None }
+    }
+
+    /// Properties above the survey, where the section goes on between vertical walls.
+    fn rows_above(
+        &self,
+        elevations: &[f64],
+        levee_left: Option<(f64, Option<f64>)>,
+        levee_right: Option<(f64, Option<f64>)>,
+    ) -> Vec<GeometryRow> {
+        let (Some(&bed), Some(&top)) = (elevations.first(), elevations.last()) else {
+            return Vec::new();
+        };
+        let depth = (top - bed).max(1.0);
+        HEIGHTS_ABOVE
+            .iter()
+            .map(|h| {
+                self.compute_properties_at_elevation_with_levees(top + h * depth, levee_left, levee_right)
+            })
+            .collect()
     }
 
     /// Generates the full lookup table for this cross-section including levee parameters.
@@ -1162,7 +1209,8 @@ impl CrossSection {
             rows.push(metric_xs.compute_properties_at_elevation_with_levees(el, levee_left, levee_right));
         }
 
-        GeometryTable { rows, levee_left, levee_right }
+        let above = metric_xs.rows_above(&elevs, levee_left, levee_right);
+        GeometryTable { rows, above, levee_left, levee_right }
     }
 
     pub fn compute_properties_at_elevation_with_levees(
@@ -1179,6 +1227,31 @@ impl CrossSection {
             levee_left,
             levee_right,
         )
+    }
+}
+
+impl GeometryRow {
+    /// Straight-line properties between this row and `upper` at `elev`.
+    fn towards(&self, upper: &GeometryRow, elev: f64) -> GeometryRow {
+        let dy = upper.elevation - self.elevation;
+        if dy.abs() < 1e-9 {
+            return *self;
+        }
+        let t = (elev - self.elevation) / dy;
+        let mix = |a: f64, b: f64| a + t * (b - a);
+        GeometryRow {
+            elevation: elev,
+            area: mix(self.area, upper.area),
+            perimeter: mix(self.perimeter, upper.perimeter),
+            top_width: mix(self.top_width, upper.top_width),
+            conveyance: mix(self.conveyance, upper.conveyance),
+            channel_area: mix(self.channel_area, upper.channel_area),
+            active_area: mix(self.active_area, upper.active_area),
+            active_channel_area: mix(self.active_channel_area, upper.active_channel_area),
+            alpha: mix(self.alpha, upper.alpha),
+            conveyance_left: mix(self.conveyance_left, upper.conveyance_left),
+            conveyance_right: mix(self.conveyance_right, upper.conveyance_right),
+        }
     }
 }
 
@@ -1203,8 +1276,7 @@ impl GeometryTable {
             };
         }
 
-        // Clamp to minimum elevation corresponding to a minimum depth of 0.05 meters (stabilization)
-        let min_elev = self.rows[0].elevation + 0.05;
+        let min_elev = self.rows[0].elevation + MIN_DEPTH;
         let target_elev = elev.max(min_elev);
 
         // Extrapolate above the highest survey point using Manning-consistent scaling.
@@ -1214,7 +1286,13 @@ impl GeometryTable {
         // the survey top, the solver found a lower WSE to satisfy Q = K√S, causing the "snap" seen in
         // the longitudinal and cross-section plotters.
         if target_elev >= self.rows[n_rows - 1].elevation {
-            let last = self.rows[n_rows - 1];
+            let mut last = self.rows[n_rows - 1];
+            for row in &self.above {
+                if target_elev < row.elevation {
+                    return last.towards(row, target_elev);
+                }
+                last = *row;
+            }
             let dy = target_elev - last.elevation;
             let new_area      = last.area + last.top_width * dy;
             let new_perimeter = last.perimeter + 2.0 * dy; // vertical boundary-wall extension
@@ -1262,26 +1340,7 @@ impl GeometryTable {
         let r1 = self.rows[low];
         let r2 = self.rows[high];
 
-        let dy = r2.elevation - r1.elevation;
-        if dy.abs() < 1e-9 {
-            return r1;
-        }
-
-        let t = (target_elev - r1.elevation) / dy;
-
-        GeometryRow {
-            elevation: target_elev,
-            area: r1.area + t * (r2.area - r1.area),
-            perimeter: r1.perimeter + t * (r2.perimeter - r1.perimeter),
-            top_width: r1.top_width + t * (r2.top_width - r1.top_width),
-            conveyance: r1.conveyance + t * (r2.conveyance - r1.conveyance),
-            channel_area: r1.channel_area + t * (r2.channel_area - r1.channel_area),
-            active_area: r1.active_area + t * (r2.active_area - r1.active_area),
-            active_channel_area: r1.active_channel_area + t * (r2.active_channel_area - r1.active_channel_area),
-            alpha: r1.alpha + t * (r2.alpha - r1.alpha),
-            conveyance_left: r1.conveyance_left + t * (r2.conveyance_left - r1.conveyance_left),
-            conveyance_right: r1.conveyance_right + t * (r2.conveyance_right - r1.conveyance_right),
-        }
+        r1.towards(&r2, target_elev)
     }
 
     /// First moment of submerged area about the water surface: ∫ A(y) dy from bed to elev.
@@ -1345,31 +1404,37 @@ pub fn interpolate_geometry_table(
     let max_d2 = table2.rows.last().map(|r| r.elevation - z2).unwrap_or(10.0);
     let max_d = max_d1.max(max_d2);
 
-    let mut rows = Vec::new();
-    let step = max_d / (num_slices - 1) as f64;
-
-    for i in 0..num_slices {
-        let depth = i as f64 * step;
-
+    let row_at = |depth: f64| {
         let row1 = table1.interpolate(z1 + depth);
         let row2 = table2.interpolate(z2 + depth);
-
-        rows.push(GeometryRow {
+        let mix = |v: fn(&GeometryRow) -> f64| (1.0 - t) * v(&row1) + t * v(&row2);
+        GeometryRow {
             elevation: z_interp + depth,
-            area: (1.0 - t) * row1.area + t * row2.area,
-            perimeter: (1.0 - t) * row1.perimeter + t * row2.perimeter,
-            top_width: (1.0 - t) * row1.top_width + t * row2.top_width,
-            conveyance: (1.0 - t) * row1.conveyance + t * row2.conveyance,
-            channel_area: (1.0 - t) * row1.channel_area + t * row2.channel_area,
-            active_area: (1.0 - t) * row1.active_area + t * row2.active_area,
-            active_channel_area: (1.0 - t) * row1.active_channel_area + t * row2.active_channel_area,
-            alpha: (1.0 - t) * row1.alpha + t * row2.alpha,
-            conveyance_left: (1.0 - t) * row1.conveyance_left + t * row2.conveyance_left,
-            conveyance_right: (1.0 - t) * row1.conveyance_right + t * row2.conveyance_right,
-        });
+            area: mix(|r| r.area),
+            perimeter: mix(|r| r.perimeter),
+            top_width: mix(|r| r.top_width),
+            conveyance: mix(|r| r.conveyance),
+            channel_area: mix(|r| r.channel_area),
+            active_area: mix(|r| r.active_area),
+            active_channel_area: mix(|r| r.active_channel_area),
+            alpha: mix(|r| r.alpha),
+            conveyance_left: mix(|r| r.conveyance_left),
+            conveyance_right: mix(|r| r.conveyance_right),
+        }
+    };
+    let step = max_d / (num_slices.max(2) - 1) as f64;
+    let mut depths = vec![0.0];
+    let mut shallow = 0.5 * step;
+    while shallow > 2.0 * MIN_DEPTH {
+        depths.push(shallow);
+        shallow *= 0.5;
     }
+    depths[1..].reverse();
+    depths.extend((1..num_slices.max(2)).map(|i| i as f64 * step));
+    let rows = depths.into_iter().map(row_at).collect();
+    let above = HEIGHTS_ABOVE.iter().map(|h| row_at(max_d + h * max_d.max(1.0))).collect();
 
-    (GeometryTable { rows, levee_left: None, levee_right: None }, z_interp)
+    (GeometryTable { rows, above, levee_left: None, levee_right: None }, z_interp)
 }
 
 #[cfg(test)]
@@ -2040,6 +2105,7 @@ mod tests {
     #[test]
     fn geometry_table_extrapolation_handles_degenerate_last_row() {
         let table = GeometryTable {
+            above: vec![],
             levee_left: None,
             levee_right: None,
             rows: vec![GeometryRow {

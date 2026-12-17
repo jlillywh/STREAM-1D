@@ -2283,11 +2283,11 @@ mod tests {
     fn test_remove_internal_nodes_inside_bounds_direct() {
         let mut stations = vec![100.0, 80.0, 50.0, 20.0, 0.0];
         let mut tables = vec![
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
         ];
         let mut z_mins = vec![0.0, 0.0, 0.0, 0.0, 0.0];
         let mut xs = vec![None, None, None, None, None];

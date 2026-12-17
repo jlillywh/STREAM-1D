@@ -980,8 +980,8 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
     let mut total_vel = 0.0;
     let mut total_fr = 0.0;
     let mut total_q = 0.0;
-    let mut max_inlet = 0.0f64;
-    let mut max_outlet = 0.0f64;
+    let mut max_inlet = f64::NEG_INFINITY;
+    let mut max_outlet = f64::NEG_INFINITY;
 
     for (p, count) in &barrel_bases {
         let q_barrel = barrel_q_for_wsel(p, wsel);
@@ -1848,7 +1848,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     );
 
     // Face Control WSEL (if tapered)
-    let mut wsel_face = 0.0;
+    let mut wsel_face = f64::NEG_INFINITY;
     let fall_ft = if params.units == UnitSystem::Metric {
         params.tapered_fall / FT_TO_M
     } else {
@@ -1882,7 +1882,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     }
 
     // Crest Control WSEL (slope-tapered only)
-    let mut wsel_crest = 0.0;
+    let mut wsel_crest = f64::NEG_INFINITY;
     if params.tapered_type == 2 {
         let crest_len_ft = params.tapered_crest_weir_length
             .map(|v| if params.units == UnitSystem::Metric { v / FT_TO_M } else { v })
