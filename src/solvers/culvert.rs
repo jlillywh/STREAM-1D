@@ -899,7 +899,7 @@ fn increasing_root(mut low: f64, mut high: f64, f: impl Fn(f64) -> f64) -> f64 {
         return high;
     }
     for step in 0..120 {
-        if high - low < 1e-8 {
+        if high - low < 1e-7 {
             break;
         }
         let x = if step % 3 == 2 {
@@ -908,7 +908,7 @@ fn increasing_root(mut low: f64, mut high: f64, f: impl Fn(f64) -> f64) -> f64 {
             (low - f_low * (high - low) / (f_high - f_low)).clamp(low, high)
         };
         let value = f(x);
-        if value.abs() < 1e-9 {
+        if value.abs() < 1e-7 {
             return x;
         }
         // Halving the weight of the end that stays keeps false position from creeping (Illinois method).
@@ -967,8 +967,17 @@ pub(crate) fn culvert_group_energy_level(
     }
     let barrels = |p: &CulvertSolveParams, level: f64| {
         let own = resolve_barrel_geometries(p);
+        // Barrels of one size carry the same flow.
+        let mut solved: Vec<((f64, f64), f64)> = Vec::new();
         own.iter()
-            .map(|(span, rise)| barrel_q_for_wsel(&barrel_params_for_geometry(p, *span, *rise), level))
+            .map(|&size| {
+                if let Some((_, q)) = solved.iter().find(|(s, _)| *s == size) {
+                    return *q;
+                }
+                let q = barrel_q_for_wsel(&barrel_params_for_geometry(p, size.0, size.1), level);
+                solved.push((size, q));
+                q
+            })
             .sum::<f64>()
     };
     let lowest = culverts.iter().map(|p| p.tw_wsel).fold(f64::INFINITY, f64::min);

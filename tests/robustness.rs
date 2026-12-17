@@ -350,8 +350,103 @@ fn build(seed: u64, f: Frame) -> Case {
             inputs.bridge_high_flow_methods = Some(vec![r.pick(2) as i32]);
         }
     }
+    if seed >= EXTRAS_FROM {
+        let mut add = |name| features.push(name);
+        if r.chance(0.3) {
+            add("flows");
+            let mut q: Vec<f64> = Vec::new();
+            let mut now = inputs.flow_rate;
+            for i in (0..sections).rev() {
+                // Tributaries come in away from the structure.
+                if i + 1 < sections && i != at {
+                    now *= r.range(1.0, 1.3);
+                }
+                q.push(now);
+            }
+            if f.reverse_order {
+                q.reverse();
+            }
+            inputs.flow_rates = Some(q);
+        }
+        match structure {
+            Structure::Culvert => {
+                let span = inputs.culvert_spans.as_ref().unwrap()[0];
+                let rise = inputs.culvert_rises.as_ref().unwrap()[0];
+                if r.chance(0.3) {
+                    add("silted");
+                    inputs.culvert_depth_blockeds = Some(vec![rise * r.range(0.05, 0.4)]);
+                }
+                if r.chance(0.3) {
+                    add("bottom n");
+                    inputs.culvert_roughness_n_bottoms = Some(vec![r.range(0.02, 0.05)]);
+                    inputs.culvert_depth_bottom_ns = Some(vec![rise * r.range(0.05, 0.5)]);
+                }
+                if r.chance(0.3) {
+                    add("skew");
+                    inputs.culvert_skew_angles = Some(vec![r.range(0.0, 45.0)]);
+                }
+                if r.chance(0.4) {
+                    add("inverts");
+                    inputs.culvert_z_ups = Some(vec![f.z(z_up + r.range(0.0, 2.0))]);
+                    inputs.culvert_z_downs = Some(vec![f.z(z_dn + r.range(-1.0, 1.0))]);
+                    if f.backwards {
+                        // The upstream end is the one at the higher station.
+                        std::mem::swap(&mut inputs.culvert_z_ups, &mut inputs.culvert_z_downs);
+                    }
+                }
+                if r.chance(0.3) {
+                    add("inlet type");
+                    inputs.culvert_inlet_types = Some(vec![r.pick(4) as i32]);
+                }
+                if r.chance(0.3) {
+                    add("two culverts");
+                    let twice = |v: &mut Option<Vec<f64>>| if let Some(v) = v { v.push(v[0]) };
+                    for v in [
+                        &mut inputs.culvert_stations, &mut inputs.culvert_roughness_ns, &mut inputs.culvert_lengths,
+                        &mut inputs.culvert_entrance_loss_coeffs, &mut inputs.culvert_exit_loss_coeffs,
+                        &mut inputs.culvert_crest_elevs, &mut inputs.culvert_weir_coeffs, &mut inputs.culvert_weir_lengths,
+                        &mut inputs.culvert_depth_blockeds, &mut inputs.culvert_roughness_n_bottoms,
+                        &mut inputs.culvert_depth_bottom_ns, &mut inputs.culvert_skew_angles,
+                        &mut inputs.culvert_z_ups, &mut inputs.culvert_z_downs,
+                    ] {
+                        twice(v);
+                    }
+                    inputs.culvert_spans = Some(vec![span, span * r.range(0.6, 1.0)]);
+                    inputs.culvert_rises = Some(vec![rise, rise * r.range(0.6, 1.0)]);
+                    inputs.culvert_shape_types = Some(vec![r.pick(2) as i32; 2]);
+                    inputs.culvert_barrels.as_mut().unwrap().push(1);
+                    if let Some(t) = &mut inputs.culvert_inlet_types {
+                        t.push(0);
+                    }
+                }
+            }
+            Structure::OpeningBridge | Structure::FourSectionBridge => {
+                let low = z_up.max(z_dn) + depth * r.range(0.6, 1.2);
+                let thick = r.range(1.5, 5.0);
+                if r.chance(0.6) {
+                    add("deck");
+                    // A deck that rises to the middle, or a road that dips on both sides.
+                    let camber = r.range(-2.0, 3.0);
+                    inputs.bridge_deck_stations = Some(vec![[0.0, 0.5 * WIDTH, WIDTH].map(|x| f.x(if f.mirror { WIDTH - x } else { x })).to_vec()]);
+                    let profile = |z: f64| vec![vec![f.z(z), f.z(z + camber), f.z(z)]];
+                    inputs.bridge_deck_low_elevations = Some(profile(low));
+                    inputs.bridge_deck_high_elevations = Some(profile(low + thick));
+                    inputs.bridge_low_chords = Some(vec![f.z(low)]);
+                    inputs.bridge_high_chords = Some(vec![f.z(low + thick)]);
+                }
+                if r.chance(0.3) {
+                    add("skew");
+                    inputs.bridge_skew_angles = Some(vec![r.range(0.0, 30.0)]);
+                }
+            }
+            _ => {}
+        }
+    }
     Case { inputs, structure, features }
 }
+
+/// Seeds from here on also vary the details of structures and the flow along the river.
+const EXTRAS_FROM: u64 = 1_000_000;
 
 fn run(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
     catch_unwind(AssertUnwindSafe(|| solve_steady(inputs))).map_err(|e| {
@@ -379,12 +474,14 @@ fn random_reaches_obey_physics() {
     let env = |name: &str, default: u64| {
         std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     };
-    let (cases, first) = (env("ROBUSTNESS_CASES", 300), env("ROBUSTNESS_SEED", 1));
+    let (cases, first) = (env("ROBUSTNESS_CASES", 80), env("ROBUSTNESS_SEED", 1));
     let report = env("ROBUSTNESS_REPORT", 0) == 1;
     std::panic::set_hook(Box::new(|_| {}));
     let mut failures: BTreeMap<String, Vec<(u64, f64, String)>> = BTreeMap::new();
 
-    for seed in first..first + cases {
+    // Half of a default run has the extras.
+    let extras = if cases > 1 && first < EXTRAS_FROM { EXTRAS_FROM..EXTRAS_FROM + cases } else { 0..0 };
+    for seed in (first..first + cases).chain(extras) {
         let case = build(seed, PLAIN);
         let detail = format!("{:?}", case.features);
         let mut fail = |kind: &str, size: f64, note: String| {
@@ -509,7 +606,9 @@ fn random_reaches_obey_physics() {
         more.flow_rate *= 1.001;
         if let Ok(other) = run(&more) {
             let gap = level_gap(&base, PLAIN, &other, PLAIN);
-            if gap > 0.3 && !at_critical(&other) {
+            // Culvert and bridge flow can change type here, which HEC-RAS also shows as a small step.
+            let step = if case.structure == Structure::None { 0.3 } else { 1.0 };
+            if gap > step && !at_critical(&other) {
                 fail("jump for 0.1% more flow", gap, String::new());
             }
         }

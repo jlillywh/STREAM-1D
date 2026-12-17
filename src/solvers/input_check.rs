@@ -613,4 +613,30 @@ mod tests {
             "supercritical-only run cannot show",
         );
     }
+    /// Water that runs against the stations gives the mirror image of the same river.
+    #[test]
+    fn flows_and_rating_curves_work_against_the_stations() {
+        let mut down = SteadyInputs { downstream_wsel: None, downstream_bc_type: Some(3), ..reach() };
+        down.cross_sections.iter_mut().zip([1.5, 1.0, 0.5, 0.0]).for_each(|(xs, rise)| {
+            xs.y = vec![10.0 + rise, rise, rise, 10.0 + rise];
+        });
+        down.flow_rates = Some(vec![300.0, 300.0, 500.0, 500.0]);
+        down.flow_rate = 300.0;
+        down.downstream_bc_rating_q = Some(vec![0.0, 1000.0]);
+        down.downstream_bc_rating_wsel = Some(vec![2.0, 8.0]);
+
+        let mut up = down.clone();
+        up.cross_sections.iter_mut().for_each(|xs| xs.station = -xs.station);
+        up.flow_rate = -300.0;
+        up.flow_rates = Some(vec![-300.0, -300.0, -500.0, -500.0]);
+        up.upstream_bc_type = up.downstream_bc_type.take();
+        up.upstream_bc_rating_q = up.downstream_bc_rating_q.take();
+        up.upstream_bc_rating_wsel = up.downstream_bc_rating_wsel.take();
+
+        let (a, b) = (solve_steady(&down), solve_steady(&up));
+        assert!((a.wsel[3] - 5.0).abs() < 1e-9, "{:?}", a.wsel);
+        for (x, y) in a.wsel.iter().zip(&b.wsel) {
+            assert!((x - y).abs() < 1e-6, "{:?} {:?}", a.wsel, b.wsel);
+        }
+    }
 }

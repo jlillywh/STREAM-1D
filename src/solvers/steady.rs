@@ -788,6 +788,8 @@ pub fn interpolate_rating_curve(q: f64, rating_q: &[f64], rating_wsel: &[f64]) -
     if rating_q.is_empty() || rating_wsel.is_empty() {
         return None;
     }
+    // A curve of flow amounts also serves water that runs against the stations.
+    let q = if rating_q.iter().all(|&r| r >= 0.0) { q.abs() } else { q };
     let n = rating_q.len().min(rating_wsel.len());
     if n == 0 {
         return None;
@@ -1847,15 +1849,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     const STATION_TOL: f64 = 1e-4;
     let mut densified_q = Vec::with_capacity(densified_stations.len());
     for &s in &densified_stations {
-        let mut q_val = q_sorted[0];
-        for i in 0..m {
-            if xs_list[i].station >= s - STATION_TOL {
-                q_val = q_sorted[i];
-            } else {
-                break;
-            }
-        }
-        densified_q.push(q_val);
+        // The flow of a section runs to the next one that the water reaches.
+        let from = if flow_reverses {
+            xs_list.iter().position(|xs| xs.station <= s + STATION_TOL).unwrap_or(m - 1)
+        } else {
+            xs_list.iter().rposition(|xs| xs.station >= s - STATION_TOL).unwrap_or(0)
+        };
+        densified_q.push(q_sorted[from]);
     }
 
     let dm = densified_tables.len();
@@ -2884,6 +2884,24 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         for (&i, &w) in &inline_structure_at_interval {
             if let (Some(r), Some(s)) = (&sub_weirs[w], inputs.inline_structure_stations.as_ref().and_then(|s| s.get(w))) {
                 check("Inline weir", i, *s, r.needed);
+            }
+        }
+    }
+    for (&i, c_indices) in &culvert_at_interval {
+        let inlet = if flow_reverses { i + 1 } else { i };
+        let given = |v: &Option<Vec<f64>>, c: usize| v.as_ref().and_then(|v| v.get(c)).copied().unwrap_or(0.0) > 0.0;
+        let road = c_indices.iter().any(|&c| {
+            given(&inputs.culvert_weir_lengths, c)
+                || inputs.culvert_roadway_stations.as_ref().and_then(|v| v.get(c)).is_some_and(|v| v.len() >= 2)
+        });
+        let top = densified_xs[inlet].as_ref().map_or(f64::INFINITY, |xs| {
+            xs.y.first().copied().unwrap_or(f64::INFINITY).min(xs.y.last().copied().unwrap_or(f64::INFINITY))
+        });
+        if !road && wsel_metric[inlet] > top {
+            if let Some(s) = c_indices.first().and_then(|&c| inputs.culvert_stations.as_ref()?.get(c)) {
+                structure_warnings.push(format!(
+                    "The culvert at station {s:.2} has no road to flow over, so all water was forced through it, above the top of the cross section."
+                ));
             }
         }
     }
