@@ -449,6 +449,7 @@ mod tests {
             tributary_wsel: None,
             tributary_velocity: None,
             tributary_froude: None,
+            tributaries: None,
             bridge_flow_types: None,
             bridge_q_weirs: None,
             culvert_control_types: Some(vec!["inlet".to_string()]),

@@ -553,13 +553,47 @@ pub struct SteadyInputs {
     #[serde(default)]
     pub junction_main_station: Option<f64>,
     /// Junction method: 0 = the same water level in all three reaches (default), 1 = the HEC-RAS
-    /// energy method, with friction, contraction and expansion losses across the junction.
+    /// energy method, with friction, contraction and expansion losses across the junction,
+    /// 2 = the HEC-RAS momentum method.
     #[serde(default)]
     pub junction_method: Option<i32>,
-    /// Distance from the tributary's last section to the junction section, for the energy method.
-    /// The main-stem distance is the station difference.
+    /// Distance from the tributary's last section to the junction section, for the energy and
+    /// momentum methods. The main-stem distance is the station difference.
     #[serde(default)]
     pub junction_tributary_length: Option<f64>,
+    /// Angles (degrees) of the tributary and of the main river above the junction to the flow
+    /// below it, for the momentum method.
+    #[serde(default)]
+    pub junction_tributary_angle: Option<f64>,
+    #[serde(default)]
+    pub junction_main_angle: Option<f64>,
+
+    /// Any number of reaches that join this one. Use these or the single `tributary_*` reach above.
+    #[serde(default)]
+    pub tributaries: Option<Vec<Tributary>>,
+}
+
+/// A reach that joins another one at a cross section of that reach.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tributary {
+    /// The reach with its own sections, flows, structures and `tributaries`. Its level at the
+    /// mouth comes from the junction, so its downstream boundary is not used.
+    pub reach: Box<SteadyInputs>,
+    /// Station of the cross section it joins, the first one below the junction.
+    pub junction_station: f64,
+    /// 0 = same water level, 1 = energy, 2 = momentum. Reaches that join at the same station use
+    /// the method of the first one.
+    #[serde(default)]
+    pub junction_method: i32,
+    /// Distance from the last section of the reach to the junction section.
+    #[serde(default)]
+    pub junction_length: f64,
+    /// Angle (degrees) between this reach and the flow below the junction (momentum method).
+    #[serde(default)]
+    pub angle: f64,
+    /// The same angle for the river above the junction.
+    #[serde(default)]
+    pub main_angle: f64,
 }
 
 /// Output results from the steady-state solver.
@@ -598,6 +632,9 @@ pub struct SteadyResult {
     /// Tributary reach Froude number at each tributary cross-section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tributary_froude: Option<Vec<f64>>,
+    /// Results of every reach in `tributaries`, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tributaries: Option<Vec<SteadyResult>>,
     /// Controlling mechanism per culvert: `"inlet"`, `"outlet"`, or `"overtopping"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub culvert_control_types: Option<Vec<String>>,
@@ -1575,7 +1612,7 @@ pub fn try_solve_steady(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
 /// meaningless levels. Use [`try_solve_steady`] for data from outside.
 pub fn solve_steady(inputs: &SteadyInputs) -> SteadyResult {
     let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
-    let mut result = if crate::solvers::junction::has_tributary_junction(&inputs) {
+    let mut result = if crate::solvers::junction::has_junction(&inputs) {
         crate::solvers::junction::solve_steady_junction(&inputs)
     } else {
         solve_steady_single_reach(&inputs)
@@ -3027,6 +3064,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         tributary_wsel: None,
         tributary_velocity: None,
         tributary_froude: None,
+        tributaries: None,
         culvert_control_types: culvert_count.map(|_| {
             sub_culverts
                 .iter()

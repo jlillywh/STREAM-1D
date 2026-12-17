@@ -142,6 +142,23 @@ struct Props {
     moment: f64,
     pier_area: f64,
     pier_moment: f64,
+    /// Momentum coefficient of the channel and overbanks together.
+    beta: f64,
+}
+
+/// Area, conveyance, first moment of area and momentum coefficient of a section at `wsel` (metric).
+pub(crate) struct SectionForce {
+    pub area: f64,
+    pub conveyance: f64,
+    pub moment: f64,
+    pub beta: f64,
+}
+
+pub(crate) fn section_force(section: &ReachSection<'_>, wsel: f64) -> Option<SectionForce> {
+    let row = geometry_row_at_elevation(section.table, Some(section.xs), wsel, None, None);
+    let (area, conveyance) = (flow_area_for_row(&row), row.conveyance);
+    let p = integrate(section.xs, &FaceDeck::default(), &[], &[], wsel);
+    (area > 1e-5 && conveyance > 1e-9).then_some(SectionForce { area, conveyance, moment: p.moment, beta: p.beta })
 }
 
 impl Props {
@@ -702,7 +719,7 @@ fn integrate(
     };
 
     let mut parts: Vec<Part> = Vec::new();
-    let mut out = Props { alpha: 1.0, ..Props::default() };
+    let mut out = Props { alpha: 1.0, beta: 1.0, ..Props::default() };
     // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
     let mut previous = [None::<(f64, f64)>; 2];
     let mut previous_n15 = 0.0f64;
@@ -882,6 +899,9 @@ fn integrate(
             .filter(|(_, &a)| a > 1e-9)
             .map(|(k, a)| k.powi(3) / a.powi(2))
             .sum();
+        let pressure: f64 =
+            k.iter().zip(&areas).filter(|(_, &a)| a > 1e-9).map(|(k, a)| k.powi(2) / a).sum();
+        out.beta = (pressure * out.area / out.conveyance.powi(2)).max(1.0);
         out.alpha = (sum * out.area.powi(2) / out.conveyance.powi(3)).max(1.0);
     }
     out

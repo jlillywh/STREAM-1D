@@ -13,7 +13,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Steady GVF | Subcritical, supercritical, mixed; standard step |
 | Friction slope | Average conveyance (default), average slope, geometric, harmonic (`friction_slope_method`) |
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
-| Steady junction | One tributary on main stem (subcritical); equal water level or energy method (`junction_method`) |
+| Steady junctions | Any number of tributaries, which can have their own structures and tributaries (`tributaries`); subcritical; equal water level, energy or momentum method |
 | Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
 | Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), flow in either direction; no gates |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage, flow in either direction |
@@ -25,7 +25,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | HEC-RAS | STREAM-1D |
 |---------|-----------|
 | 2D / coupled 1D–2D | **1D only** |
-| Multi-reach networks | Single reach; one tributary junction |
+| Multi-reach networks | Reaches that join; no split flow or loops |
 | Storage, pumps, gates, lateral structures | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
@@ -68,6 +68,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
 | Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
+| Example 10, stream junction, momentum method | within 0.04 ft |
 | Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
 
 Known differences:

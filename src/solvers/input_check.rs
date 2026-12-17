@@ -8,10 +8,16 @@ use crate::solvers::steady::SteadyInputs;
 const MAX_NODES: f64 = 100_000.0;
 const MAX_SLICES: usize = 10_000;
 const MAX_COUNT: i32 = 1000;
+/// Levels of tributaries that join tributaries.
+const MAX_DEPTH: usize = 20;
 const STATION_TOL: f64 = 1e-3;
 
 /// Returns every problem that keeps the inputs from being solved, or `Ok`.
 pub fn check_steady_inputs(inputs: &SteadyInputs) -> Result<(), Vec<String>> {
+    check_reach(inputs, 0)
+}
+
+fn check_reach(inputs: &SteadyInputs, depth: usize) -> Result<(), Vec<String>> {
     let mut errors = Errors::default();
     if inputs.cross_sections.is_empty() {
         errors.add("No cross sections were given.".to_string());
@@ -24,6 +30,7 @@ pub fn check_steady_inputs(inputs: &SteadyInputs) -> Result<(), Vec<String>> {
     errors.weirs(inputs);
     errors.bridges(inputs);
     errors.junction(inputs);
+    errors.tributaries(inputs, depth);
     if errors.0.is_empty() { Ok(()) } else { Err(errors.0) }
 }
 
@@ -428,6 +435,43 @@ impl Errors {
         }
         for xs in inputs.bridge_internal_cross_sections.iter().flatten().flatten() {
             self.section(xs, &format!("Bridge section at station {:.2}", xs.station));
+        }
+    }
+
+    fn tributaries(&mut self, inputs: &SteadyInputs, depth: usize) {
+        let main = &inputs.cross_sections;
+        for (i, t) in inputs.tributaries.iter().flatten().enumerate() {
+            let name = format!("Tributary {}", i + 1);
+            let at = t.junction_station;
+            self.require(main.iter().any(|xs| (xs.station - at).abs() < 1e-4), || {
+                format!("{name} joins at station {at:.2}, but there is no cross section there.")
+            });
+            self.require(main.iter().any(|xs| xs.station < at - 1e-4), || {
+                format!("{name} needs at least one cross section of the river it joins below the junction.")
+            });
+            self.require((0..=2).contains(&t.junction_method), || {
+                format!("{name}: junction method {} is not known; use 0 (level), 1 (energy) or 2 (momentum).", t.junction_method)
+            });
+            self.require(t.junction_length.is_finite() && t.junction_length >= 0.0, || {
+                format!("{name}: the distance across the junction must be zero or more.")
+            });
+            self.require([t.angle, t.main_angle].iter().all(|a| a.abs() <= 90.0), || {
+                format!("{name}: junction angles must be between 0 and 90 degrees.")
+            });
+            if let (Some(a), Some(b)) = (main.first(), t.reach.cross_sections.first()) {
+                self.require(a.unit_system == b.unit_system, || {
+                    format!("{name} and the river it joins use different unit systems.")
+                });
+            }
+            let flows = |r: &SteadyInputs| r.flow_rate >= 0.0 && r.flow_rates.iter().flatten().all(|&q| q >= 0.0);
+            self.require(flows(inputs) && flows(&t.reach), || {
+                "Flows in a river with tributaries must run downstream.".to_string()
+            });
+            if depth >= MAX_DEPTH {
+                self.add(format!("{name}: tributaries are nested more than {MAX_DEPTH} deep."));
+            } else if let Err(errors) = check_reach(&t.reach, depth + 1) {
+                errors.iter().for_each(|e| self.add(format!("{name}: {e}")));
+            }
         }
     }
 
