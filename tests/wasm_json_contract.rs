@@ -295,7 +295,7 @@ fn steady_one_bridge_with_its_own_sections_and_one_without() {
 fn wasm_api_metadata_version() {
     let meta = build_api_metadata();
     assert_eq!(meta.api_version, API_VERSION);
-    assert_eq!(API_VERSION, 42);
+    assert_eq!(API_VERSION, 43);
     assert!(meta
         .culvert_tier1_fields
         .inputs
