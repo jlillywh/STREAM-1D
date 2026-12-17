@@ -1,4 +1,5 @@
 pub mod steady;
+pub mod input_check;
 pub(crate) mod crossing;
 pub mod culvert;
 pub mod bridge;
@@ -21,4 +22,5 @@ pub use culvert::{
     CulvertSolveParams,
 };
 pub use bridge_validation::{validate_steady_inputs, SteadyValidationResult};
-pub use steady::{solve_steady, SteadyInputs, SteadyResult};
+pub use input_check::check_steady_inputs;
+pub use steady::{solve_steady, try_solve_steady, SteadyInputs, SteadyResult};

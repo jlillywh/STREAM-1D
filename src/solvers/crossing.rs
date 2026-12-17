@@ -268,6 +268,8 @@ pub(crate) struct WeirResult {
     pub inlet: f64,
     pub outlet: f64,
     pub q: f64,
+    /// Upstream water level the weir needs to pass the flow.
+    pub needed: f64,
 }
 
 impl<'a> WeirCrossing<'a> {
@@ -306,9 +308,9 @@ impl<'a> WeirCrossing<'a> {
         }
     }
 
-    fn result(&self, units: UnitSystem, inlet: f64, outlet: f64) -> WeirResult {
+    fn result(&self, units: UnitSystem, inlet: f64, outlet: f64, needed: f64) -> WeirResult {
         let u = Units(units);
-        WeirResult { inlet: u.length(inlet), outlet: u.length(outlet), q: u.flow(self.q) }
+        WeirResult { inlet: u.length(inlet), outlet: u.length(outlet), q: u.flow(self.q), needed: u.length(needed) }
     }
 
     /// Energy level (metric) that passes the flow for a tailwater (metric).
@@ -330,7 +332,7 @@ impl<'a> WeirCrossing<'a> {
     /// Water level at the inlet side for a known level at the outlet side (metric).
     pub fn solve_inlet(&self, tailwater: f64, units: UnitSystem) -> (f64, WeirResult) {
         let level = self.inlet.level_for_energy(self.energy_needed(tailwater), self.q);
-        (level, self.result(units, level, tailwater))
+        (level, self.result(units, level, tailwater, level))
     }
 
     /// Fast, shallow water level below the weir (metric): water that falls from the energy level
@@ -338,6 +340,6 @@ impl<'a> WeirCrossing<'a> {
     pub fn solve_outlet(&self, headwater: f64, units: UnitSystem) -> (f64, WeirResult) {
         let needed = self.energy_needed(self.outlet.critical);
         let level = self.outlet.fast_level_for_energy(needed, self.q);
-        (level, self.result(units, headwater, level))
+        (level, self.result(units, headwater, level, self.inlet.level_for_energy(needed, self.q)))
     }
 }

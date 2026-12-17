@@ -1561,13 +1561,25 @@ fn four_section_bridge<'a>(
     }
 }
 
+/// Checks the inputs and solves them, or says what is wrong with them.
+pub fn try_solve_steady(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
+    crate::solvers::input_check::check_steady_inputs(inputs).map_err(|errors| errors.join("\n"))?;
+    Ok(solve_steady(inputs))
+}
+
 /// Runs the steady-state water surface profile solver.
+///
+/// The inputs are not checked: ones that `check_steady_inputs` refuses can panic or give
+/// meaningless levels. Use [`try_solve_steady`] for data from outside.
 pub fn solve_steady(inputs: &SteadyInputs) -> SteadyResult {
     let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
-    if crate::solvers::junction::has_tributary_junction(&inputs) {
-        return crate::solvers::junction::solve_steady_junction(&inputs);
-    }
-    solve_steady_single_reach(&inputs)
+    let mut result = if crate::solvers::junction::has_tributary_junction(&inputs) {
+        crate::solvers::junction::solve_steady_junction(&inputs)
+    } else {
+        solve_steady_single_reach(&inputs)
+    };
+    result.warnings.extend(crate::solvers::input_check::unused_input_warnings(&inputs));
+    result
 }
 
 /// Single-reach steady solver (no tributary junction).
@@ -1584,7 +1596,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     };
     let flow_reverses = q < -1e-12;
 
-    let num_slices = inputs.num_slices.unwrap_or(100);
+    let num_slices = inputs.num_slices.unwrap_or(100).max(2);
     let c_contraction = inputs
         .coeff_contraction
         .unwrap_or(crate::geometry::DEFAULT_COEFF_CONTRACTION);
@@ -1739,7 +1751,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             &mut densified_xs,
         );
     let original_stations: Vec<f64> = xs_list.iter().map(|xs| xs.station).collect();
-    crate::solvers::bridge_interior::refresh_original_to_densified(
+    let covered_sections = crate::solvers::bridge_interior::refresh_original_to_densified(
         &original_stations,
         &densified_stations,
         &mut original_to_densified,
@@ -1782,6 +1794,55 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         )
         .into_iter()
         .collect();
+
+    let layout_warnings = {
+        let user = |s: f64| if raw_units == UnitSystem::USCustomary { s / FT_TO_M } else { s };
+        let mut warnings: Vec<String> = covered_sections
+            .iter()
+            .map(|&s| {
+                format!(
+                    "The cross section at station {:.2} is inside a structure and was left out; it shows the results of the nearest section.",
+                    user(s)
+                )
+            })
+            .collect();
+        let (first, last) = (user(xs_list[0].station), user(xs_list[m - 1].station));
+        let placed = [
+            ("Bridge", &inputs.bridge_stations, &bridge_face_intervals),
+            ("Culvert", &inputs.culvert_stations, &culvert_face_intervals),
+            ("Inline weir", &inputs.inline_structure_stations, &inline_structure_face_intervals),
+        ];
+        // The kind and station of the structure that is modeled in each interval.
+        let mut taken: std::collections::HashMap<usize, (&str, f64)> = std::collections::HashMap::new();
+        for (kind, stations, intervals) in placed {
+            let found = stations.iter().flatten().zip(intervals).enumerate();
+            for (k, (&s, interval)) in found {
+                let Some(i) = *interval else {
+                    if s < first && s > last {
+                        warnings.push(format!(
+                            "{kind} at station {s:.2} could not be placed between two cross sections and was left out."
+                        ));
+                    }
+                    continue;
+                };
+                // Of several bridges or weirs in one gap, the last one is modeled.
+                let kept = kind == "Culvert" || intervals.iter().rposition(|other| *other == Some(i)) == Some(k);
+                match taken.get(&i) {
+                    Some(&(other, at)) if other != kind => warnings.push(format!(
+                        "{kind} at station {s:.2} was left out: the {} at station {at:.2} is between the same two cross sections.",
+                        other.to_lowercase()
+                    )),
+                    _ if !kept => warnings.push(format!(
+                        "{kind} at station {s:.2} was left out: another one is between the same two cross sections."
+                    )),
+                    _ => {
+                        taken.insert(i, (kind, s));
+                    }
+                }
+            }
+        }
+        warnings
+    };
 
     const STATION_TOL: f64 = 1e-4;
     let mut densified_q = Vec::with_capacity(densified_stations.len());
@@ -2801,6 +2862,31 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             sub_weirs[is_idx] = super_weirs[is_idx];
         }
     }
+    // A supercritical-only run never shows the deeper water a structure backs up.
+    let mut structure_warnings = Vec::new();
+    if regime == 1 {
+        let length = |v: f64| if raw_units == UnitSystem::USCustomary { v * FT_TO_M } else { v };
+        let mut check = |kind: &str, i: usize, station: f64, needed: f64| {
+            let inlet = if flow_reverses { i + 1 } else { i };
+            if length(needed) > wsel_metric[inlet] + 0.01 {
+                structure_warnings.push(format!(
+                    "{kind} at station {station:.2} backs water up to {needed:.2}, which a supercritical-only run cannot show; use mixed flow."
+                ));
+            }
+        };
+        for (&i, c_indices) in &culvert_at_interval {
+            for &c in c_indices {
+                if let (Some(r), Some(s)) = (&sub_culverts[c], inputs.culvert_stations.as_ref().and_then(|s| s.get(c))) {
+                    check("Culvert", i, *s, r.wsel);
+                }
+            }
+        }
+        for (&i, &w) in &inline_structure_at_interval {
+            if let (Some(r), Some(s)) = (&sub_weirs[w], inputs.inline_structure_stations.as_ref().and_then(|s| s.get(w))) {
+                check("Inline weir", i, *s, r.needed);
+            }
+        }
+    }
     let per_culvert = |value: fn(&crate::solvers::culvert::CulvertSolveResult) -> f64| {
         culvert_count.map(|_| sub_culverts.iter().map(|r| r.as_ref().map_or(0.0, value)).collect::<Vec<f64>>())
     };
@@ -2891,7 +2977,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         out_eg_slope[orig_idx] = sf;
     }
 
-    let warnings = profile_warnings(
+    let mut warnings = layout_warnings;
+    warnings.extend(structure_warnings);
+    warnings.extend(profile_warnings(
         inputs,
         &xs_list,
         &original_to_densified,
@@ -2900,7 +2988,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         ds_wsel_metric,
         &unbalanced_nodes,
         flow_reverses,
-    );
+    ));
 
     SteadyResult {
         warnings,
@@ -2999,8 +3087,15 @@ fn profile_warnings(
             list(failed)
         ));
     }
+    // The sections whose level is given rather than computed.
+    let (down, up) = if flow_reverses { (0, last) } else { (last, 0) };
+    let starts = match inputs.regime {
+        0 => vec![down],
+        1 => vec![up],
+        _ => vec![down, up],
+    };
     let at_critical =
-        sections_where(&|_, d| d != last && d != 0 && (wsel[d] - critical[d]).abs() < 2e-5);
+        sections_where(&|_, d| !starts.contains(&d) && (wsel[d] - critical[d]).abs() < 2e-5);
     if !at_critical.is_empty() {
         warnings.push(format!(
             "Water level defaulted to critical depth at station {}.",
@@ -5414,7 +5509,7 @@ mod tests {
         steep.cross_sections.insert(0, metric_rect_channel(100.0, 20.0));
         let warnings = solve_steady(&steep).warnings;
         assert!(
-            warnings.iter().any(|w| w.contains("defaulted to critical depth at station 50.00")),
+            warnings.iter().any(|w| w.contains("defaulted to critical depth at station 100.00, 50.00")),
             "{warnings:?}"
         );
 

@@ -1271,11 +1271,15 @@ pub fn re_resolve_bridge_intervals(
 }
 
 /// Re-map original cross-section indices after layout nodes are inserted.
+///
+/// Returns the stations that a structure covers: those sections are no longer in the profile and
+/// take the nearest one that is.
 pub fn refresh_original_to_densified(
     original_stations: &[f64],
     densified_stations: &[f64],
     original_to_densified: &mut [usize],
-) {
+) -> Vec<f64> {
+    let mut covered = Vec::new();
     for (orig_idx, slot) in original_to_densified.iter_mut().enumerate() {
         let target = original_stations[orig_idx];
         if let Some(i) = densified_stations
@@ -1283,8 +1287,15 @@ pub fn refresh_original_to_densified(
             .position(|&s| (s - target).abs() <= STRUCTURE_STATION_TOL)
         {
             *slot = i;
+        } else {
+            covered.push(target);
+            let distance = |i: usize| (densified_stations[i] - target).abs();
+            *slot = (0..densified_stations.len())
+                .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+                .unwrap_or(0);
         }
     }
+    covered
 }
 
 pub fn bridge_intervals_from_faces(face_intervals: &[Option<usize>]) -> Vec<(usize, usize)> {

@@ -46,6 +46,8 @@ pub fn validate_steady_inputs_wasm(inputs_val: JsValue) -> Result<JsValue, JsVal
 pub fn solve_steady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
     let inputs: crate::solvers::SteadyInputs = serde_wasm_bindgen::from_value(inputs_val)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse SteadyInputs: {}", e)))?;
+    // Checked here too: going through JSON drops values that are not numbers.
+    crate::solvers::check_steady_inputs(&inputs).map_err(|e| JsValue::from_str(&e.join("\n")))?;
     let json = serde_json::to_string(&inputs)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize SteadyInputs: {}", e)))?;
     let out_json = json_api::steady_result_json(&json)

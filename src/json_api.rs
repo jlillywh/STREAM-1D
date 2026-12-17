@@ -3,7 +3,7 @@
 pub(crate) fn steady_result_json(inputs_json: &str) -> Result<String, String> {
     let inputs: crate::solvers::SteadyInputs =
         serde_json::from_str(inputs_json).map_err(|e| format!("Failed to parse SteadyInputs JSON: {}", e))?;
-    let result = crate::solvers::solve_steady(&inputs);
+    let result = crate::solvers::try_solve_steady(&inputs)?;
     serde_json::to_string(&result).map_err(|e| format!("Failed to serialize SteadyResult: {}", e))
 }
 

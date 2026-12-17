@@ -15,8 +15,8 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
 | Steady junction | One tributary on main stem (subcritical); equal water level or energy method (`junction_method`) |
 | Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
-| Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`); no gates |
-| Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage |
+| Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), flow in either direction; no gates |
+| Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage, flow in either direction |
 | Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell or the highest; pressure/weir or energy for high flow |
 | Bridges, opening method | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
 
@@ -27,7 +27,6 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | 2D / coupled 1D–2D | **1D only** |
 | Multi-reach networks | Single reach; one tributary junction |
 | Storage, pumps, gates, lateral structures | Not modeled |
-| Culvert reverse flow | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
 | Native `.prj` workflow | Host/oracle mappers only |
