@@ -1492,6 +1492,49 @@ pub fn interpolate_geometry_table(
 mod tests {
     use super::*;
 
+    /// Two halves of a channel with n of 0.02 and 0.05, and sides of the given slope.
+    fn two_roughness_channel(side: f64) -> CrossSection {
+        let bank = 20.0 + 4.0 * side;
+        CrossSection {
+            station: 0.0,
+            x: vec![0.0, 4.0 * side, 4.0 * side + 10.0, bank, bank + 4.0 * side],
+            y: vec![4.0, 0.0, 0.0, 0.0, 4.0],
+            n_stations: vec![0.0, 4.0 * side + 10.0],
+            n_values: vec![0.02, 0.05],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![false; 5]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn channel_divides_at_roughness_change_only_with_flat_sides() {
+        for (side, divided) in [(6.0, true), (0.5, false)] {
+            let xs = two_roughness_channel(side);
+            let k = xs.compute_properties_at_elevation(2.0).conveyance;
+            let (a, p) = (10.0 * 2.0 + 2.0 * side, 10.0 + 2.0f64.hypot(2.0 * side));
+            let part = |n: f64| a * (a / p).powf(2.0 / 3.0) / n;
+            let n = ((0.02f64.powf(1.5) + 0.05f64.powf(1.5)) / 2.0).powf(2.0 / 3.0);
+            let expected = if divided { part(0.02) + part(0.05) } else { 2.0 * part(n) };
+            assert!((k / expected - 1.0).abs() < 1e-6, "side {side}: {k} instead of {expected}");
+        }
+    }
+
+    #[test]
+    fn table_is_exact_just_above_a_flat_floodplain() {
+        let xs = CrossSection {
+            x: vec![0.0, 0.0, 100.0, 100.0, 110.0, 110.0],
+            y: vec![5.0, 2.0, 2.0, 0.0, 0.0, 5.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table(10);
+        assert!((table.interpolate(1.999).top_width - 10.0).abs() < 1e-6);
+        assert!((table.interpolate(2.001).top_width - 110.0).abs() < 1e-6);
+    }
+
     #[test]
     fn test_geometry_table_interpolation() {
         // Table 1: Rectangular channel 10m wide, bed z1 = 1.0m

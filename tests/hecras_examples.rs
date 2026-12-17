@@ -57,3 +57,48 @@ fn hecras_example_projects() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[derive(serde::Deserialize)]
+struct Profile {
+    /// Inputs that differ from the reach's `payload`.
+    inputs: serde_json::Map<String, serde_json::Value>,
+    hecras_wsel: Vec<f64>,
+    bridge_flow_types: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Reach {
+    name: String,
+    payload: serde_json::Map<String, serde_json::Value>,
+    profiles: Vec<Profile>,
+}
+
+#[derive(serde::Deserialize)]
+struct Project {
+    reaches: Vec<Reach>,
+}
+
+/// 173 sections and 5 bridges with three flows. The third floods two of the roads.
+#[test]
+fn hecras_baxter_river() {
+    let json = include_str!("../verification/fixtures/hecras_baxter.json");
+    let project: Project = serde_json::from_str(json).expect("fixture");
+    for reach in project.reaches {
+        for (i, profile) in reach.profiles.into_iter().enumerate() {
+            let mut payload = reach.payload.clone();
+            payload.extend(profile.inputs);
+            let inputs: SteadyInputs = serde_json::from_value(payload.into()).expect("inputs");
+            let result = solve_steady(&inputs);
+            let name = format!("{}, profile {}", reach.name, i + 1);
+            let differences: Vec<f64> =
+                result.wsel.iter().zip(&profile.hecras_wsel).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(result.wsel.len(), profile.hecras_wsel.len(), "{name}");
+            let mean = differences.iter().sum::<f64>() / differences.len() as f64;
+            let max = differences.iter().copied().fold(0.0, f64::max);
+            println!("{name}: mean {mean:.3}, max {max:.3}");
+            let (mean_limit, max_limit) = if i < 2 { (0.005, 0.01) } else { (0.03, 0.1) };
+            assert!(mean <= mean_limit && max <= max_limit, "{name}: mean {mean:.3}, max {max:.3}");
+            assert_eq!(result.bridge_flow_types, Some(profile.bridge_flow_types), "{name}");
+        }
+    }
+}

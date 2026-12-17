@@ -211,6 +211,8 @@ impl<'a> CulvertCrossing<'a> {
     /// Water level at the inlet side for a known level at the outlet side (metric).
     pub fn solve_inlet(&self, tailwater: f64) -> (f64, Vec<CulvertSolveResult>) {
         let (energy, results) = self.energy(tailwater);
+        // The equations for a road deep under water can need less energy than there is below it.
+        let energy = energy.max(self.outlet.energy(tailwater, self.q));
         let level = self.inlet.level_for_energy(energy, self.q);
         (level, self.at_water_level(results, energy - level))
     }
@@ -331,7 +333,8 @@ impl<'a> WeirCrossing<'a> {
 
     /// Water level at the inlet side for a known level at the outlet side (metric).
     pub fn solve_inlet(&self, tailwater: f64, units: UnitSystem) -> (f64, WeirResult) {
-        let level = self.inlet.level_for_energy(self.energy_needed(tailwater), self.q);
+        let energy = self.energy_needed(tailwater).max(self.outlet.energy(tailwater, self.q));
+        let level = self.inlet.level_for_energy(energy, self.q);
         (level, self.result(units, level, tailwater, level))
     }
 

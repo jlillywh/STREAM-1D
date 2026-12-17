@@ -62,13 +62,21 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 
 | Project | Agreement |
 |---------|-----------|
+| Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
+| Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
 | Bald Eagle Creek: 178 sections, 10 bridges | 0.013 ft mean, 0.19 ft maximum |
-| Example 2, Beaver Creek, 14,000 cfs over the road | 0.05 ft mean, 0.31 ft maximum |
+| Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
 | Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
 
-Known difference: at a section with two critical depths, the two programs can choose different ones.
+Known differences:
+
+- At a section with two critical depths, the two programs can choose different ones.
+- Weir flow over a submerged road comes out 2 to 5% higher than in HEC-RAS (0.03 to 0.06 ft lower upstream at Baxter River).
+- In the Baxter River flood, the levels that HEC-RAS stores at 25928 miss its own energy balance by 0.07 ft; most of the 0.09 ft maximum comes from there.
+
+To compare any solved steady HEC-RAS project: `python verification/oracle/compare_steady_project.py project.g01 project.p01.hdf`.
 
 Permanent ineffective areas follow the HEC-RAS manual ("water is allowed to go over top of the ineffective flow area"). The manual gives no formula for the wetted perimeter of that upper water; STREAM-1D uses the ground below it. No HEC-RAS example covers this case.
 

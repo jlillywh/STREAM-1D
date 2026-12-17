@@ -377,10 +377,10 @@ impl FourSectionBridge<'_> {
         self.props(section, w).map_or(w, |p| w + p.velocity_head(q))
     }
 
-    /// Subcritical water level at section 2 that carries the given energy.
+    /// Deepest water level at section 2 that carries the given energy.
     fn level_for_energy(&self, energy: f64, q: f64) -> f64 {
         let critical = self.critical(Section::Two, q);
-        self.root_from(critical, energy.max(critical) + 1e-6, |w| {
+        self.root_from(energy.max(critical) + 1e-6, critical, |w| {
             Some(self.energy_grade(Section::Two, w, q) - energy)
         })
         .unwrap_or(critical)

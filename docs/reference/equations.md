@@ -8,6 +8,8 @@ Theory and hydraulics. Field names: [`wasm_api.types.ts`](../wasm_api.types.ts).
 When Manning's roughness coefficient ($n$) varies across a cross-section, the composite roughness $n_{composite}$ for a wetted perimeter $P$ composed of $M$ segments is:
 $$n_{composite} = \left( \frac{\sum_{j=1}^{M} P_j n_j^{1.5}}{P} \right)^{2/3}$$
 
+In a main channel this blended value is used only when a side between two changes of $n$ (or a change and a bank) is steeper than 5 horizontal to 1 vertical. Flatter channels are divided where $n$ changes, like the overbanks, and the conveyances are added. This is the HEC-RAS rule.
+
 For culverts with varying bottom and top roughness, the Horton-Einstein composite Manning's $n$ is evaluated when the water depth exceeds the specified bottom roughness depth ($d_{bottom}$):
 $$n_c = \left[ \frac{P_{bottom} n_{bottom}^{1.5} + P_{top} n_{top}^{1.5}}{P_{total}} \right]^{2/3}$$
 
@@ -143,7 +145,7 @@ Set `bridge_low_flow_methods` per bridge: `0` = auto (classify A/B/C; Class A us
 
 * **Lengths:** section 2 to the deck is `bridge_upstream_distances`, the deck width is `bridge_lengths`, and the rest is below the bridge. The interval is not split by `max_spacing`.
 * **Low flow** (`bridge_low_flow_methods`): `3` energy through 3 → BD → BU → 2; `2` momentum, with pier drag, friction and bed weight; `1` Yarnell; `5`–`7` the highest upstream energy of energy + momentum, energy + Yarnell, or all three. The class (A, B, C) follows from the momentum at the most constricted section.
-* **High flow** (`bridge_high_flow_methods`): `1` keeps the energy method. `0` uses pressure flow (sluice gate until the downstream low chord is under water, then orifice) when its energy is higher than the low-flow answer, and combines it with weir flow over the road, reduced for submergence. `bridge_pressure_flow_coeffs_inlet: 0` uses the HEC-RAS coefficient curve.
+* **High flow** (`bridge_high_flow_methods`): `1` keeps the energy method. `0` uses pressure flow (sluice gate until the downstream low chord is under water, then orifice) when its energy is higher than the low-flow answer, and combines it with weir flow over the road, reduced for submergence. The orifice uses the smaller opening of the two bridge faces. The weir uses the face that lets less water over, with the ground as its crest past the ends of the deck. `bridge_pressure_flow_coeffs_inlet: 0` uses the HEC-RAS coefficient curve.
 * **Outputs:** `bridge_flow_types` and `bridge_q_weirs`.
 
 #### B. Low Flow Pier Loss (Yarnell Equation, Class A)
@@ -206,7 +208,7 @@ When the upstream energy grade exceeds the low chord, pressure flow is evaluated
 When upstream energy exceeds the high chord, flow is split between pressure flow under the deck and weir overtopping:
 $$Q_{total} = Q_{pressure} + Q_{weir}$$
 $$Q_{weir} = C_w f_s L_{road} (E_{up} - H_{road})^{1.5}$$
-where $f_s$ is the Bradley (1978) submergence factor from downstream tailwater, evaluated **per deck segment** when a piecewise profile is present; the maximum segment submergence ratio is compared to `bridge_max_weir_submergence` (default 0.98). If submergence exceeds the cap, the solver switches to the energy method through the opening instead of pressure/weir equations.
+where $f_s$ is the Bradley (1978) submergence factor from downstream tailwater (1.0 up to 76% submergence, 0.93 at 90%, 0.72 at 96%, 0.575 at 98%, 0 at 100%), evaluated **per deck segment** when a piecewise profile is present; the maximum segment submergence ratio is compared to `bridge_max_weir_submergence` (default 0.98). If submergence exceeds the cap, the solver switches to the energy method through the opening instead of pressure/weir equations.
 
 **Solver order (HEC-RAS):** low-flow Class A/B/C → reconcile with high flow when `EGL > max(low chord)` → pressure-only (opening + vents) → combined balance when segment weir flow is active → energy fallback on submergence cap. Reported `flow_regime` matches the branch taken.
 
