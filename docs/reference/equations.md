@@ -8,6 +8,8 @@ Theory and hydraulics. Field names: [`wasm_api.types.ts`](../wasm_api.types.ts).
 When Manning's roughness coefficient ($n$) varies across a cross-section, the composite roughness $n_{composite}$ for a wetted perimeter $P$ composed of $M$ segments is:
 $$n_{composite} = \left( \frac{\sum_{j=1}^{M} P_j n_j^{1.5}}{P} \right)^{2/3}$$
 
+In a main channel this blended value is used only when a side between two changes of $n$ (or a change and a bank) is steeper than 5 horizontal to 1 vertical. Flatter channels are divided where $n$ changes, like the overbanks, and the conveyances are added. This is the HEC-RAS rule.
+
 For culverts with varying bottom and top roughness, the Horton-Einstein composite Manning's $n$ is evaluated when the water depth exceeds the specified bottom roughness depth ($d_{bottom}$):
 $$n_c = \left[ \frac{P_{bottom} n_{bottom}^{1.5} + P_{top} n_{top}^{1.5}}{P_{total}} \right]^{2/3}$$
 
@@ -22,15 +24,57 @@ where:
 * Minor expansion/contraction losses are represented by $h_o$:
   $$h_o = C_{c/e} \left| \alpha_2 \frac{V_2^2}{2g} - \alpha_1 \frac{V_1^2}{2g} \right|$$
   The contraction coefficient applies when the velocity head increases downstream, the expansion coefficient when it decreases. A section's own coefficients cover the reach from it to the next section downstream.
+* Conveyance: the channel is one part. Each overbank has a new part after every dry gap and at every change of Manning's n, and the conveyances of the parts are added.
 * Critical depth is the depth of minimum specific energy $y + \alpha Q^2 / (2 g A^2)$.
+
+**Junction:** by default all reaches share the water level of the junction section. With `junction_method: 1`, the energy equation above is applied from the junction section, at the combined flow, to the last section of each upstream reach. The main-stem distance is the station difference and the tributary distance is `junction_tributary_length`. With `junction_method: 2`, all upstream reaches get one water level from the HEC-RAS momentum equation along the direction of the flow below the junction:
+
+$$SF_3 = \sum_i \left[ SF_i \cos\theta_i + (S_{0,i} - \bar S_{f,i}) \frac{L_i}{2} \left( A_i \cos\theta_i + A_3 \frac{Q_i}{Q_3} \right) \right], \qquad SF = \frac{\beta Q^2}{gA} + A \bar y$$
+
+Section 3 is the junction section and $i$ runs over the last sections of the reaches above it. $S_0$ is the slope between mean channel beds (water level less mean channel depth).
+
+`tributaries` takes any number of reaches. Each one is a complete set of steady inputs with its own flow, structures and `tributaries`, plus the station where it joins, the method, its distance and its angle. Flows below a junction are the river's own flow plus everything that has joined. Results come back in `tributaries` in the same order.
 
 ### 3. Mixed Regime Selection (Specific Force / Momentum)
 For mixed regime profiles (`regime = 2`), subcritical and supercritical sweeps are both computed; at each cross-section the result with the **higher specific force** is selected:
 $$M = \frac{Q^2}{g A} + A \bar{y}, \quad A \bar{y} = \int_{Y_{min}}^{WSEL} A(y) dy$$
 
-### 4. 1D Saint-Venant Equations (Unsteady Routing)
-* **Continuity:** $\frac{\partial A}{\partial t} + \frac{\partial Q}{\partial x} = 0$
-* **Momentum:** $\frac{\partial Q}{\partial t} + \frac{\partial}{\partial x} \left(\frac{Q^2}{A}\right) + gA\left(\frac{\partial y}{\partial x} - S_0 + S_f\right) = 0$
+### 4. Unsteady Flow
+
+`src/solvers/unsteady.rs`, `solve_unsteady` (Python), `solveUnsteady` (WASM). Every section has a flow $Q$ and a level $z$:
+
+* **Continuity:** $\frac{\partial (A + S)}{\partial t} + \frac{\partial Q}{\partial x} = q_l$, with $S$ the area where water stands still (ineffective areas)
+* **Momentum:** $\frac{\partial Q}{\partial t} + \frac{\partial (\beta Q^2 / A)}{\partial x} + gA\left(\frac{\partial z}{\partial x} + S_f\right) = 0$
+
+Both are written between neighbouring sections with the four-point implicit scheme of HEC-RAS. `theta` (0.5 to 1, default 1) is the weight of the new time level. Overbanks have their own reach lengths, areas and conveyances; $\beta$ follows from the conveyances. Expansion and contraction losses are not part of the momentum equation, as in HEC-RAS.
+
+| Input | Meaning |
+|-------|---------|
+| `reach` | A complete set of steady inputs: sections, structures, `tributaries`, `lateral_structures`, downstream boundary |
+| `time_step`, `duration`, `output_interval` | Seconds |
+| `upstream` | One hydrograph per reach: `kind` 0 = flow, 1 = level; `times` (s); `values`. Main river first, then each tributary followed by its own |
+| `downstream` | Flow or level hydrograph; default: the boundary of `reach` (level, critical depth, normal depth or rating curve) |
+| `lateral_inflows` | Flow entering at a `station`, or spread down to `downstream_station` |
+| `storage_areas` | Ponds with a volume curve, linked to lateral structures |
+| `friction_slope_method` | Default 1 (average friction slope), as in HEC-RAS for unsteady flow. Structures use the method of `reach` |
+| `mixed_flow` | Multiplies the inertia terms by $1 - Fr^{10}$, down to nothing at critical flow (HEC-RAS "LPI"). For rivers that are partly supercritical |
+| `table_increment` | Height between the rows of the section tables. The default of 250 rows is finer than that of HEC-RAS |
+
+**Solution.** All flows and levels, those of storage areas included, are solved together by Newton's method with a sparse elimination. A step that does not converge is divided, down to 1/128. The solver also tries from a level 0.1 and 0.3 m higher and lower at the section that keeps moving, since a level can have to pass from one side to the other where an ineffective area starts to carry flow. Where the curve of a structure jumps there may be no exact solution: the best iteration counts if it is within 0.03 m, and a warning gives the number of such steps and their largest error. Otherwise the run stops, `completed` is false and the results end there.
+
+**First state.** The steady profile for the hydrographs at time zero, or for `flow_rate` / `flow_rates` of `reach` if they are not zero. In the first case the levels then settle to the momentum equation.
+
+**Bridges, culverts, inline weirs and gates.** The steady solution of the structure gives the upstream level for a flow and a downstream level. It is computed on a grid when first needed and interpolated. Water may run in both directions. Where the steady level of a bridge falls with more flow or a higher tailwater (a change of method), the highest level so far holds. Four-section bridges interpolate their section properties between levels 1 cm apart. No volume is stored between the two sections beside a structure.
+
+**Outlet.** Where the given level or rating curve lies below critical depth, the water leaves at critical depth.
+
+**Junctions.** Equal level in all sections that meet; the flows add up.
+
+**Lateral structures.** The weir and gate equations of §6c, at the levels of the new time.
+
+**Near critical flow** (Froude number above 0.9) the equations can make false waves. A warning then advises `mixed_flow`.
+
+**Volume.** `volume_in`, `volume_out`, `volume_stored` and `volume_error_percent` give the balance over the whole run.
 
 ### 5. Structure Hydraulics: Culvert Solver
 The culvert solver evaluates both inlet and outlet control to determine the controlling upstream water surface elevation:
@@ -57,24 +101,19 @@ Based on Federal Highway Administration (FHWA) standards, the inlet control head
 * **Chart & Scale selection:** `culvert_chart_numbers` (1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 29, 30, 34, 35) and `culvert_scale_numbers` (1, 2, 3, 4) configure the nomograph coefficients directly.
 * **Inlet types:** `culvert_inlet_types` per culvert — Circular: 1 square headwall, 2 groove end, 3 beveled 45°, 4 projecting; Box: 10 square edge, 11 flared wingwalls, 12 beveled top; Arch/ConSpan: 20 projecting, 21 smooth entry; 0 = legacy $K_e$ threshold.
 * **Invert overrides:** Optional `culvert_z_ups` / `culvert_z_downs` (defaults to adjacent section bed).
-* **Roadway overtopping:** Optional `culvert_crest_elevs` with `culvert_weir_coeffs` (default 2.6 US / 1.44 metric) and `culvert_weir_lengths` (default sum of projected active-barrel spans; omit `culvert_crest_elevs` entirely when overtopping is off). When the roadway crest is exceeded, total discharge splits iteratively between barrel flow and weir flow until balanced.
-* **Control reporting:** `solve_steady` and `solve_unsteady` return `culvert_control_types` aligned with `culvert_stations` (per culvert on steady; `[time_step][culvert]` on unsteady).
-* **Extended diagnostics:** Both solvers return `culvert_wsel_inlet`, `culvert_wsel_outlet`, `culvert_q_barrels`, `culvert_q_weirs`, `culvert_barrel_depths`, `culvert_barrel_velocities`, and `culvert_barrel_froude`. Barrel slope $S$ in the inlet nomograph includes adverse grade (upstream invert above downstream).
+* **Roadway overtopping:** Optional `culvert_crest_elevs` with `culvert_weir_coeffs` (default 2.6 US / 1.44 metric) and `culvert_weir_lengths` (default sum of projected active-barrel spans; omit `culvert_crest_elevs` entirely when overtopping is off). When the roadway crest is exceeded, total discharge splits iteratively between barrel flow and weir flow until balanced. The head on the road is measured from the upstream energy grade. A road profile (`culvert_roadway_stations`, `culvert_roadway_elevations`) is integrated over its wet width.
+* **Control reporting:** `solve_steady` returns `culvert_control_types` aligned with `culvert_stations`.
+* **Extended diagnostics:** The solver also returns `culvert_wsel_inlet`, `culvert_wsel_outlet`, `culvert_q_barrels`, `culvert_q_weirs`, `culvert_barrel_depths`, `culvert_barrel_velocities`, and `culvert_barrel_froude`. Barrel slope $S$ in the inlet nomograph includes adverse grade (upstream invert above downstream).
 * **Rating curve:** `computeCulvertRatingCurve` samples headwater vs discharge at fixed tailwater for a single culvert (same geometry/loss fields as the steady solver).
 * **Barrel skew:** Optional `culvert_skew_angles` (degrees from normal to flow) adjust projected inlet span ($B' = B\cos\theta$) and friction length ($L' = L/\cos\theta$), clamped to 59°.
 * **Active barrels:** Optional `culvert_active_barrels` (open barrels ≤ `culvert_barrels`) splits total discharge among open barrels only and reduces default overtopping weir length.
 * **Per-barrel geometry:** Optional `culvert_barrel_spans` and `culvert_barrel_rises` (nested arrays per culvert) assign span/rise to each open barrel; flow splits by barrel capacity at a shared headwater. Omit entries to use culvert-level `culvert_spans` / `culvert_rises`.
 * **Multi-barrel hydraulics:** Parallel barrels share one upstream pool elevation. With uniform geometry, discharge divides equally among `culvert_active_barrels`. With per-barrel span/rise, the solver bisects on headwater and assigns each barrel the flow its geometry carries at that elevation (capacity-based split). Reported barrel depth, velocity, and Froude are flow-weighted across active barrels.
 * **Supercritical / mixed-regime routing (steady):** In the upstream-to-downstream supercritical sweep (`regime` 1 or 2), culvert intervals invert the rating curve: given upstream headwater and discharge, the solver finds the minimum downstream tailwater that reproduces that headwater (`solve_culvert_from_headwater`). Bridge intervals use `solve_bridge_tailwater` (Class A/B/C low flow or pressure/weir high flow), not a critical-depth stub.
-* **Unsteady inline culverts (mode `0`, default):** After each Preissmann time step, culvert intervals apply the FHWA culvert solver with tolerance-based headwater iteration (up to 12 inner iterations per culvert) and up to **5 outer coupling passes** per time step (downstream culverts first). Initial conditions warm-start from a subcritical steady profile that includes culvert fields.
-* **Unsteady inline bridges (mode `0`, default):** After each Preissmann time step (and on initial-condition warm-start), bridge intervals apply the steady bridge solver (`solve_bridge_coupled`) with up to **5 outer coupling passes** per time step. Returns per-step `bridge_flow_regimes`, `bridge_wsel_upstream`, `bridge_wsel_downstream`, and `bridge_head_losses` (`[time_step][bridge_index]`).
-* **Combined structure coupling:** When both culverts and bridges are present, `structure_coupling_order` controls post-step processing: `0` (default) merges structures and couples **downstream-first** by reach interval; `1` = all culverts then all bridges (legacy); `2` = all bridges then all culverts.
-* **Hybrid Preissmann structure coupling (API v33+, mode `2`):** One Preissmann solve per step replaces the reach momentum row at eligible structure intervals with implicit headwater residuals (stages only; section $Q$ held). **Culvert:** inlet-controlled circular/box, single barrel, no overtopping. **Bridge:** subcritical low-flow (`low_a` / `low_b`) with regime pinning; high-flow, supercritical (`low_c`), and pressure/weir intervals defer to explicit post-step `solve_bridge_coupled` / `converge_culvert_headwater` that step. Mode `1` (reach–structure–reach outer loop) is reserved and not implemented. Details: [`unsteady_structure_coupling.md`](../development/unsteady_structure_coupling.md).
-* **Structure coupling diagnostics (API v34):** When inline structures are present, `solve_unsteady` returns per-step `structure_coupling_converged`, `structure_implicit_interval_count`, and `structure_explicit_fallback_count` (WASM metadata `unsteady_structure_coupling_outputs`).
 
 #### Culvert WASM / JSON field reference (`api_version` 8)
 
-Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInputs`** and **`UnsteadyInputs`** (same keys). Discover enums and field lists via `getWasmApiMetadata()`.
+Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInputs`** (for unsteady flow, inside `reach`). Discover enums and field lists via `getWasmApiMetadata()`.
 
 | Field | Required | Description |
 |-------|----------|-------------|
@@ -110,7 +149,7 @@ Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInp
 #### B. Outlet Control (Energy losses)
 The outlet control upstream elevation is computed via energy headwater balance:
 $$WSEL_{outlet} = WSEL_{down} + \alpha_{down} \frac{V_{down}^2}{2g} + h_e + h_f + h_o - \alpha_{up} \frac{V_{up}^2}{2g}$$
-where $\alpha_{down} = \alpha_{up} \approx 1.3$ on contracted approach/departure channel velocities in outlet control:
+where $V$ and $\alpha$ are those of the sections next to the culvert (§7B). Inlet control gives an energy level, so $\alpha_{up} V_{up}^2 / 2g$ is subtracted from it too:
 * **Entrance Loss:** $h_e = K_e \frac{V_{barrel}^2}{2g}$
 * **Exit Loss (Velocity Head Recovery):** $h_o = K_x \max\left(0, \frac{V_{barrel}^2}{2g} - \alpha_{down} \frac{V_{down}^2}{2g}\right)$
 * **Friction Loss:** $h_f = L S_f$ (where friction slope $S_f$ utilizes composite Manning's $n_c$ and hydraulic radius $R_{barrel}$ evaluated at the barrel depth $y_{barrel} = \max(y_c, \min(D, y_{down}))$).
@@ -134,6 +173,14 @@ Before computing losses, the solver classifies low flow by comparing downstream 
 * **Class C** — completely supercritical through the bridge (downstream Froude $\geq 1$ below the low chord); solved with supercritical momentum and pier drag.
 
 Set `bridge_low_flow_methods` per bridge: `0` = auto (classify A/B/C; Class A uses Yarnell when piers are present, WSPRO when abutments dominate, else energy), `1` = Yarnell, `2` = momentum, `3` = energy (standard step through the obstructed opening), `4` = WSPRO (FHWA contracted-opening energy with discharge coefficient `C` from `bridge_wspro_coeffs`, default 0.8). Friction in energy/WSPRO uses opening length $L_{open}$ along the **BU → BD** path by default (`bridge_friction_weighting: 0`): explicit face `CrossSection.station` values (summing interior cuts when provided), else the densified BU–BD interval spacing, else `bridge_lengths` when faces coincide (legacy). With `bridge_friction_weighting: 1`, HEC-RAS three-segment friction adds approach→BU and BD→departure reaches (`bridge_approach_friction_lengths` / `bridge_departure_friction_lengths` override auto station spacing). Skew applies $L' = L/\cos\theta$ per segment. Interior bridge cuts split opening friction into sub-reaches with conveyance at each node (WSEL interpolated BU → BD). Class B uses energy/WSPRO (with segment friction) when momentum fails, when methods `3`/`4` are selected, or when `bridge_friction_weighting: 1` (momentum cannot represent approach/departure friction).
+
+#### A2. HEC-RAS four-section method (API v42)
+`bridge_computation_methods: 1` solves the bridge between the cross section above it (2) and the one below it (3). BU and BD, just inside the faces, take their ground from sections 2 and 3, with the deck, abutments and piers taken out. Deck, pier and abutment stations are cross-section stations in the geometry's units.
+
+* **Lengths:** section 2 to the deck is `bridge_upstream_distances`, the deck width is `bridge_lengths`, and the rest is below the bridge. The interval is not split by `max_spacing`.
+* **Low flow** (`bridge_low_flow_methods`): `3` energy through 3 → BD → BU → 2; `2` momentum, with pier drag, friction and bed weight; `1` Yarnell; `5`–`7` the highest upstream energy of energy + momentum, energy + Yarnell, or all three. The class (A, B, C) follows from the momentum at the most constricted section.
+* **High flow** (`bridge_high_flow_methods`): `1` keeps the energy method. `0` uses pressure flow (sluice gate until the downstream low chord is under water, then orifice) when its energy is higher than the low-flow answer, and combines it with weir flow over the road, reduced for submergence. The orifice uses the smaller opening of the two bridge faces. The weir uses the face that lets less water over, with the ground as its crest past the ends of the deck. `bridge_pressure_flow_coeffs_inlet: 0` uses the HEC-RAS coefficient curve.
+* **Outputs:** `bridge_flow_types` and `bridge_q_weirs`.
 
 #### B. Low Flow Pier Loss (Yarnell Equation, Class A)
 For Class A low flow with piers and auto/Yarnell method selected, the water surface rise from the downstream section to the upstream section is computed with the HEC-RAS Yarnell equation:
@@ -195,7 +242,7 @@ When the upstream energy grade exceeds the low chord, pressure flow is evaluated
 When upstream energy exceeds the high chord, flow is split between pressure flow under the deck and weir overtopping:
 $$Q_{total} = Q_{pressure} + Q_{weir}$$
 $$Q_{weir} = C_w f_s L_{road} (E_{up} - H_{road})^{1.5}$$
-where $f_s$ is the Bradley (1978) submergence factor from downstream tailwater, evaluated **per deck segment** when a piecewise profile is present; the maximum segment submergence ratio is compared to `bridge_max_weir_submergence` (default 0.98). If submergence exceeds the cap, the solver switches to the energy method through the opening instead of pressure/weir equations.
+where $f_s$ is the Bradley (1978) submergence factor from downstream tailwater (1.0 up to 76% submergence, 0.93 at 90%, 0.72 at 96%, 0.575 at 98%, 0 at 100%), evaluated **per deck segment** when a piecewise profile is present; the maximum segment submergence ratio is compared to `bridge_max_weir_submergence` (default 0.98). If submergence exceeds the cap, the solver switches to the energy method through the opening instead of pressure/weir equations.
 
 **Solver order (HEC-RAS):** low-flow Class A/B/C → reconcile with high flow when `EGL > max(low chord)` → pressure-only (opening + vents) → combined balance when segment weir flow is active → energy fallback on submergence cap. Reported `flow_regime` matches the branch taken.
 
@@ -231,12 +278,14 @@ Optional `bridge_roadway_embankments[b]` (steady/unsteady) and `roadway_embankme
 
 #### H0. Geometry modifiers — blocked vs ineffective vs bridge ineffective
 
-Three HEC-RAS cross-section modifiers change how properties are computed. They are **not interchangeable**.
+These HEC-RAS cross-section modifiers change how properties are computed. They are **not interchangeable**.
 
 | Modifier | Where defined | Coordinate frame | Below threshold | Storage `area` | Conveyance `active_area` / `conveyance` |
 |----------|---------------|------------------|-----------------|----------------|----------------------------------------|
 | **Blocked obstruction** | `blocked_obstructions` on `CrossSection` | Reach lateral `x` | WSEL below obstruction **crest** | **Removed** (raises effective bed) | **Removed** |
 | **Normal ineffective** | `ineffective_flow_areas` (alias `ineffective_areas`) on `CrossSection` | Reach lateral `x` | WSEL `<` block **activation elevation** | **Retained** (ponds storage) | **Removed** in ineffective zones |
+| **Ineffective inside the section** | a left block with `start` | Reach lateral `x` | Covers `start` to `station` only | **Retained** | As for the other ineffective areas |
+| **Permanent ineffective** | a block with `permanent: true` | Reach lateral `x` | Same as normal ineffective | **Retained** | Below the activation elevation: **removed** at every water level. Above it: carries flow, with the ground below as its wetted perimeter |
 | **Bridge ineffective** | `bridge_ineffective_*` on steady/unsteady inputs; or `ineffective_flow_areas` on explicit BU/BD cuts | Opening station `s` (legacy fields, shifted by `bridge_opening_reach_station_origins`); reach `x` on BU/BD `CrossSection` | Same as normal ineffective | Same as normal ineffective | Same as normal ineffective |
 
 **Choosing a modifier**
@@ -385,10 +434,35 @@ Total pier obstruction: $A_{pier} = A_{shaft} + A_{nosing}$ (plan polygons §C n
 * **Rating curve:** `computeBridgeRatingCurve({ q_values, ...bridge fields })` samples upstream headwater vs discharge at fixed tailwater for a single bridge opening. Uses the same hydraulics as the steady bridge solver (`solve_bridge_coupled`) without a full reach profile.
 * **Input fields** (flattened, not `bridge_*` prefixed): `low_chord`, `high_chord`, `z_up`, `z_down`, `tw_wsel`, `units`, plus optional pier/deck/ineffective/skew/coupling fields (`pier_width`, `num_piers`, `deck_stations`, `skew_deg`, `pier_stations`, `ineffective_left_station` or `ineffective_left_stations` / `ineffective_left_elevations` vectors, etc.). **Abutments** use the same per-side keys as steady bridge fields but without the `bridge_` prefix: `abutment_block_width` (legacy total), `abutment_left_width`, `abutment_right_width`, `abutment_left_station`, `abutment_right_station`, `abutment_left_top_elevation`, `abutment_right_top_elevation`, and optional `abutment_left_top_profile_stations` / `_elevations` (and right pair). Defaults to rectangular approach/departure channels via `channel_width` (10 user units) when `xs_up` / `xs_down` are omitted.
 * **Outputs:** `q`, `wsel` (upstream headwater), `wsel_down`, `flow_regimes` (`low_a` / `low_b` / `low_c` / `pressure` / `weir`), `head_losses`. Discover field names via `getWasmApiMetadata().bridge_fields.rating_curve_inputs` and `rating_curve_outputs`.
-* **Reverse flow (API v31):** Negative `q_values`; `tw_wsel_reverse` for BU tailwater when $Q<0$; steady negative `flow_rate`; unsteady post-step bridge coupling with direction-aware TW/HW faces. Outputs are **hydraulic** HW/TW, not fixed BU/BD labels. **Not supported:** culvert reversal, inferring direction from stages alone, `Q=0` rating samples. **Approximate:** asymmetric BU/BD mirror. Details: [`bridge_extensions.md`](../development/bridge_extensions.md).
+* **Reverse flow (API v31):** Negative `q_values`; `tw_wsel_reverse` for BU tailwater when $Q<0$; steady negative `flow_rate`; unsteady post-step bridge coupling with direction-aware TW/HW faces. Outputs are **hydraulic** HW/TW, not fixed BU/BD labels. **Not supported:** inferring direction from stages alone, `Q=0` rating samples. **Approximate:** asymmetric BU/BD mirror. Details: [`bridge_extensions.md`](../development/bridge_extensions.md).
 * **Ice / debris (API v32):** Optional `bridge_opening_blockage_factors`, `bridge_pier_debris_*`, `bridge_ice_thicknesses`, `bridge_deck_ice_thicknesses` — scales net opening area, pier debris blockage, constant ice under deck, and deck ice weir crest lowering. Details: [`bridge_extensions.md`](../development/bridge_extensions.md).
 
 ---
+
+### 6b. Structure Hydraulics: Gates and Spillway Crests
+
+`src/solvers/gates.rs`, with the HEC-RAS equations. $H$ is the upstream energy level above the sill, $B$ the opening, $W$ the width, $T$ the trunnion height.
+
+| Condition | Flow through one gate |
+|---|---|
+| $H \le B$ | weir: $Q = C W H^{1.5}$, with the submergence of the sill shape |
+| $B < H < 1.25 B$ | linear change from the weir to the gate equation |
+| $H \ge 1.25 B$, sluice | $Q = C_u W B \sqrt{2gH}$ |
+| $H \ge 1.25 B$, radial | $Q = C_u \sqrt{2g}\, W T^{TE} B^{BE} H^{HE}$ |
+| tailwater depth over $H$ from 0.67 to 0.80 | linear change from the free equation with $3 \Delta Z$ for $H$ to the submerged one |
+| above 0.80 | $Q = C_s W B \sqrt{2g \Delta Z}$ |
+
+$\Delta Z$ is the difference between the water levels on both sides. Overflow gates are weirs. An ogee crest changes its coefficient with $H$ over the design head (Bureau of Reclamation, 1977); a sharp crest uses the Villemonte submergence. The water level upstream is the one at which the crest and all gates together pass the flow.
+
+### 6c. Structure Hydraulics: Lateral Structures
+
+`src/solvers/lateral.rs`. The water level (or energy level) runs linearly between the cross sections along the chosen side. Over each straight piece of crest the weir equation is integrated exactly:
+
+$$Q = \frac{2C}{5 a} \left[(a x_2 + c)^{5/2} - (a x_1 + c)^{5/2}\right]$$
+
+where $a x + c$ is the head at position $x$. Submerged pieces are divided in eight parts, each with its own submergence. Water flows into the river where the other side is higher. Gates use the level at their own position.
+
+The flow over each piece is missing at all sections below it. The profile is solved again with these flows until they change less than 0.001% (Aitken relaxation). A warning says when they do not settle.
 
 ### 7. Core Solver Assumptions & Corrections
 
@@ -397,6 +471,6 @@ When cross-sections are subdivided into channel and overbank zones (`is_overbank
 * **Implementation:** Geometry tables include a **`channel_area`** lookup (main channel only). At cross-sections adjacent to bridges and culverts, Standard Step and Yarnell pier losses use `channel_area` instead of total area where subdivision is present.
 
 #### B. Culvert Outlet Velocity Head ($\alpha$)
-In culvert **outlet control**, contracted approach/departure velocities use a velocity-head multiplier of $\alpha \approx 1.3$ on the downstream and upstream channel velocities when evaluating exit-loss and energy balance terms. The general Standard Step sweep between cross-sections uses $\alpha = 1.0$.
+The velocity heads next to a culvert use the active area and the velocity coefficient $\alpha$ of the section when it has its own ineffective areas. Any other section uses its channel area with $\alpha = 1$.
 
 ---

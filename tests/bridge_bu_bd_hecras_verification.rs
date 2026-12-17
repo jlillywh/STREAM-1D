@@ -110,12 +110,12 @@ fn yarnell_reach_inputs(
     inputs.bridge_orifice_coeffs = Some(vec![0.5]);
     inputs.bridge_low_flow_methods = Some(vec![low_flow_method]);
     inputs.bridge_upstream_cross_sections = if use_explicit_faces {
-        Some(vec![bu])
+        Some(vec![Some(bu)])
     } else {
         None
     };
     inputs.bridge_downstream_cross_sections = if use_explicit_faces {
-        Some(vec![bd])
+        Some(vec![Some(bd)])
     } else {
         None
     };

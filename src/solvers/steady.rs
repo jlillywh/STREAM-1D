@@ -187,6 +187,20 @@ pub struct SteadyInputs {
     /// Roadway profile elevations per inline structure (optional).
     #[serde(default)]
     pub inline_structure_roadway_elevations: Option<Vec<Vec<f64>>>,
+    /// Gate groups per inline structure (optional). A structure with gates and a weir length of 0
+    /// has no weir.
+    #[serde(default)]
+    pub inline_structure_gates: Option<Vec<Vec<crate::solvers::gates::GateGroup>>>,
+    /// Crest shape per inline structure: 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested.
+    #[serde(default)]
+    pub inline_structure_weir_shapes: Option<Vec<i32>>,
+    /// Ogee crests: the head for which the weir coefficient holds.
+    #[serde(default)]
+    pub inline_structure_design_heads: Option<Vec<f64>>,
+    /// True when the crest profile uses the horizontal positions of the cross section upstream.
+    /// Ground above the crest then closes it, as in HEC-RAS.
+    #[serde(default)]
+    pub inline_structure_crest_on_section: Option<Vec<bool>>,
 
     /// Stations where bridges are located (in user units, e.g. feet or meters)
     #[serde(default)]
@@ -275,6 +289,30 @@ pub struct SteadyInputs {
     /// Roadway ice lowering weir crest per bridge (user units).
     #[serde(default)]
     pub bridge_deck_ice_thicknesses: Option<Vec<f64>>,
+    /// Bridge computation per bridge: 0 = single interval between the faces (default),
+    /// 1 = HEC-RAS four-section method between the cross sections above and below the bridge.
+    /// With 1, deck and pier stations are cross-section stations.
+    #[serde(default)]
+    pub bridge_computation_methods: Option<Vec<i32>>,
+    /// Distance from the cross section above the bridge to the upstream deck face (method 1).
+    #[serde(default)]
+    pub bridge_upstream_distances: Option<Vec<f64>>,
+    /// Deck outline on the downstream face `[bridge][point]` (method 1). Defaults to the upstream one.
+    #[serde(default)]
+    pub bridge_deck_stations_downstream: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub bridge_deck_low_elevations_downstream: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub bridge_deck_high_elevations_downstream: Option<Vec<Vec<f64>>>,
+    /// Pier drag coefficient for the momentum method (method 1). Defaults from the pier shape.
+    #[serde(default)]
+    pub bridge_pier_drag_coeffs: Option<Vec<f64>>,
+    /// Yarnell pier shape coefficient K (method 1). Defaults from the pier shape.
+    #[serde(default)]
+    pub bridge_yarnell_coeffs: Option<Vec<f64>>,
+    /// Lowest elevation of flow over the road (method 1). 0 uses the lowest high chord.
+    #[serde(default)]
+    pub bridge_min_weir_elevations: Option<Vec<f64>>,
     /// WSPRO contracted-opening discharge coefficient C per bridge (typical 0.7–0.9).
     #[serde(default)]
     pub bridge_wspro_coeffs: Option<Vec<f64>>,
@@ -378,6 +416,9 @@ pub struct SteadyInputs {
     /// Pier centerline stations across opening per bridge `[bridge][pier]` (deck station frame).
     #[serde(default)]
     pub bridge_pier_stations: Option<Vec<Vec<f64>>>,
+    /// Four-section bridges: the same piers at the downstream face, where their stations differ.
+    #[serde(default)]
+    pub bridge_pier_stations_downstream: Option<Vec<Vec<f64>>>,
     /// Pier top width (perpendicular to flow) per bridge `[bridge][pier]` — linear taper with `bridge_pier_bottom_widths`.
     #[serde(default)]
     pub bridge_pier_top_widths: Option<Vec<Vec<f64>>>,
@@ -424,40 +465,40 @@ pub struct SteadyInputs {
     pub bridge_deck_vent_types: Option<Vec<Vec<i32>>>,
     /// HEC-RAS BU (bridge upstream face) cross section per bridge. Overrides reach US geometry.
     #[serde(default)]
-    pub bridge_upstream_cross_sections: Option<Vec<CrossSection>>,
+    pub bridge_upstream_cross_sections: Option<Vec<Option<CrossSection>>>,
     /// HEC-RAS BD (bridge downstream face) cross section per bridge.
     #[serde(default)]
-    pub bridge_downstream_cross_sections: Option<Vec<CrossSection>>,
+    pub bridge_downstream_cross_sections: Option<Vec<Option<CrossSection>>>,
     /// Optional interior bridge cuts per bridge `[bridge][section]`, ordered US → DS.
     #[serde(default)]
     pub bridge_internal_cross_sections: Option<Vec<Vec<CrossSection>>>,
     /// Reach XS lateral `x` at bridge opening station 0 per bridge.
     #[serde(default)]
-    pub bridge_opening_reach_station_origins: Option<Vec<f64>>,
+    pub bridge_opening_reach_station_origins: Option<Vec<Option<f64>>>,
     /// Opening ↔ reach anchor mode per bridge: 0 = BU left `x`, 1 = reach river station, 2 = explicit lateral `x`.
     #[serde(default)]
     pub bridge_opening_anchor_modes: Option<Vec<i32>>,
     /// Longitudinal reach river station (user units) for anchor mode 1 per bridge.
     #[serde(default)]
-    pub bridge_opening_anchor_reach_stations: Option<Vec<f64>>,
+    pub bridge_opening_anchor_reach_stations: Option<Vec<Option<f64>>>,
     /// Explicit approach (upstream) cross section per bridge — HEC-RAS section 4 equivalent.
     #[serde(default)]
-    pub bridge_approach_cross_sections: Option<Vec<crate::geometry::CrossSection>>,
+    pub bridge_approach_cross_sections: Option<Vec<Option<crate::geometry::CrossSection>>>,
     /// Explicit departure (downstream exit) cross section per bridge.
     #[serde(default)]
-    pub bridge_departure_cross_sections: Option<Vec<crate::geometry::CrossSection>>,
+    pub bridge_departure_cross_sections: Option<Vec<Option<crate::geometry::CrossSection>>>,
     /// Reach river station of approach cut when `bridge_approach_cross_sections` is omitted.
     #[serde(default)]
-    pub bridge_approach_reach_stations: Option<Vec<f64>>,
+    pub bridge_approach_reach_stations: Option<Vec<Option<f64>>>,
     /// Reach river station of departure cut when `bridge_departure_cross_sections` is omitted.
     #[serde(default)]
-    pub bridge_departure_reach_stations: Option<Vec<f64>>,
+    pub bridge_departure_reach_stations: Option<Vec<Option<f64>>>,
     /// Guide banks on approach cut (reach lateral `x`); used when not on `CrossSection.guide_banks`.
     #[serde(default)]
-    pub bridge_approach_guide_banks: Option<Vec<crate::geometry::GuideBanks>>,
+    pub bridge_approach_guide_banks: Option<Vec<Option<crate::geometry::GuideBanks>>>,
     /// Guide banks on departure cut (reach lateral `x`).
     #[serde(default)]
-    pub bridge_departure_guide_banks: Option<Vec<crate::geometry::GuideBanks>>,
+    pub bridge_departure_guide_banks: Option<Vec<Option<crate::geometry::GuideBanks>>>,
     /// Unified roadway embankment per bridge (API v26). Composes deck, abutment, ineffective, blocked.
     #[serde(default)]
     pub bridge_roadway_embankments:
@@ -466,6 +507,10 @@ pub struct SteadyInputs {
     #[serde(default, skip_serializing)]
     pub(crate) bridge_composed_embankment_blocked:
         Option<Vec<Option<crate::solvers::bridge_roadway_compose::ComposedEmbankmentBlocked>>>,
+
+    /// Speeds up the many solutions of the same structures in an unsteady simulation (runtime).
+    #[serde(skip)]
+    pub(crate) structure_memory: Option<std::sync::Arc<crate::solvers::memory::StructureMemory>>,
 
     /// Downstream boundary condition type (0 = Known WSEL, 1 = Critical Depth, 2 = Normal Depth, 3 = Rating Curve)
     #[serde(default)]
@@ -528,6 +573,56 @@ pub struct SteadyInputs {
     /// Main-channel station where the tributary mouth connects (must match a main cross-section).
     #[serde(default)]
     pub junction_main_station: Option<f64>,
+    /// Junction method: 0 = the same water level in all three reaches (default), 1 = the HEC-RAS
+    /// energy method, with friction, contraction and expansion losses across the junction,
+    /// 2 = the HEC-RAS momentum method.
+    #[serde(default)]
+    pub junction_method: Option<i32>,
+    /// Distance from the tributary's last section to the junction section, for the energy and
+    /// momentum methods. The main-stem distance is the station difference.
+    #[serde(default)]
+    pub junction_tributary_length: Option<f64>,
+    /// Angles (degrees) of the tributary and of the main river above the junction to the flow
+    /// below it, for the momentum method.
+    #[serde(default)]
+    pub junction_tributary_angle: Option<f64>,
+    #[serde(default)]
+    pub junction_main_angle: Option<f64>,
+
+    /// Any number of reaches that join this one. Use these or the single `tributary_*` reach above.
+    #[serde(default)]
+    pub tributaries: Option<Vec<Tributary>>,
+
+    /// Weirs and gates along the side of the river.
+    #[serde(default)]
+    pub lateral_structures: Option<Vec<crate::solvers::lateral::LateralStructure>>,
+    /// Whether the flow through lateral structures leaves the river (default true). When false it
+    /// is only reported.
+    #[serde(default)]
+    pub lateral_flow_removed: Option<bool>,
+}
+
+/// A reach that joins another one at a cross section of that reach.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tributary {
+    /// The reach with its own sections, flows, structures and `tributaries`. Its level at the
+    /// mouth comes from the junction, so its downstream boundary is not used.
+    pub reach: Box<SteadyInputs>,
+    /// Station of the cross section it joins, the first one below the junction.
+    pub junction_station: f64,
+    /// 0 = same water level, 1 = energy, 2 = momentum. Reaches that join at the same station use
+    /// the method of the first one.
+    #[serde(default)]
+    pub junction_method: i32,
+    /// Distance from the last section of the reach to the junction section.
+    #[serde(default)]
+    pub junction_length: f64,
+    /// Angle (degrees) between this reach and the flow below the junction (momentum method).
+    #[serde(default)]
+    pub angle: f64,
+    /// The same angle for the river above the junction.
+    #[serde(default)]
+    pub main_angle: f64,
 }
 
 /// Output results from the steady-state solver.
@@ -550,6 +645,13 @@ pub struct SteadyResult {
     /// Conditions that make parts of the profile approximate. Empty for a clean solution.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Flow type per bridge solved with the four-section method: `low_a`, `low_b`, `low_c`,
+    /// `pressure`, `weir` or `energy`. Empty for other bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_flow_types: Option<Vec<String>>,
+    /// Flow over the road per bridge solved with the four-section method (user units).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_q_weirs: Option<Vec<f64>>,
     /// Tributary reach WSEL at each tributary cross-section (if a junction was modeled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tributary_wsel: Option<Vec<f64>>,
@@ -559,6 +661,15 @@ pub struct SteadyResult {
     /// Tributary reach Froude number at each tributary cross-section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tributary_froude: Option<Vec<f64>>,
+    /// Results of every reach in `tributaries`, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tributaries: Option<Vec<SteadyResult>>,
+    /// Flow through every one of `lateral_structures`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lateral_structures: Option<Vec<crate::solvers::lateral::LateralFlow>>,
+    /// Flow at each cross section after the lateral structures (only with `lateral_structures`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_flow_rates: Option<Vec<f64>>,
     /// Controlling mechanism per culvert: `"inlet"`, `"outlet"`, or `"overtopping"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub culvert_control_types: Option<Vec<String>>,
@@ -592,6 +703,9 @@ pub struct SteadyResult {
     /// Solved weir discharge per inline structure (user units).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_structure_q_weirs: Option<Vec<f64>>,
+    /// Flow through the gates per inline structure (user units).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_structure_q_gates: Option<Vec<f64>>,
 }
 
 impl GeometryTable {
@@ -619,7 +733,7 @@ fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
         }
         elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
     };
-    let rows = &table.rows;
+    let rows: Vec<&GeometryRow> = table.rows.iter().chain(&table.above).collect();
     let best = (0..rows.len())
         .min_by(|&a, &b| energy(rows[a].elevation).total_cmp(&energy(rows[b].elevation)))?;
     if best == 0 || best + 1 == rows.len() {
@@ -635,6 +749,16 @@ fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
         }
     }
     Some(0.5 * (low + high) - rows[0].elevation)
+}
+
+/// `table` with the ineffective areas, obstructions and guide banks of `xs` applied to every row.
+fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
+    let row = |r: &GeometryRow| geometry_row_at_elevation(table, Some(xs), r.elevation, None, None);
+    GeometryTable {
+        rows: table.rows.iter().map(row).collect(),
+        above: table.above.iter().map(row).collect(),
+        ..table.clone()
+    }
 }
 
 /// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
@@ -739,6 +863,8 @@ pub fn interpolate_rating_curve(q: f64, rating_q: &[f64], rating_wsel: &[f64]) -
     if rating_q.is_empty() || rating_wsel.is_empty() {
         return None;
     }
+    // A curve of flow amounts also serves water that runs against the stations.
+    let q = if rating_q.iter().all(|&r| r >= 0.0) { q.abs() } else { q };
     let n = rating_q.len().min(rating_wsel.len());
     if n == 0 {
         return None;
@@ -801,6 +927,25 @@ fn step_flow_area(
     }
 }
 
+/// Velocity distribution factor that goes with [`step_flow_area`]: one where the channel alone is
+/// taken to carry the flow.
+fn step_alpha(row: &GeometryRow, use_channel: bool) -> f64 {
+    if use_channel && row.channel_area > 1e-6 { 1.0 } else { row.alpha }
+}
+
+/// Section next to a culvert, with `channel_area` set to the area that gives its velocity head as
+/// `(Q / area)^2 / 2g`. A section with its own ineffective areas uses its active area and its
+/// velocity distribution; any other section uses the channel alone.
+pub(crate) fn culvert_face_row(table: &GeometryTable, xs: Option<&CrossSection>, elev: f64) -> GeometryRow {
+    let areas = xs.and_then(|xs| xs.ineffective_flow_areas.as_ref());
+    if !areas.is_some_and(|a| a.is_configured()) {
+        return table.interpolate(elev);
+    }
+    let mut row = interpolate_step_row(table, xs, None, elev);
+    row.channel_area = flow_area_for_row(&row) / row.alpha.max(1.0).sqrt();
+    row
+}
+
 fn interpolate_step_row(
     table: &GeometryTable,
     xs: Option<&CrossSection>,
@@ -831,7 +976,7 @@ impl FrictionSlopeMethod {
     }
 
     /// Representative friction slope, or `None` when there is no conveyance to average.
-    fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
+    pub(crate) fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
         if 0.5 * (k1 + k2) < 1e-9 {
             return None;
         }
@@ -971,7 +1116,7 @@ pub fn solve_step_varying_flow(
     if area1 < 1e-6 {
         return None;
     }
-    let hv1 = row1.alpha * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
+    let hv1 = step_alpha(&row1, use_channel1) * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
     let k1 = row1.conveyance;
 
     let target_residual = |y2: f64| -> Option<f64> {
@@ -980,7 +1125,7 @@ pub fn solve_step_varying_flow(
         if area2 < 1e-6 {
             return None;
         }
-        let hv2 = row2.alpha * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
+        let hv2 = step_alpha(&row2, use_channel2) * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
         let k2 = row2.conveyance;
 
         let sf = reach.friction.slope(q1, k1, q2, k2)?;
@@ -1007,12 +1152,15 @@ pub fn solve_step_varying_flow(
     // Define search bounds based on flow regime to prevent conjugate depth crossing
     let upstream_has_reach_modifiers =
         xs2.is_some_and(|xs| section_needs_dynamic_geometry(xs, ineffective2));
+    // Critical depth already allows for the section's own ineffective areas, but not for an
+    // override, which can put it higher than `yc2`.
+    let subcritical_floor = if ineffective2.is_some_and(|i| i.is_configured()) {
+        y1.max(z2_min + 1e-5)
+    } else {
+        z2_min + yc2 + 1e-5
+    };
     let (mut low, mut high) = if is_subcritical {
-        let l = if upstream_has_reach_modifiers {
-            y1.max(z2_min + 1e-5)
-        } else {
-            z2_min + yc2 + 1e-5
-        };
+        let l = subcritical_floor;
         let h = y1.max(z2_min + yc2) + 20.0;
         (l, h)
     } else {
@@ -1060,7 +1208,7 @@ pub fn solve_step_varying_flow(
             }
             // Ineffective / low-conveyance reaches: scan upward from known downstream stage
             if res_low * res_high > 0.0 {
-                let mut scan_base = y1.max(z2_min + 1e-5);
+                let mut scan_base = subcritical_floor;
                 if let Some(mut r_base) = target_residual(scan_base) {
                     let mut scan_top = scan_base;
                     for _ in 0..160 {
@@ -1082,7 +1230,7 @@ pub fn solve_step_varying_flow(
         }
         if res_low * res_high > 0.0 {
             if is_subcritical && upstream_has_reach_modifiers {
-                let mut best_y = y1.max(z2_min + 1e-5);
+                let mut best_y = subcritical_floor;
                 let mut best_abs = f64::INFINITY;
                 let mut y_try = best_y;
                 for _ in 0..250 {
@@ -1136,6 +1284,42 @@ pub fn solve_step_varying_flow(
             }
         }
         best_y = mid;
+    }
+
+    // Ineffective areas and levees switch on at one elevation, so the search can close in on the
+    // jump there instead of a level that balances. Look for the balance above it, then below.
+    let balanced = |y: f64| target_residual(y).is_some_and(|r| r.abs() < 1e-3);
+    if is_subcritical && !balanced(best_y) {
+        let floor = z2_min + yc2;
+        let scan = |direction: f64, limit: f64| {
+            let mut a = best_y + direction * 1e-4;
+            let mut ra = target_residual(a)?;
+            // At most 50 m: a runaway level would otherwise never reach the limit.
+            for _ in 0..2500 {
+                if direction * (limit - a) <= 0.0 {
+                    break;
+                }
+                let b = a + direction * 0.02;
+                let rb = target_residual(b)?;
+                if ra * rb <= 0.0 {
+                    let (mut lo, mut hi) = (a, b);
+                    for _ in 0..40 {
+                        let mid = 0.5 * (lo + hi);
+                        if target_residual(mid)? * ra > 0.0 {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    return Some(0.5 * (lo + hi)).filter(|&y| balanced(y));
+                }
+                (a, ra) = (b, rb);
+            }
+            None
+        };
+        if let Some(y) = scan(1.0, best_y + 5.0).or_else(|| scan(-1.0, floor)) {
+            return Some(y);
+        }
     }
 
     Some(best_y)
@@ -1296,13 +1480,196 @@ fn bridge_coupling_for(
     crate::solvers::bridge::reach_coupling::coupling_for(&bridge_reach_fields(inputs), b_idx)
 }
 
+/// Whether bridge `b_idx` uses the HEC-RAS four-section method.
+pub(crate) fn bridge_uses_four_sections(inputs: &SteadyInputs, b_idx: usize) -> bool {
+    inputs.bridge_computation_methods.as_ref().and_then(|v| v.get(b_idx)) == Some(&1)
+}
+
+/// Bridge `b_idx` between two metric cross sections, listed in the direction of flow.
+fn four_section_bridge<'a>(
+    inputs: &SteadyInputs,
+    b_idx: usize,
+    units: UnitSystem,
+    upstream: crate::solvers::bridge::four_section::ReachSection<'a>,
+    downstream: crate::solvers::bridge::four_section::ReachSection<'a>,
+    reach: &StepReach,
+    reversed: bool,
+) -> crate::solvers::bridge::four_section::FourSectionBridge<'a> {
+    use crate::solvers::bridge::four_section::{
+        FaceDeck, FacePier, FourSectionBridge, LowFlowChoice,
+    };
+    fn pick<T: Clone>(values: &Option<Vec<T>>, i: usize) -> Option<T> {
+        values.as_ref().and_then(|v| v.get(i)).cloned()
+    }
+    let scale = if units == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+    let metric = |v: Vec<f64>| v.into_iter().map(|x| x * scale).collect::<Vec<f64>>();
+    let deck = |stations: Option<Vec<f64>>, low: Option<Vec<f64>>, high: Option<Vec<f64>>| {
+        let deck = FaceDeck {
+            stations: metric(stations?),
+            low: metric(low?),
+            high: metric(high?),
+        };
+        let n = deck.stations.len();
+        (n >= 2 && deck.low.len() == n && deck.high.len() == n).then_some(deck)
+    };
+    let mut deck_up = deck(
+        pick(&inputs.bridge_deck_stations, b_idx),
+        pick(&inputs.bridge_deck_low_elevations, b_idx),
+        pick(&inputs.bridge_deck_high_elevations, b_idx),
+    )
+    .unwrap_or_else(|| {
+        let (low, high) = (
+            pick(&inputs.bridge_low_chords, b_idx).unwrap_or(0.0) * scale,
+            pick(&inputs.bridge_high_chords, b_idx).unwrap_or(0.0) * scale,
+        );
+        let ends = |xs: &CrossSection| (xs.x[0], xs.x[xs.x.len() - 1]);
+        let ((a, b), (c, d)) = (ends(upstream.xs), ends(downstream.xs));
+        FaceDeck {
+            stations: vec![a.min(c), b.max(d)],
+            low: vec![low; 2],
+            high: vec![high; 2],
+        }
+    });
+    let mut deck_down = deck(
+        pick(&inputs.bridge_deck_stations_downstream, b_idx),
+        pick(&inputs.bridge_deck_low_elevations_downstream, b_idx),
+        pick(&inputs.bridge_deck_high_elevations_downstream, b_idx),
+    )
+    .unwrap_or_else(|| deck_up.clone());
+
+    let width = pick(&inputs.bridge_pier_widths, b_idx).unwrap_or(0.0);
+    let piers_at = |stations: Vec<f64>| -> Vec<FacePier> {
+        stations
+        .into_iter()
+        .enumerate()
+        .map(|(i, station)| {
+            let profile = |v: &Option<Vec<Vec<Vec<f64>>>>| {
+                pick(v, b_idx).and_then(|p| p.get(i).cloned()).unwrap_or_default()
+            };
+            let (elevations, widths) = (
+                profile(&inputs.bridge_pier_width_elevations),
+                profile(&inputs.bridge_pier_width_values),
+            );
+            let (elevations, widths) = if elevations.is_empty() || elevations.len() != widths.len() {
+                (vec![-1e6, 1e6], vec![width; 2])
+            } else {
+                (elevations, widths)
+            };
+            FacePier {
+                station: station * scale,
+                elevations: metric(elevations),
+                widths: metric(widths),
+            }
+        })
+        .collect()
+    };
+    let mut piers = piers_at(pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default());
+    let mut piers_down = pick(&inputs.bridge_pier_stations_downstream, b_idx)
+        .filter(|s| s.len() == piers.len() && !s.is_empty())
+        .map(piers_at);
+
+    let abutments = [
+        (
+            &inputs.bridge_abutment_left_top_profile_stations,
+            &inputs.bridge_abutment_left_top_profile_elevations,
+        ),
+        (
+            &inputs.bridge_abutment_right_top_profile_stations,
+            &inputs.bridge_abutment_right_top_profile_elevations,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(stations, elevations)| {
+        let (stations, elevations) = (pick(stations, b_idx)?, pick(elevations, b_idx)?);
+        (stations.len() >= 2 && stations.len() == elevations.len()).then(|| {
+            crate::geometry::BlockedObstruction {
+                stations: metric(stations),
+                elevations: metric(elevations),
+            }
+        })
+    })
+    .collect();
+
+    let total = reach.length_channel;
+    let opening = (pick(&inputs.bridge_lengths, b_idx).unwrap_or(0.0) * scale).clamp(0.0, total);
+    let before = pick(&inputs.bridge_upstream_distances, b_idx)
+        .map_or(0.5 * (total - opening), |d| d * scale)
+        .clamp(0.0, total - opening);
+    let mut lengths = [before, opening, total - opening - before];
+    if reversed {
+        std::mem::swap(&mut deck_up, &mut deck_down);
+        if let Some(down) = &mut piers_down {
+            std::mem::swap(&mut piers, down);
+        }
+        lengths.reverse();
+    }
+    let shape = crate::solvers::bridge::PierShape::from_i32(
+        pick(&inputs.bridge_pier_shapes, b_idx).unwrap_or(0),
+    );
+    let positive = |v: &Option<Vec<f64>>| pick(v, b_idx).filter(|&x| x > 0.0);
+    let weir = positive(&inputs.bridge_weir_coeffs);
+    FourSectionBridge {
+        upstream,
+        downstream,
+        deck_up,
+        deck_down,
+        piers,
+        piers_down,
+        abutments,
+        lengths,
+        contraction: reach.contraction,
+        expansion: reach.expansion,
+        friction: reach.friction,
+        memory: inputs.structure_memory.clone().map(|m| (m, 2 * b_idx + usize::from(reversed))),
+        low_flow: match pick(&inputs.bridge_low_flow_methods, b_idx).unwrap_or(0) {
+            1 => LowFlowChoice::Yarnell,
+            2 => LowFlowChoice::Momentum,
+            5 => LowFlowChoice::Highest { momentum: true, yarnell: false },
+            6 => LowFlowChoice::Highest { momentum: false, yarnell: true },
+            7 => LowFlowChoice::Highest { momentum: true, yarnell: true },
+            _ => LowFlowChoice::Energy,
+        },
+        high_flow_energy: pick(&inputs.bridge_high_flow_methods, b_idx) == Some(1),
+        drag_coeff: positive(&inputs.bridge_pier_drag_coeffs)
+            .unwrap_or_else(|| shape.drag_coefficient()),
+        yarnell_k: positive(&inputs.bridge_yarnell_coeffs)
+            .unwrap_or_else(|| shape.yarnell_coefficient()),
+        inlet_coeff: pick(&inputs.bridge_pressure_flow_coeffs_inlet, b_idx).unwrap_or(0.0),
+        orifice_coeff: positive(&inputs.bridge_orifice_coeffs).unwrap_or(0.8),
+        weir_coeff: if units == UnitSystem::USCustomary {
+            weir.unwrap_or(2.6) * FT_TO_M.sqrt()
+        } else {
+            weir.unwrap_or(1.44)
+        },
+        max_submergence: positive(&inputs.bridge_max_weir_submergence).unwrap_or(0.98),
+        min_weir_elevation: pick(&inputs.bridge_min_weir_elevations, b_idx)
+            .filter(|&z| z != 0.0)
+            .map(|z| z * scale),
+        critical_levels: Default::default(),
+    }
+}
+
+/// Checks the inputs and solves them, or says what is wrong with them.
+pub fn try_solve_steady(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
+    crate::solvers::input_check::check_steady_inputs(inputs).map_err(|errors| errors.join("\n"))?;
+    Ok(solve_steady(inputs))
+}
+
 /// Runs the steady-state water surface profile solver.
+///
+/// The inputs are not checked: ones that `check_steady_inputs` refuses can panic or give
+/// meaningless levels. Use [`try_solve_steady`] for data from outside.
 pub fn solve_steady(inputs: &SteadyInputs) -> SteadyResult {
     let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
-    if crate::solvers::junction::has_tributary_junction(&inputs) {
-        return crate::solvers::junction::solve_steady_junction(&inputs);
-    }
-    solve_steady_single_reach(&inputs)
+    let mut result = if crate::solvers::lateral::has_lateral(&inputs) {
+        crate::solvers::lateral::solve_with_lateral_structures(&inputs)
+    } else if crate::solvers::junction::has_junction(&inputs) {
+        crate::solvers::junction::solve_steady_junction(&inputs)
+    } else {
+        solve_steady_single_reach(&inputs)
+    };
+    result.warnings.extend(crate::solvers::input_check::unused_input_warnings(&inputs));
+    result
 }
 
 /// Single-reach steady solver (no tributary junction).
@@ -1319,7 +1686,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     };
     let flow_reverses = q < -1e-12;
 
-    let num_slices = inputs.num_slices.unwrap_or(100);
+    let num_slices = inputs.num_slices.unwrap_or(100).max(2);
     let c_contraction = inputs
         .coeff_contraction
         .unwrap_or(crate::geometry::DEFAULT_COEFF_CONTRACTION);
@@ -1358,25 +1725,24 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     let xs_list: Vec<CrossSection> = xs_with_indices.iter().map(|(_, xs)| xs.clone()).collect();
 
     // Generate geometry tables using original indices to lookup levee settings
-    let tables: Vec<GeometryTable> = xs_with_indices.iter().map(|(orig_idx, xs)| {
-        let left_sta = inputs.levee_left_stations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&s| s > 0.0);
-        let left_elev = inputs.levee_left_elevations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&e| e > 0.0);
-        let right_sta = inputs.levee_right_stations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&s| s > 0.0);
-        let right_elev = inputs.levee_right_elevations.as_ref().and_then(|v| v.get(*orig_idx).copied()).filter(|&e| e > 0.0);
-        
-        let left_levee = left_sta.map(|s| {
-            let s_m = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
-            let e_m = left_elev.map(|e| if raw_units == UnitSystem::USCustomary { e * FT_TO_M } else { e });
-            (s_m, e_m)
-        });
-        let right_levee = right_sta.map(|s| {
-            let s_m = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
-            let e_m = right_elev.map(|e| if raw_units == UnitSystem::USCustomary { e * FT_TO_M } else { e });
-            (s_m, e_m)
-        });
+    let make_table = |(orig_idx, xs): &(usize, CrossSection)| {
+        let levee = |stations: &Option<Vec<f64>>, elevations: &Option<Vec<f64>>| {
+            // Zero stands for "not given": a section without a levee has both at zero, and a
+            // levee without its own elevation takes the ground there.
+            let at = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(*orig_idx)).copied().unwrap_or(0.0);
+            let (station, elevation) = (at(stations), at(elevations));
+            let scale = if raw_units == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+            (station != 0.0 || elevation != 0.0)
+                .then(|| (station * scale, (elevation != 0.0).then_some(elevation * scale)))
+        };
+        let left_levee = levee(&inputs.levee_left_stations, &inputs.levee_left_elevations);
+        let right_levee = levee(&inputs.levee_right_stations, &inputs.levee_right_elevations);
 
         xs.generate_lookup_table_with_levees(num_slices, left_levee, right_levee)
-    }).collect();
+    };
+    let make_tables = || xs_with_indices.iter().map(make_table).collect::<Vec<GeometryTable>>();
+    let memory = inputs.structure_memory.as_deref();
+    let tables = memory.map_or_else(make_tables, |m| m.tables(make_tables));
 
     let z_mins: Vec<f64> = xs_list.iter().map(|xs| xs.y.iter().cloned().fold(f64::INFINITY, f64::min)).collect();
 
@@ -1410,7 +1776,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         if i < m - 1 {
             let dx = xs_list[i].station - xs_list[i + 1].station;
             if let Some(limit) = max_sp {
-                if limit > 0.0 && dx > limit {
+                // A culvert without its own bounding stations joins the two sections around it.
+                let (above, below) = (xs_list[i].station, xs_list[i + 1].station);
+                let holds_culvert = inputs.culvert_stations.iter().flatten().enumerate().any(|(c, &s)| {
+                    let s = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
+                    s < above
+                        && s > below
+                        && !crate::solvers::culvert_reach_layout::culvert_has_explicit_bounds_steady(inputs, c)
+                });
+                if limit > 0.0 && dx > limit && !holds_culvert {
                     let num_spaces = (dx / limit).ceil() as usize;
                     let ds = dx / num_spaces as f64;
                     for k in 1..num_spaces {
@@ -1470,7 +1844,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             &mut densified_xs,
         );
     let original_stations: Vec<f64> = xs_list.iter().map(|xs| xs.station).collect();
-    crate::solvers::bridge_interior::refresh_original_to_densified(
+    let covered_sections = crate::solvers::bridge_interior::refresh_original_to_densified(
         &original_stations,
         &densified_stations,
         &mut original_to_densified,
@@ -1514,18 +1888,65 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         .into_iter()
         .collect();
 
+    let layout_warnings = {
+        let user = |s: f64| if raw_units == UnitSystem::USCustomary { s / FT_TO_M } else { s };
+        let mut warnings: Vec<String> = covered_sections
+            .iter()
+            .map(|&s| {
+                format!(
+                    "The cross section at station {:.2} is inside a structure and was left out; it shows the results of the nearest section.",
+                    user(s)
+                )
+            })
+            .collect();
+        let (first, last) = (user(xs_list[0].station), user(xs_list[m - 1].station));
+        let placed = [
+            ("Bridge", &inputs.bridge_stations, &bridge_face_intervals),
+            ("Culvert", &inputs.culvert_stations, &culvert_face_intervals),
+            ("Inline weir", &inputs.inline_structure_stations, &inline_structure_face_intervals),
+        ];
+        // The kind and station of the structure that is modeled in each interval.
+        let mut taken: std::collections::HashMap<usize, (&str, f64)> = std::collections::HashMap::new();
+        for (kind, stations, intervals) in placed {
+            let found = stations.iter().flatten().zip(intervals).enumerate();
+            for (k, (&s, interval)) in found {
+                let Some(i) = *interval else {
+                    if s < first && s > last {
+                        warnings.push(format!(
+                            "{kind} at station {s:.2} could not be placed between two cross sections and was left out."
+                        ));
+                    }
+                    continue;
+                };
+                // Of several bridges or weirs in one gap, the last one is modeled.
+                let kept = kind == "Culvert" || intervals.iter().rposition(|other| *other == Some(i)) == Some(k);
+                match taken.get(&i) {
+                    Some(&(other, at)) if other != kind => warnings.push(format!(
+                        "{kind} at station {s:.2} was left out: the {} at station {at:.2} is between the same two cross sections.",
+                        other.to_lowercase()
+                    )),
+                    _ if !kept => warnings.push(format!(
+                        "{kind} at station {s:.2} was left out: another one is between the same two cross sections."
+                    )),
+                    _ => {
+                        taken.insert(i, (kind, s));
+                    }
+                }
+            }
+        }
+        warnings
+    };
+
     const STATION_TOL: f64 = 1e-4;
     let mut densified_q = Vec::with_capacity(densified_stations.len());
     for &s in &densified_stations {
-        let mut q_val = q_sorted[0];
-        for i in 0..m {
-            if xs_list[i].station >= s - STATION_TOL {
-                q_val = q_sorted[i];
-            } else {
-                break;
-            }
-        }
-        densified_q.push(q_val);
+        // The flow of a section runs to the next one that the water reaches.
+        let from = if flow_reverses {
+            xs_list.iter().position(|xs| xs.station <= s + STATION_TOL).unwrap_or(m - 1)
+        } else {
+            xs_list.iter().rposition(|xs| xs.station >= s - STATION_TOL).unwrap_or(0)
+        };
+        densified_q.push(q_sorted[from]);
     }
 
     let dm = densified_tables.len();
@@ -1573,14 +1994,21 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     let mut unbalanced_nodes = std::collections::BTreeSet::new();
 
     // Calculate critical depths and elevations for the densified grid
-    let ycs: Vec<f64> = densified_tables
+    let find_critical = || -> Vec<f64> {
+        densified_tables
         .iter()
         .enumerate()
         .map(|(idx, table)| {
             let q_local_mag = densified_q[idx].abs();
-            solve_critical_depth_table(table, q_local_mag)
+            let effective = densified_xs[idx]
+                .as_ref()
+                .filter(|xs| section_needs_dynamic_geometry(xs, None))
+                .map(|xs| effective_table(table, xs));
+            solve_critical_depth_table(effective.as_ref().unwrap_or(table), q_local_mag)
         })
-        .collect();
+        .collect()
+    };
+    let ycs = memory.map_or_else(find_critical, |m| m.critical_depths(&densified_q, find_critical));
     let critical_wsels: Vec<f64> = densified_z_mins
         .iter()
         .zip(&ycs)
@@ -1674,57 +2102,77 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     .unwrap_or(critical_wsels[0]);
 
     let culvert_count = inputs.culvert_stations.as_ref().map(|s| s.len());
-    let mut culvert_control_types: Option<Vec<String>> =
-        culvert_count.map(|n| vec![String::new(); n]);
-    let mut culvert_wsel_inlet: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_wsel_outlet: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_q_barrels: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_q_weirs: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_barrel_depths: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_barrel_velocities: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-    let mut culvert_barrel_froude: Option<Vec<f64>> = culvert_count.map(|n| vec![0.0; n]);
-
+    let mut sub_culverts = vec![None; culvert_count.unwrap_or(0)];
+    let mut super_culverts = sub_culverts.clone();
     let inline_structure_count = inputs.inline_structure_stations.as_ref().map(|s| s.len());
-    let mut inline_structure_wsel_inlet: Option<Vec<f64>> =
-        inline_structure_count.map(|n| vec![0.0; n]);
-    let mut inline_structure_wsel_outlet: Option<Vec<f64>> =
-        inline_structure_count.map(|n| vec![0.0; n]);
-    let mut inline_structure_q_weirs: Option<Vec<f64>> =
-        inline_structure_count.map(|n| vec![0.0; n]);
+    let mut sub_weirs = vec![None; inline_structure_count.unwrap_or(0)];
+    let mut super_weirs = sub_weirs.clone();
+    let face = |k: usize| crate::solvers::crossing::Face {
+        table: &densified_tables[k],
+        xs: densified_xs[k].as_ref(),
+        bed: densified_z_mins[k],
+        critical: critical_wsels[k],
+    };
+    // Fast water leaves a bridge at critical depth at most, and without gaining energy.
+    let below_bridge = |inlet: usize, outlet: usize, level: f64, solved_user: f64| {
+        let solved = if raw_units == UnitSystem::USCustomary { solved_user * FT_TO_M } else { solved_user };
+        let energy = face(inlet).energy(level, densified_q[inlet].abs());
+        let lowest = face(outlet).fast_level_for_energy(energy, densified_q[outlet].abs());
+        solved.clamp(lowest, critical_wsels[outlet])
+    };
+    let culverts = |i: usize, indices: &[usize]| {
+        let q = densified_q[if flow_reverses { i + 1 } else { i }].abs();
+        crate::solvers::crossing::CulvertCrossing::new(
+            inputs, indices, raw_units, face(i), face(i + 1), q, flow_reverses,
+        )
+    };
+    let weir = |i: usize, is_idx: usize| {
+        let (inlet, outlet) = if flow_reverses { (i + 1, i) } else { (i, i + 1) };
+        crate::solvers::crossing::WeirCrossing::new(
+            inputs, is_idx, raw_units, face(inlet), face(outlet), densified_q[inlet].abs(),
+        )
+    };
 
-    let mut sub_culvert_control_types = culvert_control_types.clone();
-    let mut sub_culvert_wsel_inlet = culvert_wsel_inlet.clone();
-    let mut sub_culvert_wsel_outlet = culvert_wsel_outlet.clone();
-    let mut sub_culvert_q_barrels = culvert_q_barrels.clone();
-    let mut sub_culvert_q_weirs = culvert_q_weirs.clone();
-    let mut sub_culvert_barrel_depths = culvert_barrel_depths.clone();
-    let mut sub_culvert_barrel_velocities = culvert_barrel_velocities.clone();
-    let mut sub_culvert_barrel_froude = culvert_barrel_froude.clone();
-
-    let mut sub_inline_structure_wsel_inlet = inline_structure_wsel_inlet.clone();
-    let mut sub_inline_structure_wsel_outlet = inline_structure_wsel_outlet.clone();
-    let mut sub_inline_structure_q_weirs = inline_structure_q_weirs.clone();
-
-    let mut super_culvert_control_types = culvert_control_types.clone();
-    let mut super_culvert_wsel_inlet = culvert_wsel_inlet.clone();
-    let mut super_culvert_wsel_outlet = culvert_wsel_outlet.clone();
-    let mut super_culvert_q_barrels = culvert_q_barrels.clone();
-    let mut super_culvert_q_weirs = culvert_q_weirs.clone();
-    let mut super_culvert_barrel_depths = culvert_barrel_depths.clone();
-    let mut super_culvert_barrel_velocities = culvert_barrel_velocities.clone();
-    let mut super_culvert_barrel_froude = culvert_barrel_froude.clone();
-
-    let mut super_inline_structure_wsel_inlet = inline_structure_wsel_inlet.clone();
-    let mut super_inline_structure_wsel_outlet = inline_structure_wsel_outlet.clone();
-    let mut super_inline_structure_q_weirs = inline_structure_q_weirs.clone();
+    let bridge_count = inputs.bridge_stations.as_ref().map_or(0, |s| s.len());
+    let uses_four_sections = inputs
+        .bridge_computation_methods
+        .as_ref()
+        .is_some_and(|v| v.iter().take(bridge_count).any(|&m| m == 1));
+    let mut sub_bridge_results = vec![None; bridge_count];
+    let mut super_bridge_results = vec![None; bridge_count];
+    // Solves a four-section bridge across interval `i` from the level at its known end.
+    let solve_four_sections = |i: usize, b_idx: usize, known: f64, known_is_downstream: bool| {
+        use crate::solvers::bridge::four_section::ReachSection;
+        let section = |k: usize| ReachSection {
+            table: &densified_tables[k],
+            xs: densified_xs[k].as_ref().unwrap_or(&xs_list[section_above(densified_stations[k])]),
+        };
+        let (up, down) = if flow_reverses { (i + 1, i) } else { (i, i + 1) };
+        let bridge = four_section_bridge(
+            inputs, b_idx, raw_units, section(up), section(down), &step_reach(i), flow_reverses,
+        );
+        let q = densified_q[up].abs();
+        if known_is_downstream {
+            bridge.solve_upstream(known, q)
+        } else {
+            bridge.solve_downstream(known, q)
+        }
+    };
 
     let mut structure_adjacent_indices = std::collections::HashSet::new();
     let mut structure_ineffective: std::collections::HashMap<usize, IneffectiveFlowAreas> =
         std::collections::HashMap::new();
     if let Some(ref _c_stations) = inputs.culvert_stations {
+        // Beside a culvert only the channel is taken to carry flow, unless the section says which
+        // part does through its own ineffective areas.
+        let describes_flow_area = |i: &usize| {
+            densified_xs[*i].as_ref().is_some_and(|xs| {
+                xs.ineffective_flow_areas.as_ref().is_some_and(|a| a.is_configured())
+            })
+        };
         for (&i, _) in culvert_at_interval.iter() {
-            structure_adjacent_indices.insert(i);
-            structure_adjacent_indices.insert(i + 1);
+            structure_adjacent_indices
+                .extend([i, i + 1].into_iter().filter(|j| !describes_flow_area(j)));
         }
     }
     if let Some(ref _is_stations) = inputs.inline_structure_stations {
@@ -1735,6 +2183,10 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     }
     for (b_idx, interval) in bridge_face_intervals.iter().enumerate() {
         let Some(j) = *interval else { continue };
+        // Sections around a four-section bridge are full cross sections, not bridge faces.
+        if bridge_uses_four_sections(inputs, b_idx) {
+            continue;
+        }
         structure_adjacent_indices.insert(j);
         structure_adjacent_indices.insert(j + 1);
         let interior = crate::solvers::bridge_interior::interior_from_steady(inputs, b_idx);
@@ -1803,7 +2255,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
                 let culvert_indices = culvert_at_interval.get(&i);
 
-                if let Some(b_idx) = bridge_idx {
+                if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                    let result = solve_four_sections(i, b_idx, sub_wsel[i + 1], true);
+                    sub_wsel[i] = result.wsel;
+                    sub_bridge_results[b_idx] = Some(result);
+                } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
                         .bridge_low_chords
                         .as_ref()
@@ -1899,934 +2355,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         coupled.wsel_up
                     };
                 } else if let Some(c_indices) = culvert_indices {
-                    if c_indices.len() == 1 {
-                        let c_idx = c_indices[0];
-                        let shape_type = inputs
-                            .culvert_shape_types
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let span = inputs
-                            .culvert_spans
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(4.0);
-                        let rise = inputs
-                            .culvert_rises
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(4.0);
-                        let roughness_n = inputs
-                            .culvert_roughness_ns
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.013);
-                        let culv_len = inputs
-                            .culvert_lengths
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(100.0);
-                        let entrance_loss_coeff = inputs
-                            .culvert_entrance_loss_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.5);
-                        let exit_loss_coeff = inputs
-                            .culvert_exit_loss_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(1.0);
-                        let manning_n_bottom = inputs
-                            .culvert_roughness_n_bottoms
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(roughness_n);
-                        let depth_bottom_n = inputs
-                            .culvert_depth_bottom_ns
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let depth_blocked = inputs
-                            .culvert_depth_blockeds
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let inlet_type = inputs
-                            .culvert_inlet_types
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let crest_elev = inputs
-                            .culvert_crest_elevs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let chart_number = inputs
-                            .culvert_chart_numbers
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let scale_number = inputs
-                            .culvert_scale_numbers
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let weir_coeff = inputs
-                            .culvert_weir_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let weir_length = inputs
-                            .culvert_weir_lengths
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let num_barrels = inputs
-                            .culvert_barrels
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1);
-                        let active_barrels = inputs
-                            .culvert_active_barrels
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let skew_deg = inputs
-                            .culvert_skew_angles
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let barrel_spans = inputs
-                            .culvert_barrel_spans
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .cloned();
-                        let barrel_rises = inputs
-                            .culvert_barrel_rises
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .cloned();
-                        let tapered_type = inputs.culvert_tapered_types.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0);
-                        let tapered_face_span = inputs.culvert_tapered_face_spans.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_rise = inputs.culvert_tapered_face_rises.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_fall = inputs.culvert_tapered_falls.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0.0);
-                        let tapered_crest_weir_length = inputs.culvert_tapered_crest_weir_lengths.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_crest_weir_coeff = inputs.culvert_tapered_crest_weir_coeffs.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_chart_number = inputs.culvert_tapered_face_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_scale_number = inputs.culvert_tapered_face_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_throat_chart_number = inputs.culvert_tapered_throat_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_throat_scale_number = inputs.culvert_tapered_throat_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-
-                        let tw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                            sub_wsel[i + 1] / FT_TO_M
-                        } else {
-                            sub_wsel[i + 1]
-                        };
-                        let bed_z_down = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i + 1] / FT_TO_M
-                        } else {
-                            densified_z_mins[i + 1]
-                        };
-                        let bed_z_up = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i] / FT_TO_M
-                        } else {
-                            densified_z_mins[i]
-                        };
-                        let z_down_user = inputs
-                            .culvert_z_downs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(bed_z_down);
-                        let z_up_user = inputs
-                            .culvert_z_ups
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(bed_z_up);
-
-                        // Compute downstream velocity for exit loss calculation (using channel_area for contracted flow)
-                        let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
-                        let ds_area_user = if raw_units == UnitSystem::USCustomary {
-                            ds_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            ds_row.channel_area
-                        };
-                        let ds_velocity_user = if ds_area_user > 1e-9 {
-                            (q_local_user / ds_area_user).min(
-                                if raw_units == UnitSystem::Metric {
-                                    9.144
-                                } else {
-                                    30.0
-                                },
-                            )
-                        } else {
-                            0.0
-                        };
-
-                        let mut wsel_up_user = tw_wsel_user;
-                        let mut culvert_result = crate::solvers::culvert::CulvertSolveResult {
-                            wsel: tw_wsel_user,
-                            control_type: String::new(),
-                            wsel_inlet: 0.0,
-                            wsel_outlet: 0.0,
-                            q_barrel: 0.0,
-                            q_weir: 0.0,
-                            barrel_depth: 0.0,
-                            barrel_velocity: 0.0,
-                            barrel_froude: 0.0,
-                        };
-                        let table_up = &densified_tables[i];
-
-                        for _ in 0..3 {
-                            let wsel_up_metric = if raw_units == UnitSystem::USCustomary {
-                                wsel_up_user * FT_TO_M
-                            } else {
-                                wsel_up_user
-                            };
-                            let us_row = table_up.interpolate(wsel_up_metric);
-                            let us_area_user = if raw_units == UnitSystem::USCustomary {
-                                us_row.channel_area / (FT_TO_M * FT_TO_M)
-                            } else {
-                                us_row.channel_area
-                            };
-                            let us_velocity_user = if us_area_user > 1e-9 {
-                                q_local_user / us_area_user
-                            } else {
-                                0.0
-                            };
-
-                            let custom_shape_tbl_y = inputs
-                                .culvert_custom_shape_tbl_ys
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_area = inputs
-                                .culvert_custom_shape_tbl_areas
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_perimeter = inputs
-                                .culvert_custom_shape_tbl_perimeters
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_top_width = inputs
-                                .culvert_custom_shape_tbl_top_widths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_stations = inputs
-                                .culvert_roadway_stations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_elevations = inputs
-                                .culvert_roadway_elevations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            culvert_result = crate::solvers::culvert::solve_culvert(
-                                &crate::solvers::culvert::CulvertSolveParams {
-                                    q: q_local_user,
-                                    shape_type,
-                                    inlet_type,
-                                    span,
-                                    rise,
-                                    roughness_n,
-                                    length: culv_len,
-                                    entrance_loss_coeff,
-                                    exit_loss_coeff,
-                                    z_down: z_down_user,
-                                    z_up: z_up_user,
-                                    tw_wsel: tw_wsel_user,
-                                    units: raw_units,
-                                    manning_n_bottom,
-                                    depth_bottom_n,
-                                    depth_blocked,
-                                    ds_velocity: ds_velocity_user,
-                                    us_velocity: us_velocity_user,
-                                    crest_elev,
-                                    weir_coeff,
-                                    weir_length,
-                                    num_barrels,
-                                    active_barrels,
-                                    skew_deg,
-                                    barrel_spans: barrel_spans.clone(),
-                                    barrel_rises: barrel_rises.clone(),
-                                    custom_shape_tbl_y,
-                                    custom_shape_tbl_area,
-                                    custom_shape_tbl_perimeter,
-                                    custom_shape_tbl_top_width,
-                                    roadway_stations,
-                                    roadway_elevations,
-                                    chart_number,
-                                    scale_number,
-                                    tapered_type,
-                                    tapered_face_span,
-                                    tapered_face_rise,
-                                    tapered_fall,
-                                    tapered_crest_weir_length,
-                                    tapered_crest_weir_coeff,
-                                    tapered_face_chart_number,
-                                    tapered_face_scale_number,
-                                    tapered_throat_chart_number,
-                                    tapered_throat_scale_number,
-                                },
-                            );
-                            wsel_up_user = culvert_result.wsel;
-                        }
-
-                        if let Some(ref mut controls) = sub_culvert_control_types {
-                            controls[c_idx] = culvert_result.control_type.clone();
-                        }
-                        if let Some(ref mut v) = sub_culvert_wsel_inlet {
-                            v[c_idx] = culvert_result.wsel_inlet;
-                        }
-                        if let Some(ref mut v) = sub_culvert_wsel_outlet {
-                            v[c_idx] = culvert_result.wsel_outlet;
-                        }
-                        if let Some(ref mut v) = sub_culvert_q_barrels {
-                            v[c_idx] = culvert_result.q_barrel;
-                        }
-                        if let Some(ref mut v) = sub_culvert_q_weirs {
-                            v[c_idx] = culvert_result.q_weir;
-                        }
-                        if let Some(ref mut v) = sub_culvert_barrel_depths {
-                            v[c_idx] = culvert_result.barrel_depth;
-                        }
-                        if let Some(ref mut v) = sub_culvert_barrel_velocities {
-                            v[c_idx] = culvert_result.barrel_velocity;
-                        }
-                        if let Some(ref mut v) = sub_culvert_barrel_froude {
-                            v[c_idx] = culvert_result.barrel_froude;
-                        }
-
-                        sub_wsel[i] = if raw_units == UnitSystem::USCustomary {
-                            wsel_up_user * FT_TO_M
-                        } else {
-                            wsel_up_user
-                        };
-                    } else {
-                        let tw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                            sub_wsel[i + 1] / FT_TO_M
-                        } else {
-                            sub_wsel[i + 1]
-                        };
-
-                        let bed_z_down = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i + 1] / FT_TO_M
-                        } else {
-                            densified_z_mins[i + 1]
-                        };
-                        let bed_z_up = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i] / FT_TO_M
-                        } else {
-                            densified_z_mins[i]
-                        };
-
-                        let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
-                        let ds_area_user = if raw_units == UnitSystem::USCustomary {
-                            ds_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            ds_row.channel_area
-                        };
-                        let ds_velocity_user = if ds_area_user > 1e-9 {
-                            (q_local_user / ds_area_user).min(
-                                if raw_units == UnitSystem::Metric {
-                                    9.144
-                                } else {
-                                    30.0
-                                },
-                            )
-                        } else {
-                            0.0
-                        };
-
-                        let mut compound_params = Vec::new();
-                        for &c_idx in c_indices {
-                            let shape_type = inputs
-                                .culvert_shape_types
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let span = inputs
-                                .culvert_spans
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(4.0);
-                            let rise = inputs
-                                .culvert_rises
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(4.0);
-                            let roughness_n = inputs
-                                .culvert_roughness_ns
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.013);
-                            let culv_len = inputs
-                                .culvert_lengths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(100.0);
-                            let entrance_loss_coeff = inputs
-                                .culvert_entrance_loss_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.5);
-                            let exit_loss_coeff = inputs
-                                .culvert_exit_loss_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(1.0);
-                            let manning_n_bottom = inputs
-                                .culvert_roughness_n_bottoms
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(roughness_n);
-                            let depth_bottom_n = inputs
-                                .culvert_depth_bottom_ns
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let depth_blocked = inputs
-                                .culvert_depth_blockeds
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let inlet_type = inputs
-                                .culvert_inlet_types
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let crest_elev = inputs
-                                .culvert_crest_elevs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let chart_number = inputs
-                                .culvert_chart_numbers
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let scale_number = inputs
-                                .culvert_scale_numbers
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let weir_coeff = inputs
-                                .culvert_weir_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let weir_length = inputs
-                                .culvert_weir_lengths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let num_barrels = inputs
-                                .culvert_barrels
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(1)
-                                .max(1);
-                            let active_barrels = inputs
-                                .culvert_active_barrels
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let skew_deg = inputs
-                                .culvert_skew_angles
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let barrel_spans = inputs
-                                .culvert_barrel_spans
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let barrel_rises = inputs
-                                .culvert_barrel_rises
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-
-                            let z_down_user = inputs
-                                .culvert_z_downs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(bed_z_down);
-                            let z_up_user = inputs
-                                .culvert_z_ups
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(bed_z_up);
-
-                            let custom_shape_tbl_y = inputs
-                                .culvert_custom_shape_tbl_ys
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_area = inputs
-                                .culvert_custom_shape_tbl_areas
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_perimeter = inputs
-                                .culvert_custom_shape_tbl_perimeters
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_top_width = inputs
-                                .culvert_custom_shape_tbl_top_widths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_stations = inputs
-                                .culvert_roadway_stations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_elevations = inputs
-                                .culvert_roadway_elevations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-
-                            let tapered_type = inputs.culvert_tapered_types.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0);
-                            let tapered_face_span = inputs.culvert_tapered_face_spans.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_rise = inputs.culvert_tapered_face_rises.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_fall = inputs.culvert_tapered_falls.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0.0);
-                            let tapered_crest_weir_length = inputs.culvert_tapered_crest_weir_lengths.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_crest_weir_coeff = inputs.culvert_tapered_crest_weir_coeffs.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_chart_number = inputs.culvert_tapered_face_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_scale_number = inputs.culvert_tapered_face_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_throat_chart_number = inputs.culvert_tapered_throat_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_throat_scale_number = inputs.culvert_tapered_throat_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let mut p = crate::solvers::culvert::CulvertSolveParams {
-                                q: q_local_user,
-                                shape_type,
-                                inlet_type,
-                                span,
-                                rise,
-                                roughness_n,
-                                length: culv_len,
-                                entrance_loss_coeff,
-                                exit_loss_coeff,
-                                z_down: z_down_user,
-                                z_up: z_up_user,
-                                tw_wsel: tw_wsel_user,
-                                units: raw_units,
-                                manning_n_bottom,
-                                depth_bottom_n,
-                                depth_blocked,
-                                ds_velocity: ds_velocity_user,
-                                us_velocity: 0.0,
-                                crest_elev,
-                                weir_coeff,
-                                weir_length,
-                                num_barrels,
-                                active_barrels,
-                                skew_deg,
-                                barrel_spans,
-                                barrel_rises,
-                                custom_shape_tbl_y,
-                                custom_shape_tbl_area,
-                                custom_shape_tbl_perimeter,
-                                custom_shape_tbl_top_width,
-                                roadway_stations,
-                                roadway_elevations,
-                                chart_number,
-                                scale_number,
-                                tapered_type,
-                                tapered_face_span,
-                                tapered_face_rise,
-                                tapered_fall,
-                                tapered_crest_weir_length,
-                                tapered_crest_weir_coeff,
-                                tapered_face_chart_number,
-                                tapered_face_scale_number,
-                                tapered_throat_chart_number,
-                                tapered_throat_scale_number,
-                            };
-                            crate::solvers::culvert::normalize_culvert_params(&mut p);
-                            compound_params.push(p);
-                        }
-
-                        let table_up = &densified_tables[i];
-                        let mut low = tw_wsel_user;
-                        let mut high = tw_wsel_user
-                            + if raw_units == UnitSystem::USCustomary {
-                                200.0
-                            } else {
-                                60.0
-                            };
-
-                        for _ in 0..45 {
-                            let mid = 0.5 * (low + high);
-                            let wsel_up_metric = if raw_units == UnitSystem::USCustomary {
-                                mid * FT_TO_M
-                            } else {
-                                mid
-                            };
-                            let us_row = table_up.interpolate(wsel_up_metric);
-                            let us_area_user = if raw_units == UnitSystem::USCustomary {
-                                us_row.channel_area / (FT_TO_M * FT_TO_M)
-                            } else {
-                                us_row.channel_area
-                            };
-                            let us_velocity_user = if us_area_user > 1e-9 {
-                                q_local_user / us_area_user
-                            } else {
-                                0.0
-                            };
-
-                            let mut sum_q = 0.0;
-                            for p in &compound_params {
-                                let mut p_temp = p.clone();
-                                p_temp.us_velocity = us_velocity_user;
-                                let q_barrel =
-                                    crate::solvers::culvert::barrel_q_for_wsel(&p_temp, mid);
-                                let q_weir = if let Some(crest_elev) = p_temp.crest_elev {
-                                    let (crest_ft, cw_us, length_ft) = if p_temp.units
-                                        == UnitSystem::Metric
-                                    {
-                                        (
-                                            crest_elev / FT_TO_M,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff / CFS_TO_CMS * FT_TO_M.powf(2.5)
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length / FT_TO_M
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                ) / FT_TO_M
-                                            },
-                                        )
-                                    } else {
-                                        (
-                                            crest_elev,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                )
-                                            },
-                                        )
-                                    };
-                                    let hw_ft = if p_temp.units == UnitSystem::Metric {
-                                        mid / FT_TO_M
-                                    } else {
-                                        mid
-                                    };
-                                    let tw_ft = if p_temp.units == UnitSystem::Metric {
-                                        p_temp.tw_wsel / FT_TO_M
-                                    } else {
-                                        p_temp.tw_wsel
-                                    };
-                                    let q_weir_cfs = crate::solvers::culvert::weir_flow_us(
-                                        cw_us, length_ft, hw_ft, crest_ft, tw_ft,
-                                    );
-                                    if p_temp.units == UnitSystem::Metric {
-                                        q_weir_cfs * CFS_TO_CMS
-                                    } else {
-                                        q_weir_cfs
-                                    }
-                                } else {
-                                    0.0
-                                };
-                                sum_q += q_barrel + q_weir;
-                            }
-
-                            if sum_q < q_local_user {
-                                low = mid;
-                            } else {
-                                high = mid;
-                            }
-                        }
-
-                        let solved_hw = 0.5 * (low + high);
-                        let wsel_up_metric = if raw_units == UnitSystem::USCustomary {
-                            solved_hw * FT_TO_M
-                        } else {
-                            solved_hw
-                        };
-                        let us_row = table_up.interpolate(wsel_up_metric);
-                        let us_area_user = if raw_units == UnitSystem::USCustomary {
-                            us_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            us_row.channel_area
-                        };
-                        let us_velocity_user = if us_area_user > 1e-9 {
-                            q_local_user / us_area_user
-                        } else {
-                            0.0
-                        };
-
-                        for (idx_in_indices, &c_idx) in c_indices.iter().enumerate() {
-                            let p = &compound_params[idx_in_indices];
-                            let mut p_temp = p.clone();
-                            p_temp.us_velocity = us_velocity_user;
-                            let q_barrel =
-                                crate::solvers::culvert::barrel_q_for_wsel(&p_temp, solved_hw);
-                            let q_weir = if let Some(crest_elev) = p_temp.crest_elev {
-                                let (crest_ft, cw_us, length_ft) =
-                                    if p_temp.units == UnitSystem::Metric {
-                                        (
-                                            crest_elev / FT_TO_M,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff / CFS_TO_CMS * FT_TO_M.powf(2.5)
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length / FT_TO_M
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                ) / FT_TO_M
-                                            },
-                                        )
-                                    } else {
-                                        (
-                                            crest_elev,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                )
-                                            },
-                                        )
-                                    };
-                                let hw_ft = if p_temp.units == UnitSystem::Metric {
-                                    solved_hw / FT_TO_M
-                                } else {
-                                    solved_hw
-                                };
-                                let tw_ft = if p_temp.units == UnitSystem::Metric {
-                                    p_temp.tw_wsel / FT_TO_M
-                                } else {
-                                    p_temp.tw_wsel
-                                };
-                                let q_weir_cfs = crate::solvers::culvert::weir_flow_us(
-                                    cw_us, length_ft, hw_ft, crest_ft, tw_ft,
-                                );
-                                if p_temp.units == UnitSystem::Metric {
-                                    q_weir_cfs * CFS_TO_CMS
-                                } else {
-                                    q_weir_cfs
-                                }
-                            } else {
-                                0.0
-                            };
-                            p_temp.q = (q_barrel + q_weir).max(1e-9);
-
-                            let culvert_result = crate::solvers::culvert::solve_culvert(&p_temp);
-
-                            if let Some(ref mut controls) = sub_culvert_control_types {
-                                controls[c_idx] = culvert_result.control_type.clone();
-                            }
-                            if let Some(ref mut v) = sub_culvert_wsel_inlet {
-                                v[c_idx] = culvert_result.wsel_inlet;
-                            }
-                            if let Some(ref mut v) = sub_culvert_wsel_outlet {
-                                v[c_idx] = culvert_result.wsel_outlet;
-                            }
-                            if let Some(ref mut v) = sub_culvert_q_barrels {
-                                v[c_idx] = culvert_result.q_barrel;
-                            }
-                            if let Some(ref mut v) = sub_culvert_q_weirs {
-                                v[c_idx] = culvert_result.q_weir;
-                            }
-                            if let Some(ref mut v) = sub_culvert_barrel_depths {
-                                v[c_idx] = culvert_result.barrel_depth;
-                            }
-                            if let Some(ref mut v) = sub_culvert_barrel_velocities {
-                                v[c_idx] = culvert_result.barrel_velocity;
-                            }
-                            if let Some(ref mut v) = sub_culvert_barrel_froude {
-                                v[c_idx] = culvert_result.barrel_froude;
-                            }
-                        }
-
-                        sub_wsel[i] = if raw_units == UnitSystem::USCustomary {
-                            solved_hw * FT_TO_M
-                        } else {
-                            solved_hw
-                        };
+                    let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i + 1]);
+                    sub_wsel[i] = level;
+                    for (&c_idx, result) in c_indices.iter().zip(results) {
+                        sub_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
-                    let crest_user = inputs
-                        .inline_structure_crest_elevs
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let coeff_user = inputs
-                        .inline_structure_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let length_user = inputs
-                        .inline_structure_weir_lengths
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-
-
-                    let (mut crest_ft, cw_us, length_ft) = if raw_units == UnitSystem::Metric {
-                        (
-                            crest_user / FT_TO_M,
-                            coeff_user / CFS_TO_CMS * FT_TO_M.powf(2.5),
-                            length_user / FT_TO_M,
-                        )
-                    } else {
-                        (crest_user, coeff_user, length_user)
-                    };
-
-                    let length_ft = if length_ft < 1e-9 { 10.0 } else { length_ft };
-
-                    let roadway_stations_ft: Option<Vec<f64>> = inputs
-                        .inline_structure_roadway_stations
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .map(|v| {
-                            if raw_units == UnitSystem::Metric {
-                                v.iter().map(|&x| x / FT_TO_M).collect()
-                            } else {
-                                v.clone()
-                            }
-                        });
-                    let roadway_elevations_ft: Option<Vec<f64>> = inputs
-                        .inline_structure_roadway_elevations
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .map(|v| {
-                            if raw_units == UnitSystem::Metric {
-                                v.iter().map(|&y| y / FT_TO_M).collect()
-                            } else {
-                                v.clone()
-                            }
-                        });
-
-                    if let Some(ref elevs_ft) = roadway_elevations_ft {
-                        if !elevs_ft.is_empty() {
-                            crest_ft = elevs_ft.iter().copied().fold(f64::INFINITY, f64::min);
-                        }
-                    }
-
-                    let q_target_cfs = if raw_units == UnitSystem::Metric {
-                        q_local_user / CFS_TO_CMS
-                    } else {
-                        q_local_user
-                    };
-
-                    let tw_ft = sub_wsel[i + 1] / FT_TO_M;
-
-                    let mut low = crest_ft.max(tw_ft);
-                    let mut high = low + 200.0;
-                    for _ in 0..45 {
-                        let mid = 0.5 * (low + high);
-                        let q_weir = if let (Some(ref sts), Some(ref els)) =
-                            (&roadway_stations_ft, &roadway_elevations_ft)
-                        {
-                            crate::solvers::culvert::roadway_profile_weir_flow(
-                                cw_us, mid, tw_ft, sts, els, 0.0,
-                            )
-                        } else {
-                            crate::solvers::culvert::weir_flow_us(
-                                cw_us, length_ft, mid, crest_ft, tw_ft,
-                            )
-                        };
-                        if q_weir < q_target_cfs {
-                            low = mid;
-                        } else {
-                            high = mid;
-                        }
-                    }
-                    let solved_hw_ft = 0.5 * (low + high);
-                    let solved_hw_user = if raw_units == UnitSystem::Metric {
-                        solved_hw_ft * FT_TO_M
-                    } else {
-                        solved_hw_ft
-                    };
-
-                    if let Some(ref mut v) = sub_inline_structure_wsel_inlet {
-                        v[is_idx] = solved_hw_user;
-                    }
-                    if let Some(ref mut v) = sub_inline_structure_wsel_outlet {
-                        v[is_idx] = if raw_units == UnitSystem::Metric {
-                            tw_ft * FT_TO_M
-                        } else {
-                            tw_ft
-                        };
-                    }
-                    if let Some(ref mut v) = sub_inline_structure_q_weirs {
-                        v[is_idx] = q_local_user;
-                    }
-
-                    sub_wsel[i] = if raw_units == UnitSystem::USCustomary {
-                        solved_hw_user * FT_TO_M
-                    } else {
-                        solved_hw_user
-                    };
+                    let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i + 1], raw_units);
+                    sub_wsel[i] = level;
+                    sub_weirs[is_idx] = Some(result);
                 } else {
                     sub_wsel[i] = solve_step_varying_flow(
                         &densified_tables[i + 1],
@@ -2859,6 +2396,10 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         // We seed A_us from the downstream area as a first approximation
                         // (iterate once to improve), which is conservative but smooth.
                         let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
+                        // Nothing conveys downstream, so there is no slope to extend.
+                        if ds_row.conveyance < 1e-6 {
+                            return critical_wsels[i];
+                        }
                         let ds_area = ds_row.area.max(1e-6);
                         let q_ds = densified_q[i + 1].abs();
                         let hv_ds = (q_ds * q_ds) / (2.0 * G_METRIC * ds_area * ds_area);
@@ -2896,7 +2437,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 let length = densified_stations[i] - densified_stations[i + 1];
                 let bridge_idx = bridge_at_interval.get(&i).copied();
 
-                if let Some(b_idx) = bridge_idx {
+                if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                    let result = solve_four_sections(i, b_idx, sub_wsel[i], true);
+                    sub_wsel[i + 1] = result.wsel;
+                    sub_bridge_results[b_idx] = Some(result);
+                } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
                         .bridge_low_chords
                         .as_ref()
@@ -2988,6 +2533,16 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     } else {
                         coupled.wsel_down
                     };
+                } else if let Some(c_indices) = culvert_at_interval.get(&i) {
+                    let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i]);
+                    sub_wsel[i + 1] = level;
+                    for (&c_idx, result) in c_indices.iter().zip(results) {
+                        sub_culverts[c_idx] = Some(result);
+                    }
+                } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
+                    let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i], raw_units);
+                    sub_wsel[i + 1] = level;
+                    sub_weirs[is_idx] = Some(result);
                 } else {
                     sub_wsel[i + 1] = solve_step_varying_flow(
                         &densified_tables[i],
@@ -3017,6 +2572,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
     // SWEEP 2: SUPERCRITICAL (Upstream to Downstream for Q>0; Downstream to Upstream for Q<0)
     let mut super_wsel = vec![0.0; dm];
+    let sub_unbalanced_nodes = std::mem::take(&mut unbalanced_nodes);
     if regime == 1 || regime == 2 {
         if !flow_reverses {
             super_wsel[0] = us_wsel_metric;
@@ -3034,799 +2590,23 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 let culvert_indices = culvert_at_interval.get(&i);
 
                 if let Some(c_indices) = culvert_indices {
-                    if c_indices.len() == 1 {
-                        let c_idx = c_indices[0];
-                        let shape_type = inputs
-                            .culvert_shape_types
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let span = inputs
-                            .culvert_spans
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(4.0);
-                        let rise = inputs
-                            .culvert_rises
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(4.0);
-                        let roughness_n = inputs
-                            .culvert_roughness_ns
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.013);
-                        let culv_len = inputs
-                            .culvert_lengths
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(100.0);
-                        let entrance_loss_coeff = inputs
-                            .culvert_entrance_loss_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.5);
-                        let exit_loss_coeff = inputs
-                            .culvert_exit_loss_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(1.0);
-                        let manning_n_bottom = inputs
-                            .culvert_roughness_n_bottoms
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(roughness_n);
-                        let depth_bottom_n = inputs
-                            .culvert_depth_bottom_ns
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let depth_blocked = inputs
-                            .culvert_depth_blockeds
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let inlet_type = inputs
-                            .culvert_inlet_types
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let crest_elev = inputs
-                            .culvert_crest_elevs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let chart_number = inputs
-                            .culvert_chart_numbers
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let scale_number = inputs
-                            .culvert_scale_numbers
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied();
-                        let weir_coeff = inputs
-                            .culvert_weir_coeffs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let weir_length = inputs
-                            .culvert_weir_lengths
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let num_barrels = inputs
-                            .culvert_barrels
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1);
-                        let active_barrels = inputs
-                            .culvert_active_barrels
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0);
-                        let skew_deg = inputs
-                            .culvert_skew_angles
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(0.0);
-                        let barrel_spans = inputs
-                            .culvert_barrel_spans
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .cloned();
-                        let barrel_rises = inputs
-                            .culvert_barrel_rises
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .cloned();
-
-                        let tapered_type = inputs.culvert_tapered_types.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0);
-                        let tapered_face_span = inputs.culvert_tapered_face_spans.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_rise = inputs.culvert_tapered_face_rises.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_fall = inputs.culvert_tapered_falls.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0.0);
-                        let tapered_crest_weir_length = inputs.culvert_tapered_crest_weir_lengths.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_crest_weir_coeff = inputs.culvert_tapered_crest_weir_coeffs.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_chart_number = inputs.culvert_tapered_face_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_face_scale_number = inputs.culvert_tapered_face_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_throat_chart_number = inputs.culvert_tapered_throat_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                        let tapered_throat_scale_number = inputs.culvert_tapered_throat_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-
-                        let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                            super_wsel[i] / FT_TO_M
-                        } else {
-                            super_wsel[i]
-                        };
-                        let bed_z_down = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i + 1] / FT_TO_M
-                        } else {
-                            densified_z_mins[i + 1]
-                        };
-                        let bed_z_up = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i] / FT_TO_M
-                        } else {
-                            densified_z_mins[i]
-                        };
-                        let z_down_user = inputs
-                            .culvert_z_downs
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(bed_z_down);
-                        let z_up_user = inputs
-                            .culvert_z_ups
-                            .as_ref()
-                            .and_then(|v| v.get(c_idx))
-                            .copied()
-                            .unwrap_or(bed_z_up);
-
-                        let table_up = &densified_tables[i];
-                        let table_down = &densified_tables[i + 1];
-                        let us_row = table_up.interpolate(super_wsel[i]);
-                        let us_area_user = if raw_units == UnitSystem::USCustomary {
-                            us_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            us_row.channel_area
-                        };
-                        let us_velocity_user = q_local_user / us_area_user.max(1e-9);
-                        let mut tw_wsel_user = hw_wsel_user;
-                        let mut final_result = None;
-                        for _ in 0..3 {
-                            let tw_metric = if raw_units == UnitSystem::USCustomary {
-                                tw_wsel_user * FT_TO_M
-                            } else {
-                                tw_wsel_user
-                            };
-                            let ds_row = table_down.interpolate(tw_metric);
-                            let ds_area_user = if raw_units == UnitSystem::USCustomary {
-                                ds_row.channel_area / (FT_TO_M * FT_TO_M)
-                            } else {
-                                ds_row.channel_area
-                            };
-                            let ds_velocity_user = (q_local_user / ds_area_user.max(1e-9)).min(
-                                if raw_units == UnitSystem::Metric {
-                                    9.144
-                                } else {
-                                    30.0
-                                },
-                            );
-
-                            let custom_shape_tbl_y = inputs
-                                .culvert_custom_shape_tbl_ys
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_area = inputs
-                                .culvert_custom_shape_tbl_areas
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_perimeter = inputs
-                                .culvert_custom_shape_tbl_perimeters
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_top_width = inputs
-                                .culvert_custom_shape_tbl_top_widths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_stations = inputs
-                                .culvert_roadway_stations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_elevations = inputs
-                                .culvert_roadway_elevations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-
-                            let culvert_params = crate::solvers::culvert::CulvertSolveParams {
-                                q: q_local_user,
-                                shape_type,
-                                inlet_type,
-                                span,
-                                rise,
-                                roughness_n,
-                                length: culv_len,
-                                entrance_loss_coeff,
-                                exit_loss_coeff,
-                                z_down: z_down_user,
-                                z_up: z_up_user,
-                                tw_wsel: tw_wsel_user,
-                                units: raw_units,
-                                manning_n_bottom,
-                                depth_bottom_n,
-                                depth_blocked,
-                                ds_velocity: ds_velocity_user,
-                                us_velocity: us_velocity_user,
-                                crest_elev,
-                                weir_coeff,
-                                weir_length,
-                                num_barrels,
-                                active_barrels,
-                                skew_deg,
-                                barrel_spans: barrel_spans.clone(),
-                                barrel_rises: barrel_rises.clone(),
-                                custom_shape_tbl_y,
-                                custom_shape_tbl_area,
-                                custom_shape_tbl_perimeter,
-                                custom_shape_tbl_top_width,
-                                roadway_stations,
-                                roadway_elevations,
-                                chart_number,
-                                scale_number,
-                                tapered_type,
-                                tapered_face_span,
-                                tapered_face_rise,
-                                tapered_fall,
-                                tapered_crest_weir_length,
-                                tapered_crest_weir_coeff,
-                                tapered_face_chart_number,
-                                tapered_face_scale_number,
-                                tapered_throat_chart_number,
-                                tapered_throat_scale_number,
-                            };
-                            let (tw_new, res) =
-                                crate::solvers::culvert::solve_culvert_from_headwater(
-                                    &culvert_params,
-                                    hw_wsel_user,
-                                );
-                            tw_wsel_user = tw_new;
-                            final_result = Some(res);
-                        }
-
-                        if let Some(culvert_result) = final_result {
-                            if let Some(ref mut controls) = super_culvert_control_types {
-                                controls[c_idx] = culvert_result.control_type.clone();
-                            }
-                            if let Some(ref mut v) = super_culvert_wsel_inlet {
-                                v[c_idx] = culvert_result.wsel_inlet;
-                            }
-                            if let Some(ref mut v) = super_culvert_wsel_outlet {
-                                v[c_idx] = culvert_result.wsel_outlet;
-                            }
-                            if let Some(ref mut v) = super_culvert_q_barrels {
-                                v[c_idx] = culvert_result.q_barrel;
-                            }
-                            if let Some(ref mut v) = super_culvert_q_weirs {
-                                v[c_idx] = culvert_result.q_weir;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_depths {
-                                v[c_idx] = culvert_result.barrel_depth;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_velocities {
-                                v[c_idx] = culvert_result.barrel_velocity;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_froude {
-                                v[c_idx] = culvert_result.barrel_froude;
-                            }
-                        }
-
-                        super_wsel[i + 1] = if raw_units == UnitSystem::USCustomary {
-                            tw_wsel_user * FT_TO_M
-                        } else {
-                            tw_wsel_user
-                        };
-                    } else {
-                        let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                            super_wsel[i] / FT_TO_M
-                        } else {
-                            super_wsel[i]
-                        };
-                        let bed_z_down = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i + 1] / FT_TO_M
-                        } else {
-                            densified_z_mins[i + 1]
-                        };
-                        let bed_z_up = if raw_units == UnitSystem::USCustomary {
-                            densified_z_mins[i] / FT_TO_M
-                        } else {
-                            densified_z_mins[i]
-                        };
-
-                        let table_up = &densified_tables[i];
-                        let table_down = &densified_tables[i + 1];
-                        let us_row = table_up.interpolate(super_wsel[i]);
-                        let us_area_user = if raw_units == UnitSystem::USCustomary {
-                            us_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            us_row.channel_area
-                        };
-                        let us_velocity_user = q_local_user / us_area_user.max(1e-9);
-
-                        let mut compound_params = Vec::new();
-                        for &c_idx in c_indices {
-                            let shape_type = inputs
-                                .culvert_shape_types
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let span = inputs
-                                .culvert_spans
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(4.0);
-                            let rise = inputs
-                                .culvert_rises
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(4.0);
-                            let roughness_n = inputs
-                                .culvert_roughness_ns
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.013);
-                            let culv_len = inputs
-                                .culvert_lengths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(100.0);
-                            let entrance_loss_coeff = inputs
-                                .culvert_entrance_loss_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.5);
-                            let exit_loss_coeff = inputs
-                                .culvert_exit_loss_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(1.0);
-                            let manning_n_bottom = inputs
-                                .culvert_roughness_n_bottoms
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(roughness_n);
-                            let depth_bottom_n = inputs
-                                .culvert_depth_bottom_ns
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let depth_blocked = inputs
-                                .culvert_depth_blockeds
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let inlet_type = inputs
-                                .culvert_inlet_types
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let crest_elev = inputs
-                                .culvert_crest_elevs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let chart_number = inputs
-                                .culvert_chart_numbers
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let scale_number = inputs
-                                .culvert_scale_numbers
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied();
-                            let weir_coeff = inputs
-                                .culvert_weir_coeffs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let weir_length = inputs
-                                .culvert_weir_lengths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let num_barrels = inputs
-                                .culvert_barrels
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(1)
-                                .max(1);
-                            let active_barrels = inputs
-                                .culvert_active_barrels
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0);
-                            let skew_deg = inputs
-                                .culvert_skew_angles
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(0.0);
-                            let barrel_spans = inputs
-                                .culvert_barrel_spans
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let barrel_rises = inputs
-                                .culvert_barrel_rises
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-
-                            let tapered_type = inputs.culvert_tapered_types.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0);
-                            let tapered_face_span = inputs.culvert_tapered_face_spans.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_rise = inputs.culvert_tapered_face_rises.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_fall = inputs.culvert_tapered_falls.as_ref().and_then(|v| v.get(c_idx)).copied().unwrap_or(0.0);
-                            let tapered_crest_weir_length = inputs.culvert_tapered_crest_weir_lengths.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_crest_weir_coeff = inputs.culvert_tapered_crest_weir_coeffs.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_chart_number = inputs.culvert_tapered_face_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_face_scale_number = inputs.culvert_tapered_face_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_throat_chart_number = inputs.culvert_tapered_throat_chart_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let tapered_throat_scale_number = inputs.culvert_tapered_throat_scale_numbers.as_ref().and_then(|v| v.get(c_idx)).copied();
-                            let z_down_user = inputs
-                                .culvert_z_downs
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(bed_z_down);
-                            let z_up_user = inputs
-                                .culvert_z_ups
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .copied()
-                                .unwrap_or(bed_z_up);
-
-                            let custom_shape_tbl_y = inputs
-                                .culvert_custom_shape_tbl_ys
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_area = inputs
-                                .culvert_custom_shape_tbl_areas
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_perimeter = inputs
-                                .culvert_custom_shape_tbl_perimeters
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let custom_shape_tbl_top_width = inputs
-                                .culvert_custom_shape_tbl_top_widths
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_stations = inputs
-                                .culvert_roadway_stations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-                            let roadway_elevations = inputs
-                                .culvert_roadway_elevations
-                                .as_ref()
-                                .and_then(|v| v.get(c_idx))
-                                .cloned();
-
-                            let mut p = crate::solvers::culvert::CulvertSolveParams {
-                                q: q_local_user,
-                                shape_type,
-                                inlet_type,
-                                span,
-                                rise,
-                                roughness_n,
-                                length: culv_len,
-                                entrance_loss_coeff,
-                                exit_loss_coeff,
-                                z_down: z_down_user,
-                                z_up: z_up_user,
-                                tw_wsel: 0.0,
-                                units: raw_units,
-                                manning_n_bottom,
-                                depth_bottom_n,
-                                depth_blocked,
-                                ds_velocity: 0.0,
-                                us_velocity: us_velocity_user,
-                                crest_elev,
-                                weir_coeff,
-                                weir_length,
-                                num_barrels,
-                                active_barrels,
-                                skew_deg,
-                                barrel_spans,
-                                barrel_rises,
-                                custom_shape_tbl_y,
-                                custom_shape_tbl_area,
-                                custom_shape_tbl_perimeter,
-                                custom_shape_tbl_top_width,
-                                roadway_stations,
-                                roadway_elevations,
-                                chart_number,
-                                scale_number,
-                                tapered_type,
-                                tapered_face_span,
-                                tapered_face_rise,
-                                tapered_fall,
-                                tapered_crest_weir_length,
-                                tapered_crest_weir_coeff,
-                                tapered_face_chart_number,
-                                tapered_face_scale_number,
-                                tapered_throat_chart_number,
-                                tapered_throat_scale_number,
-                            };
-                            crate::solvers::culvert::normalize_culvert_params(&mut p);
-                            compound_params.push(p);
-                        }
-
-                        let mut low = bed_z_down;
-                        let mut high = hw_wsel_user;
-                        for _ in 0..45 {
-                            let mid = 0.5 * (low + high);
-                            let ds_metric = if raw_units == UnitSystem::USCustomary {
-                                mid * FT_TO_M
-                            } else {
-                                mid
-                            };
-                            let ds_row = table_down.interpolate(ds_metric);
-                            let ds_area = if raw_units == UnitSystem::USCustomary {
-                                ds_row.channel_area / (FT_TO_M * FT_TO_M)
-                            } else {
-                                ds_row.channel_area
-                            };
-                            let ds_velocity_user = if ds_area > 1e-9 {
-                                (q_local_user / ds_area).min(
-                                    if raw_units == UnitSystem::Metric {
-                                        9.144
-                                    } else {
-                                        30.0
-                                    },
-                                )
-                            } else {
-                                0.0
-                            };
-
-                            let mut sum_q = 0.0;
-                            for p in &compound_params {
-                                let mut p_temp = p.clone();
-                                p_temp.tw_wsel = mid;
-                                p_temp.ds_velocity = ds_velocity_user;
-                                let q_barrel = crate::solvers::culvert::barrel_q_for_wsel(
-                                    &p_temp,
-                                    hw_wsel_user,
-                                );
-                                let q_weir = if let Some(crest_elev) = p_temp.crest_elev {
-                                    let (crest_ft, cw_us, length_ft) = if p_temp.units
-                                        == UnitSystem::Metric
-                                    {
-                                        (
-                                            crest_elev / FT_TO_M,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff / CFS_TO_CMS * FT_TO_M.powf(2.5)
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length / FT_TO_M
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                ) / FT_TO_M
-                                            },
-                                        )
-                                    } else {
-                                        (
-                                            crest_elev,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                )
-                                            },
-                                        )
-                                    };
-                                    let hw_ft = if p_temp.units == UnitSystem::Metric {
-                                        hw_wsel_user / FT_TO_M
-                                    } else {
-                                        hw_wsel_user
-                                    };
-                                    let tw_ft = if p_temp.units == UnitSystem::Metric {
-                                        mid / FT_TO_M
-                                    } else {
-                                        mid
-                                    };
-                                    let q_weir_cfs = crate::solvers::culvert::weir_flow_us(
-                                        cw_us, length_ft, hw_ft, crest_ft, tw_ft,
-                                    );
-                                    if p_temp.units == UnitSystem::Metric {
-                                        q_weir_cfs * CFS_TO_CMS
-                                    } else {
-                                        q_weir_cfs
-                                    }
-                                } else {
-                                    0.0
-                                };
-                                sum_q += q_barrel + q_weir;
-                            }
-
-                            if sum_q > q_local_user {
-                                low = mid;
-                            } else {
-                                high = mid;
-                            }
-                        }
-
-                        let solved_tw = 0.5 * (low + high);
-                        let ds_metric = if raw_units == UnitSystem::USCustomary {
-                            solved_tw * FT_TO_M
-                        } else {
-                            solved_tw
-                        };
-                        let ds_row = table_down.interpolate(ds_metric);
-                        let ds_area = if raw_units == UnitSystem::USCustomary {
-                            ds_row.channel_area / (FT_TO_M * FT_TO_M)
-                        } else {
-                            ds_row.channel_area
-                        };
-                        let ds_velocity_user = if ds_area > 1e-9 {
-                            (q_local_user / ds_area).min(if raw_units == UnitSystem::Metric {
-                                9.144
-                            } else {
-                                30.0
-                            })
-                        } else {
-                            0.0
-                        };
-
-                        for (idx_in_indices, &c_idx) in c_indices.iter().enumerate() {
-                            let p = &compound_params[idx_in_indices];
-                            let mut p_temp = p.clone();
-                            p_temp.tw_wsel = solved_tw;
-                            p_temp.ds_velocity = ds_velocity_user;
-                            let q_barrel =
-                                crate::solvers::culvert::barrel_q_for_wsel(&p_temp, hw_wsel_user);
-                            let q_weir = if let Some(crest_elev) = p_temp.crest_elev {
-                                let (crest_ft, cw_us, length_ft) =
-                                    if p_temp.units == UnitSystem::Metric {
-                                        (
-                                            crest_elev / FT_TO_M,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff / CFS_TO_CMS * FT_TO_M.powf(2.5)
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length / FT_TO_M
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                ) / FT_TO_M
-                                            },
-                                        )
-                                    } else {
-                                        (
-                                            crest_elev,
-                                            if p_temp.weir_coeff > 0.0 {
-                                                p_temp.weir_coeff
-                                            } else {
-                                                2.6
-                                            },
-                                            if p_temp.weir_length > 0.0 {
-                                                p_temp.weir_length
-                                            } else {
-                                                crate::solvers::culvert::default_weir_length_user(
-                                                    &p_temp,
-                                                )
-                                            },
-                                        )
-                                    };
-                                let hw_ft = if p_temp.units == UnitSystem::Metric {
-                                    hw_wsel_user / FT_TO_M
-                                } else {
-                                    hw_wsel_user
-                                };
-                                let tw_ft = if p_temp.units == UnitSystem::Metric {
-                                    solved_tw / FT_TO_M
-                                } else {
-                                    solved_tw
-                                };
-                                let q_weir_cfs = crate::solvers::culvert::weir_flow_us(
-                                    cw_us, length_ft, hw_ft, crest_ft, tw_ft,
-                                );
-                                if p_temp.units == UnitSystem::Metric {
-                                    q_weir_cfs * CFS_TO_CMS
-                                } else {
-                                    q_weir_cfs
-                                }
-                            } else {
-                                0.0
-                            };
-                            p_temp.q = (q_barrel + q_weir).max(1e-9);
-
-                            let culvert_result = crate::solvers::culvert::solve_culvert(&p_temp);
-
-                            if let Some(ref mut controls) = super_culvert_control_types {
-                                controls[c_idx] = culvert_result.control_type.clone();
-                            }
-                            if let Some(ref mut v) = super_culvert_wsel_inlet {
-                                v[c_idx] = culvert_result.wsel_inlet;
-                            }
-                            if let Some(ref mut v) = super_culvert_wsel_outlet {
-                                v[c_idx] = culvert_result.wsel_outlet;
-                            }
-                            if let Some(ref mut v) = super_culvert_q_barrels {
-                                v[c_idx] = culvert_result.q_barrel;
-                            }
-                            if let Some(ref mut v) = super_culvert_q_weirs {
-                                v[c_idx] = culvert_result.q_weir;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_depths {
-                                v[c_idx] = culvert_result.barrel_depth;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_velocities {
-                                v[c_idx] = culvert_result.barrel_velocity;
-                            }
-                            if let Some(ref mut v) = super_culvert_barrel_froude {
-                                v[c_idx] = culvert_result.barrel_froude;
-                            }
-                        }
-
-                        super_wsel[i + 1] = if raw_units == UnitSystem::USCustomary {
-                            solved_tw * FT_TO_M
-                        } else {
-                            solved_tw
-                        };
+                    let (level, results) = culverts(i, c_indices).solve_outlet(super_wsel[i]);
+                    super_wsel[i + 1] = level;
+                    for (&c_idx, result) in c_indices.iter().zip(results) {
+                        super_culverts[c_idx] = Some(result);
                     }
+                } else if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                    // A hydraulic jump above the bridge leaves the higher, slower level at its face.
+                    let force = |w: f64| {
+                        specific_force_at_elevation(
+                            &densified_tables[i], densified_xs[i].as_ref(), w, q_local.abs(), None, None,
+                        )
+                    };
+                    let jumps = regime == 2 && force(sub_wsel[i]) >= force(super_wsel[i]);
+                    let head = if jumps { sub_wsel[i] } else { super_wsel[i] };
+                    let result = solve_four_sections(i, b_idx, head, false);
+                    super_wsel[i + 1] = result.wsel;
+                    super_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
                         .bridge_low_chords
@@ -3917,142 +2697,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         Some(&face_geo.sections),
                     );
 
-                    super_wsel[i + 1] = if raw_units == UnitSystem::USCustomary {
-                        tw_wsel_user * FT_TO_M
-                    } else {
-                        tw_wsel_user
-                    };
+                    super_wsel[i + 1] = below_bridge(i, i + 1, super_wsel[i], tw_wsel_user);
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
-                    let crest_user = inputs
-                        .inline_structure_crest_elevs
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let coeff_user = inputs
-                        .inline_structure_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let length_user = inputs
-                        .inline_structure_weir_lengths
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-
-                    let hw_ft = super_wsel[i] / FT_TO_M;
-
-                    let (mut crest_ft, cw_us, length_ft) = if raw_units == UnitSystem::Metric {
-                        (
-                            crest_user / FT_TO_M,
-                            coeff_user / CFS_TO_CMS * FT_TO_M.powf(2.5),
-                            length_user / FT_TO_M,
-                        )
-                    } else {
-                        (crest_user, coeff_user, length_user)
-                    };
-
-                    let length_ft = if length_ft < 1e-9 { 10.0 } else { length_ft };
-
-                    let roadway_stations_ft: Option<Vec<f64>> = inputs
-                        .inline_structure_roadway_stations
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .map(|v| {
-                            if raw_units == UnitSystem::Metric {
-                                v.iter().map(|&x| x / FT_TO_M).collect()
-                            } else {
-                                v.clone()
-                            }
-                        });
-                    let roadway_elevations_ft: Option<Vec<f64>> = inputs
-                        .inline_structure_roadway_elevations
-                        .as_ref()
-                        .and_then(|v| v.get(is_idx))
-                        .map(|v| {
-                            if raw_units == UnitSystem::Metric {
-                                v.iter().map(|&y| y / FT_TO_M).collect()
-                            } else {
-                                v.clone()
-                            }
-                        });
-
-                    if let Some(ref elevs_ft) = roadway_elevations_ft {
-                        if !elevs_ft.is_empty() {
-                            crest_ft = elevs_ft.iter().copied().fold(f64::INFINITY, f64::min);
-                        }
-                    }
-
-                    let q_target_cfs = if raw_units == UnitSystem::Metric {
-                        q_local_user / CFS_TO_CMS
-                    } else {
-                        q_local_user
-                    };
-
-                    let bed_z_down = if raw_units == UnitSystem::USCustomary {
-                        densified_z_mins[i + 1] / FT_TO_M
-                    } else {
-                        densified_z_mins[i + 1]
-                    };
-                    let bed_z_down_ft = if raw_units == UnitSystem::Metric {
-                        bed_z_down / FT_TO_M
-                    } else {
-                        bed_z_down
-                    };
-
-                    let mut low = bed_z_down_ft;
-                    let mut high = hw_ft;
-                    for _ in 0..45 {
-                        let mid = 0.5 * (low + high);
-                        let q_weir = if let (Some(ref sts), Some(ref els)) =
-                            (&roadway_stations_ft, &roadway_elevations_ft)
-                        {
-                            crate::solvers::culvert::roadway_profile_weir_flow(
-                                cw_us, hw_ft, mid, sts, els, 0.0,
-                            )
-                        } else {
-                            crate::solvers::culvert::weir_flow_us(
-                                cw_us, length_ft, hw_ft, crest_ft, mid,
-                            )
-                        };
-                        if q_weir > q_target_cfs {
-                            low = mid;
-                        } else {
-                            high = mid;
-                        }
-                    }
-                    let solved_tw_ft = 0.5 * (low + high);
-                    let solved_tw_user = if raw_units == UnitSystem::Metric {
-                        solved_tw_ft * FT_TO_M
-                    } else {
-                        solved_tw_ft
-                    };
-
-                    if let Some(ref mut v) = super_inline_structure_wsel_inlet {
-                        v[is_idx] = if raw_units == UnitSystem::Metric {
-                            hw_ft * FT_TO_M
-                        } else {
-                            hw_ft
-                        };
-                    }
-                    if let Some(ref mut v) = super_inline_structure_wsel_outlet {
-                        v[is_idx] = solved_tw_user;
-                    }
-                    if let Some(ref mut v) = super_inline_structure_q_weirs {
-                        v[is_idx] = q_local_user;
-                    }
-
-                    super_wsel[i + 1] = if raw_units == UnitSystem::USCustomary {
-                        solved_tw_user * FT_TO_M
-                    } else {
-                        solved_tw_user
-                    };
+                    let (level, result) = weir(i, is_idx).solve_outlet(super_wsel[i], raw_units);
+                    super_wsel[i + 1] = level;
+                    super_weirs[is_idx] = Some(result);
                 } else {
                     super_wsel[i + 1] = solve_step_varying_flow(
                         &densified_tables[i],
@@ -4091,7 +2740,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 let length = densified_stations[i] - densified_stations[i + 1];
                 let bridge_idx = bridge_at_interval.get(&i).copied();
 
-                if let Some(b_idx) = bridge_idx {
+                if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                    let result = solve_four_sections(i, b_idx, super_wsel[i + 1], false);
+                    super_wsel[i] = result.wsel;
+                    super_bridge_results[b_idx] = Some(result);
+                } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
                         .bridge_low_chords
                         .as_ref()
@@ -4178,11 +2831,17 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         deck_ref,
                         Some(&face_geo.sections),
                     );
-                    super_wsel[i] = if raw_units == UnitSystem::USCustomary {
-                        tw_wsel_user * FT_TO_M
-                    } else {
-                        tw_wsel_user
-                    };
+                    super_wsel[i] = below_bridge(i + 1, i, super_wsel[i + 1], tw_wsel_user);
+                } else if let Some(c_indices) = culvert_at_interval.get(&i) {
+                    let (level, results) = culverts(i, c_indices).solve_outlet(super_wsel[i + 1]);
+                    super_wsel[i] = level;
+                    for (&c_idx, result) in c_indices.iter().zip(results) {
+                        super_culverts[c_idx] = Some(result);
+                    }
+                } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
+                    let (level, result) = weir(i, is_idx).solve_outlet(super_wsel[i + 1], raw_units);
+                    super_wsel[i] = level;
+                    super_weirs[is_idx] = Some(result);
                 } else {
                     super_wsel[i] = solve_step_varying_flow(
                         &densified_tables[i + 1],
@@ -4259,169 +2918,93 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         }
     }
 
-    // Merge structure results from sub/super sweeps based on which profile was selected at their stationing intervals
-    if let Some(ref c_stations) = inputs.culvert_stations {
-        for c_idx in 0..c_stations.len() {
-            let mut i = 0;
-            for (&int_idx, c_indices) in &culvert_at_interval {
-                if c_indices.contains(&c_idx) {
-                    i = int_idx;
-                    break;
-                }
-            }
-            let use_subcritical = if regime == 0 {
-                true
-            } else if regime == 1 {
-                false
-            } else {
-                (wsel_metric[i] - sub_wsel[i]).abs() < (wsel_metric[i] - super_wsel[i]).abs() + 1e-5
-            };
+    // Keep only the failed steps of the profile that was chosen at each section.
+    let unbalanced_nodes: std::collections::BTreeSet<usize> = sub_unbalanced_nodes
+        .into_iter()
+        .filter(|&i| wsel_metric[i] == sub_wsel[i])
+        .chain(unbalanced_nodes.into_iter().filter(|&i| wsel_metric[i] == super_wsel[i]))
+        .collect();
 
-            if use_subcritical {
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_control_types, &sub_culvert_control_types)
-                {
-                    dest[c_idx] = src[c_idx].clone();
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_wsel_inlet, &sub_culvert_wsel_inlet)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_wsel_outlet, &sub_culvert_wsel_outlet)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_q_barrels, &sub_culvert_q_barrels)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_q_weirs, &sub_culvert_q_weirs)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_barrel_depths, &sub_culvert_barrel_depths)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut culvert_barrel_velocities,
-                    &sub_culvert_barrel_velocities,
-                ) {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_barrel_froude, &sub_culvert_barrel_froude)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-            } else {
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_control_types, &super_culvert_control_types)
-                {
-                    dest[c_idx] = src[c_idx].clone();
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_wsel_inlet, &super_culvert_wsel_inlet)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_wsel_outlet, &super_culvert_wsel_outlet)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_q_barrels, &super_culvert_q_barrels)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_q_weirs, &super_culvert_q_weirs)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_barrel_depths, &super_culvert_barrel_depths)
-                {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut culvert_barrel_velocities,
-                    &super_culvert_barrel_velocities,
-                ) {
-                    dest[c_idx] = src[c_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut culvert_barrel_froude, &super_culvert_barrel_froude)
-                {
-                    dest[c_idx] = src[c_idx];
+    let bridge_results: Vec<Option<crate::solvers::bridge::four_section::FourSectionResult>> =
+        (0..bridge_count)
+            .map(|b_idx| {
+                let i = bridge_face_intervals.get(b_idx).copied().flatten()?;
+                let solved = if flow_reverses { i + 1 } else { i };
+                let sub = regime == 0
+                    || (regime == 2
+                        && (wsel_metric[solved] - sub_wsel[solved]).abs()
+                            <= (wsel_metric[solved] - super_wsel[solved]).abs());
+                if sub { sub_bridge_results[b_idx] } else { super_bridge_results[b_idx] }
+            })
+            .collect();
+
+    // Report each structure from the profile chosen at its upstream section.
+    let from_subcritical = |i: usize| {
+        regime == 0
+            || (regime == 2
+                && (wsel_metric[i] - sub_wsel[i]).abs() < (wsel_metric[i] - super_wsel[i]).abs() + 1e-5)
+    };
+    for (&i, c_indices) in &culvert_at_interval {
+        let inlet = if flow_reverses { i + 1 } else { i };
+        for &c_idx in c_indices.iter().filter(|_| !from_subcritical(inlet)) {
+            sub_culverts[c_idx] = super_culverts[c_idx].take();
+        }
+    }
+    for (&i, &is_idx) in &inline_structure_at_interval {
+        let inlet = if flow_reverses { i + 1 } else { i };
+        if !from_subcritical(inlet) {
+            sub_weirs[is_idx] = super_weirs[is_idx];
+        }
+    }
+    // A supercritical-only run never shows the deeper water a structure backs up.
+    let mut structure_warnings = Vec::new();
+    if regime == 1 {
+        let length = |v: f64| if raw_units == UnitSystem::USCustomary { v * FT_TO_M } else { v };
+        let mut check = |kind: &str, i: usize, station: f64, needed: f64| {
+            let inlet = if flow_reverses { i + 1 } else { i };
+            if length(needed) > wsel_metric[inlet] + 0.01 {
+                structure_warnings.push(format!(
+                    "{kind} at station {station:.2} backs water up to {needed:.2}, which a supercritical-only run cannot show; use mixed flow."
+                ));
+            }
+        };
+        for (&i, c_indices) in &culvert_at_interval {
+            for &c in c_indices {
+                if let (Some(r), Some(s)) = (&sub_culverts[c], inputs.culvert_stations.as_ref().and_then(|s| s.get(c))) {
+                    check("Culvert", i, *s, r.wsel);
                 }
             }
         }
-    }
-
-    if let Some(ref is_stations) = inputs.inline_structure_stations {
-        for is_idx in 0..is_stations.len() {
-            let mut i = 0;
-            for (&int_idx, &is_val) in &inline_structure_at_interval {
-                if is_val == is_idx {
-                    i = int_idx;
-                    break;
-                }
-            }
-            let use_subcritical = if regime == 0 {
-                true
-            } else if regime == 1 {
-                false
-            } else {
-                (wsel_metric[i] - sub_wsel[i]).abs() < (wsel_metric[i] - super_wsel[i]).abs() + 1e-5
-            };
-
-            if use_subcritical {
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut inline_structure_wsel_inlet,
-                    &sub_inline_structure_wsel_inlet,
-                ) {
-                    dest[is_idx] = src[is_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut inline_structure_wsel_outlet,
-                    &sub_inline_structure_wsel_outlet,
-                ) {
-                    dest[is_idx] = src[is_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) =
-                    (&mut inline_structure_q_weirs, &sub_inline_structure_q_weirs)
-                {
-                    dest[is_idx] = src[is_idx];
-                }
-            } else {
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut inline_structure_wsel_inlet,
-                    &super_inline_structure_wsel_inlet,
-                ) {
-                    dest[is_idx] = src[is_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut inline_structure_wsel_outlet,
-                    &super_inline_structure_wsel_outlet,
-                ) {
-                    dest[is_idx] = src[is_idx];
-                }
-                if let (Some(ref mut dest), Some(ref src)) = (
-                    &mut inline_structure_q_weirs,
-                    &super_inline_structure_q_weirs,
-                ) {
-                    dest[is_idx] = src[is_idx];
-                }
+        for (&i, &w) in &inline_structure_at_interval {
+            if let (Some(r), Some(s)) = (&sub_weirs[w], inputs.inline_structure_stations.as_ref().and_then(|s| s.get(w))) {
+                check("Inline weir", i, *s, r.needed);
             }
         }
     }
+    for (&i, c_indices) in &culvert_at_interval {
+        let inlet = if flow_reverses { i + 1 } else { i };
+        let given = |v: &Option<Vec<f64>>, c: usize| v.as_ref().and_then(|v| v.get(c)).copied().unwrap_or(0.0) > 0.0;
+        let road = c_indices.iter().any(|&c| {
+            given(&inputs.culvert_weir_lengths, c)
+                || inputs.culvert_roadway_stations.as_ref().and_then(|v| v.get(c)).is_some_and(|v| v.len() >= 2)
+        });
+        let top = densified_xs[inlet].as_ref().map_or(f64::INFINITY, |xs| {
+            xs.y.first().copied().unwrap_or(f64::INFINITY).min(xs.y.last().copied().unwrap_or(f64::INFINITY))
+        });
+        if !road && wsel_metric[inlet] > top {
+            if let Some(s) = c_indices.first().and_then(|&c| inputs.culvert_stations.as_ref()?.get(c)) {
+                structure_warnings.push(format!(
+                    "The culvert at station {s:.2} has no road to flow over, so all water was forced through it, above the top of the cross section."
+                ));
+            }
+        }
+    }
+    let per_culvert = |value: fn(&crate::solvers::culvert::CulvertSolveResult) -> f64| {
+        culvert_count.map(|_| sub_culverts.iter().map(|r| r.as_ref().map_or(0.0, value)).collect::<Vec<f64>>())
+    };
+    let per_weir = |value: fn(&crate::solvers::crossing::WeirResult) -> f64| {
+        inline_structure_count.map(|_| sub_weirs.iter().map(|r| r.as_ref().map_or(0.0, value)).collect::<Vec<f64>>())
+    };
 
     // POST-PROCESSING: Calculate outputs for original sections and convert back to user units
 
@@ -4506,7 +3089,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         out_eg_slope[orig_idx] = sf;
     }
 
-    let warnings = profile_warnings(
+    let mut warnings = layout_warnings;
+    warnings.extend(structure_warnings);
+    warnings.extend(profile_warnings(
         inputs,
         &xs_list,
         &original_to_densified,
@@ -4515,7 +3100,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         ds_wsel_metric,
         &unbalanced_nodes,
         flow_reverses,
-    );
+    ));
 
     SteadyResult {
         warnings,
@@ -4526,20 +3111,36 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         froude: out_fr,
         top_width: out_top_width,
         eg_slope: out_eg_slope,
+        bridge_flow_types: uses_four_sections.then(|| {
+            bridge_results.iter().map(|r| r.map_or("", |r| r.regime).to_string()).collect()
+        }),
+        bridge_q_weirs: uses_four_sections.then(|| {
+            let scale = if raw_units == UnitSystem::USCustomary { CFS_TO_CMS } else { 1.0 };
+            bridge_results.iter().map(|r| r.map_or(0.0, |r| r.q_weir / scale)).collect()
+        }),
         tributary_wsel: None,
         tributary_velocity: None,
         tributary_froude: None,
-        culvert_control_types,
-        culvert_wsel_inlet,
-        culvert_wsel_outlet,
-        culvert_q_barrels,
-        culvert_q_weirs,
-        culvert_barrel_depths,
-        culvert_barrel_velocities,
-        culvert_barrel_froude,
-        inline_structure_wsel_inlet,
-        inline_structure_wsel_outlet,
-        inline_structure_q_weirs,
+        tributaries: None,
+        lateral_structures: None,
+        section_flow_rates: None,
+        culvert_control_types: culvert_count.map(|_| {
+            sub_culverts
+                .iter()
+                .map(|r| r.as_ref().map_or(String::new(), |r| r.control_type.clone()))
+                .collect()
+        }),
+        culvert_wsel_inlet: per_culvert(|r| r.wsel_inlet),
+        culvert_wsel_outlet: per_culvert(|r| r.wsel_outlet),
+        culvert_q_barrels: per_culvert(|r| r.q_barrel),
+        culvert_q_weirs: per_culvert(|r| r.q_weir),
+        culvert_barrel_depths: per_culvert(|r| r.barrel_depth),
+        culvert_barrel_velocities: per_culvert(|r| r.barrel_velocity),
+        culvert_barrel_froude: per_culvert(|r| r.barrel_froude),
+        inline_structure_wsel_inlet: per_weir(|r| r.inlet),
+        inline_structure_wsel_outlet: per_weir(|r| r.outlet),
+        inline_structure_q_weirs: per_weir(|r| r.q),
+        inline_structure_q_gates: inputs.inline_structure_gates.as_ref().and_then(|_| per_weir(|r| r.q_gates)),
     }
 }
 
@@ -4602,8 +3203,15 @@ fn profile_warnings(
             list(failed)
         ));
     }
+    // The sections whose level is given rather than computed.
+    let (down, up) = if flow_reverses { (0, last) } else { (last, 0) };
+    let starts = match inputs.regime {
+        0 => vec![down],
+        1 => vec![up],
+        _ => vec![down, up],
+    };
     let at_critical =
-        sections_where(&|_, d| d != last && d != 0 && (wsel[d] - critical[d]).abs() < 2e-5);
+        sections_where(&|_, d| !starts.contains(&d) && (wsel[d] - critical[d]).abs() < 2e-5);
     if !at_critical.is_empty() {
         warnings.push(format!(
             "Water level defaulted to critical depth at station {}.",
@@ -5104,7 +3712,7 @@ mod tests {
             bridge_high_chords: Some(vec![7.0]),
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
-            bridge_opening_reach_station_origins: Some(vec![0.0]),
+            bridge_opening_reach_station_origins: Some(vec![Some(0.0)]),
             bridge_ineffective_left_stations_upstream: Some(vec![vec![5.0]]),
             bridge_ineffective_left_elevations_upstream: Some(vec![vec![3.0]]),
             bridge_ineffective_left_stations_downstream: Some(vec![vec![6.0]]),
@@ -5248,14 +3856,10 @@ mod tests {
         // Downstream section station 0 (index 2) WSEL is tailwater: 3.0 ft.
         assert_eq!(result.wsel[2], 3.0);
 
-        // Upstream section station 100 (index 1) WSEL is solved by culvert inlet control (~1.0 + 4.25 = 5.25 ft).
-        // Let's verify it matches to within 0.05 ft.
+        // Culvert inlet control puts the energy level at station 100 at about 1.0 + 4.25 = 5.25 ft.
         let hw_wsel = result.wsel[1];
-        assert!(
-            (hw_wsel - 5.25).abs() < 0.05,
-            "expected ~5.25, got {}",
-            hw_wsel
-        );
+        let energy = hw_wsel + result.velocity[1].powi(2) / 64.4;
+        assert!((energy - 5.25).abs() < 0.05, "expected ~5.25, got {energy}");
 
         // Upstream section station 200 (index 0) WSEL is GVF solved starting from station 100's solved WSEL.
         assert!(result.wsel[0] > 2.0);
@@ -5269,6 +3873,39 @@ mod tests {
         let wsel_inlet = result.culvert_wsel_inlet.expect("culvert_wsel_inlet");
         assert!((wsel_inlet[0] - hw_wsel).abs() < 0.05);
         assert!(result.culvert_barrel_velocities.expect("vel")[0] > 0.0);
+    }
+
+    #[test]
+    fn test_steep_culvert_headwater_is_above_the_upstream_bed() {
+        let section = |station: f64, bed: f64| CrossSection {
+            station,
+            x: vec![0.0, 12.0, 22.0, 34.0],
+            y: vec![bed + 6.0, bed, bed, bed + 6.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.025],
+            unit_system: UnitSystem::USCustomary,
+            ..Default::default()
+        };
+        // The tailwater (about 13.6) is below the upstream bed (17.5).
+        for (barrels, spans) in [(1, None), (3, None), (3, Some(vec![vec![8.0, 8.0, 5.0]]))] {
+            let inputs = SteadyInputs {
+                cross_sections: vec![section(400.0, 20.0), section(300.0, 17.5), section(200.0, 12.5), section(0.0, 10.0)],
+                flow_rate: 35.0,
+                regime: 0,
+                downstream_wsel: Some(12.0),
+                culvert_stations: Some(vec![250.0]),
+                culvert_shape_types: Some(vec![1]),
+                culvert_spans: Some(vec![8.0]),
+                culvert_rises: Some(vec![6.0]),
+                culvert_lengths: Some(vec![100.0]),
+                culvert_barrels: Some(vec![barrels]),
+                culvert_barrel_spans: spans,
+                ..Default::default()
+            };
+            let result = solve_steady(&inputs);
+            let critical = result.critical_wsel[1];
+            assert!(result.wsel[1] >= critical - 1e-3 && result.wsel[1] < 19.5, "{barrels} barrels: {} (critical {critical})", result.wsel[1]);
+        }
     }
 
     #[test]
@@ -5432,7 +4069,8 @@ mod tests {
             .expect("culvert_control_types");
         assert_eq!(controls.len(), 1);
         assert_eq!(controls[0], "inlet");
-        assert!((inlet_result.wsel[1] - 5.25).abs() < 0.05);
+        let energy = inlet_result.wsel[1] + inlet_result.velocity[1].powi(2) / 64.4;
+        assert!((energy - 5.25).abs() < 0.05);
 
         // Outlet control via high tailwater
         let mut outlet_inputs = base_culvert_tier1_inputs(channel.clone());
@@ -5947,8 +4585,8 @@ mod tests {
             bridge_high_chords: Some(vec![7.0]),
             bridge_pier_widths: Some(vec![0.5]),
             bridge_num_piers: Some(vec![2]),
-            bridge_upstream_cross_sections: Some(vec![bu]),
-            bridge_downstream_cross_sections: Some(vec![bd]),
+            bridge_upstream_cross_sections: Some(vec![Some(bu)]),
+            bridge_downstream_cross_sections: Some(vec![Some(bd)]),
             ..Default::default()
         };
         let result = solve_steady(&inputs);
@@ -6569,7 +5207,7 @@ mod tests {
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
             bridge_opening_anchor_modes: Some(vec![1]),
-            bridge_opening_anchor_reach_stations: Some(vec![50.0]),
+            bridge_opening_anchor_reach_stations: Some(vec![Some(50.0)]),
             ..Default::default()
         });
         assert_eq!(result.wsel.len(), 3);
@@ -6697,13 +5335,13 @@ mod tests {
         use crate::geometry::{GuideBankPolyline, GuideBanks};
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_approach_guide_banks: Some(vec![GuideBanks {
+            bridge_approach_guide_banks: Some(vec![Some(GuideBanks {
                 left_polylines: vec![GuideBankPolyline {
                     stations: vec![0.0, 0.0],
                     elevations: vec![1.0, 2.0],
                 }],
                 ..Default::default()
-            }]),
+            })]),
             ..Default::default()
         };
         let warnings = crate::solvers::validate_steady_inputs(&inputs).warnings;
@@ -6956,6 +5594,22 @@ mod tests {
     }
 
     #[test]
+    fn section_dry_behind_its_levee_does_not_run_away() {
+        // The levee is past the end of the middle section, so nothing conveys there.
+        let mut inputs = SteadyInputs {
+            cross_sections: vec![compound_section(300.0), compound_section(200.0), compound_section(100.0), compound_section(0.0)],
+            flow_rate: 100.0,
+            downstream_wsel: Some(3.0),
+            ..Default::default()
+        };
+        inputs.levee_left_stations = Some(vec![0.0, 0.0, 1e4, 0.0]);
+        inputs.levee_left_elevations = Some(vec![0.0, 0.0, 50.0, 0.0]);
+        let result = solve_steady(&inputs);
+        assert!(result.wsel.iter().all(|w| (0.0..20.0).contains(w)), "{:?}", result.wsel);
+        assert!(!result.warnings.is_empty());
+    }
+
+    #[test]
     fn warnings_describe_assumed_water_levels() {
         let clean = solve_steady(&two_section_reach(30.0, 30.0));
         assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
@@ -6971,7 +5625,7 @@ mod tests {
         steep.cross_sections.insert(0, metric_rect_channel(100.0, 20.0));
         let warnings = solve_steady(&steep).warnings;
         assert!(
-            warnings.iter().any(|w| w.contains("defaulted to critical depth at station 50.00")),
+            warnings.iter().any(|w| w.contains("defaulted to critical depth at station 100.00, 50.00")),
             "{warnings:?}"
         );
 

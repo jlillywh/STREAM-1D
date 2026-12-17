@@ -1,0 +1,441 @@
+"""Compare STREAM-1D with the stored steady results of any HEC-RAS project.
+
+    python compare_steady_project.py PROJECT.g01 PROJECT.p01.hdf [--dump FILE] [--list N]
+
+Each river reach is solved on its own. Flows and the water level at the downstream end come from the
+HEC-RAS results, so junctions, storage areas and lateral weirs do not need to be modeled. Needs h5py.
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+
+XS = "Results/Steady/Output/Output Blocks/Base Output/Steady Profiles/Cross Sections/"
+GEOMETRY = "Results/Steady/Output/Geometry Info/Cross Section Only"
+
+
+def columns(line, width=8):
+    return [line[i:i + width].strip() for i in range(0, len(line.rstrip()), width)]
+
+
+def number(text, default=None):
+    text = (text or "").strip()
+    return float(text) if text else default
+
+
+class Lines:
+    def __init__(self, path):
+        with open(path, encoding="latin1") as f:
+            self.lines = f.read().replace("\r", "").split("\n")
+
+    def values(self, at, count, per_row=10):
+        """`count` numbers (blank ones are None) and the line after them."""
+        out = []
+        while len(out) < count:
+            row = columns(self.lines[at])
+            out += (row + [""] * per_row)[:per_row]
+            at += 1
+        return [number(v) for v in out[:count]], at
+
+
+def read_section(g, i):
+    """Cross section from its `Type RM` line on."""
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    xs = {"rm": head[1].rstrip("*"), "lengths": [number(v, 0.0) for v in (head[2:5] + [""] * 3)[:3]]}
+    ineffective, permanent = [], []
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        key, _, rest = line.partition("=")
+        args = [v.strip() for v in rest.split(",")]
+        if key == "#Sta/Elev":
+            v, _ = g.values(i + 1, 2 * int(args[0]))
+            xs["x"], xs["y"] = v[0::2], v[1::2]
+        elif key == "#Mann":
+            v, _ = g.values(i + 1, 3 * int(args[0]), 9)
+            points = []
+            for station, n in zip(v[0::3], v[1::3]):
+                if station is None or not n:
+                    continue
+                # Some files repeat the list; the last one counts.
+                if points and station <= points[0][0]:
+                    points = []
+                points.append((station, n))
+            xs["n_stations"], xs["n_values"] = [p[0] for p in points], [p[1] for p in points]
+        elif key == "Bank Sta":
+            xs["banks"] = (float(args[0]), float(args[1]))
+        elif key == "#XS Ineff":
+            v, _ = g.values(i + 1, 3 * int(args[0]), 9)
+            ineffective = [v[k:k + 3] for k in range(0, len(v), 3)]
+        elif key == "Permanent Ineff":
+            permanent = [f == "T" for f in columns(g.lines[i + 1])]
+        elif key == "#Block Obstruct":
+            v, _ = g.values(i + 1, 3 * int(args[0]), 9)
+            xs["blocked"] = [v[k:k + 3] for k in range(0, len(v), 3)]
+        elif key == "Levee":
+            xs["levee"] = [number(v, 0.0) for v in (args + [""] * 6)[:6]]
+        elif key == "Exp/Cntr":
+            xs["expansion"], xs["contraction"] = float(args[0]), float(args[1])
+    xs["ineffective"] = [b + [k < len(permanent) and permanent[k]] for k, b in enumerate(ineffective)]
+    return xs
+
+
+def read_bridge(g, i):
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    b = {"rm": head[1], "piers": [], "abutments": []}
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        if line.startswith("Deck Dist"):
+            f = g.lines[i + 1].split(",")
+            b.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), skew=number(f[3], 0.0),
+                     min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98))
+            at = i + 2
+            for side, count in (("up", int(f[4])), ("down", int(f[5]))):
+                x, at = g.values(at, count)
+                high, at = g.values(at, count)
+                low, at = g.values(at, count)
+                b[side] = (x, high, [v if v is not None else 0.0 for v in low])
+        elif line.startswith("Pier Skew"):
+            f = line.split("=")[1].split(",")
+            w, at = g.values(i + 1, int(f[2]))
+            z, at = g.values(at, int(f[2]))
+            b["piers"].append((float(f[1]), w, z, float(f[3])))
+        elif line.startswith("Abutment Skew"):
+            count = int(line.split("=")[1].split(",")[1])
+            x, at = g.values(i + 1, count)
+            z, at = g.values(at, count)
+            b["abutments"].append((x, z))
+        elif line.startswith("BR Coef="):
+            b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
+    return b
+
+
+def read_culverts(g, i):
+    """Culvert crossing: the road and its circular and box culverts; others are left out."""
+    road, culverts = read_bridge(g, i), []
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        key, _, rest = g.lines[i].partition("=")
+        f = [v.strip() for v in rest.split(",")]
+        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in ("1", "2"):
+            several = key != "Culvert"
+            culverts.append({
+                "shape_types": int(f[0]) - 1, "rises": float(f[1]), "spans": number(f[2], float(f[1])),
+                "lengths": float(f[3]), "roughness_ns": float(f[4]), "entrance_loss_coeffs": float(f[5]),
+                "exit_loss_coeffs": float(f[6]), "chart_numbers": int(f[7]), "scale_numbers": int(f[8]),
+                "z_ups": float(f[9]), "z_downs": float(f[10 if several else 11]),
+                "barrels": int(f[11]) if several else 1,
+            })
+        elif key == "Culvert Bottom n" and culverts:
+            culverts[-1]["roughness_n_bottoms"] = float(f[0])
+    return {"rm": road["rm"], "road": road, "culverts": culverts}
+
+
+def culvert_fields(crossings, at):
+    """`at` holds the stations of the sections."""
+    flat = [(k, c["road"], v) for k, c in crossings for v in c["culverts"]]
+    if not flat:
+        return {}
+    out = {"culvert_" + key: [v[key] for _, _, v in flat] for key in flat[0][2]}
+    roads = [r for _, r, _ in flat]
+    out.update({
+        "culvert_stations": [0.5 * (at[k] + at[k + 1]) for k, _, _ in flat],
+        "culvert_approach_reach_stations": [at[k] for k, _, _ in flat],
+        "culvert_departure_reach_stations": [at[k + 1] for k, _, _ in flat],
+        "culvert_crest_elevs": [min(r["up"][1]) for r in roads],
+        "culvert_weir_coeffs": [r["weir"] for r in roads],
+        "culvert_roadway_stations": [r["up"][0] for r in roads],
+        "culvert_roadway_elevations": [r["up"][1] for r in roads],
+    })
+    return out
+
+
+def read_inline(g, i):
+    """Inline structure with its gate groups; the openings are in the flow file."""
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    w = {"rm": head[1], "gates": [], "x": [], "y": []}
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        if line.startswith("#Inline Weir SE="):
+            v, _ = g.values(i + 1, 2 * int(line.split("=")[1]))
+            w["x"], w["y"] = v[0::2], v[1::2]
+        elif line.startswith("IW Dist"):
+            f = [v.strip() for v in g.lines[i + 1].split(",")]
+            w.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), shape=1 if f[6] == "-1" else 0,
+                     design_head=number(f[8], 0.0))
+        elif line.startswith("IW Gate Name"):
+            w["gates"].append(gate_group(g.lines[i + 1]))
+    return w
+
+
+def read_lateral(g, i, above):
+    """Lateral structure below the section `above`; `side` as in the engine."""
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    s = {"rm": head[1], "above": above, "gates": []}
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        key, _, rest = line.partition("=")
+        if key == "Lateral Weir Pos":
+            s["side"] = {0: 0, 3: 2}.get(int(rest), 1)
+        elif key == "Lateral Weir Distance":
+            s["distance"] = number(rest, 0.0)
+        elif key == "Lateral Weir Coef":
+            s["weir_coeff"] = number(rest, 2.0)
+        elif key == "Lateral Weir WSCriteria":
+            s["use_energy"] = int(rest) != -1
+        elif key == "Lateral Weir Type":
+            s["weir_shape"] = int(rest)
+        elif key == "Lateral Weir SE":
+            v, _ = g.values(i + 1, 2 * int(rest))
+            s["weir_stations"], s["weir_elevations"] = v[0::2], v[1::2]
+        elif line.startswith("LW Gate Name"):
+            gate = gate_group(g.lines[i + 1])
+            at, _ = g.values(i + 2, int(g.lines[i + 1].split(",")[13]))
+            s["gates"].append(gate | {"station": sum(at) / len(at)})
+    return s
+
+
+def gate_group(line):
+    f = [v.strip() for v in line.split(",")]
+    ogee = f[10] == "-1"
+    return {
+        "name": f[0], "width": float(f[1]), "height": float(f[2]), "invert": float(f[3]),
+        "discharge_coeff": float(f[4]), "trunnion_exponent": number(f[5], 0.0),
+        "opening_exponent": number(f[6], 1.0), "head_exponent": number(f[7], 0.5),
+        "gate_type": int(f[8]), "weir_coeff": number(f[9], 2.6), "weir_shape": 1 if ogee else 0,
+        "design_head": number(f[12], 0.0), "trunnion_height": number(f[14], 0.0),
+        "orifice_coeff": number(f[15], 0.8),
+    }
+
+
+def lateral_fields(structures, at, openings, profile, tailwater):
+    """Engine inputs; `at` holds the stations of the sections, `tailwater` a level per structure."""
+    out = []
+    for s in structures:
+        gates = []
+        for g in s["gates"]:
+            height, count = openings[s["rm"], g["name"]][profile]
+            gates.append({k: v for k, v in g.items() if k not in ("name", "height")}
+                         | {"count": int(count), "opening": height})
+        out.append({k: v for k, v in s.items() if k not in ("rm", "above")}
+                   | {"upstream_station": at[s["above"]], "gates": gates, "tailwater": tailwater.get(s["rm"])})
+    return {"lateral_structures": out}
+
+
+def read_gate_openings(path):
+    """`{(river station, gate group): [(height, gates open) per profile]}` from a steady flow file."""
+    g, out = Lines(path), {}
+    for i, line in enumerate(g.lines):
+        if line.startswith("Gate Openings="):
+            f = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            at, values = i + 1, []
+            while g.lines[at][:1] == " ":
+                values += [number(v, 0.0) for v in columns(g.lines[at])]
+                at += 1
+            out[f[2], f[3]] = list(zip(values[0::2], values[1::2]))
+    return out
+
+
+def inline_fields(structures, station, openings, profile):
+    b = [w for _, w in structures]
+    gates = []
+    for w in b:
+        group = []
+        for g in w["gates"]:
+            height, count = openings[w["rm"], g["name"]][profile]
+            group.append({k: v for k, v in g.items() if k not in ("name", "height")}
+                         | {"count": int(count), "opening": height})
+        gates.append(group)
+    return {
+        "inline_structure_stations": [station(k, w) for k, w in structures],
+        "inline_structure_lengths": [w["width"] for w in b],
+        "inline_structure_weir_coeffs": [w["weir"] for w in b],
+        "inline_structure_weir_shapes": [w["shape"] for w in b],
+        "inline_structure_design_heads": [w["design_head"] for w in b],
+        "inline_structure_roadway_stations": [w["x"] for w in b],
+        "inline_structure_roadway_elevations": [w["y"] for w in b],
+        "inline_structure_crest_on_section": [True] * len(b),
+        "inline_structure_gates": gates,
+    }
+
+
+def read_geometry(path):
+    """Reaches as `{(river, reach): {"sections": [...], "bridges": [(index of section above, bridge)]}}`."""
+    g = Lines(path)
+    reaches, now = {}, None
+    for i, line in enumerate(g.lines):
+        if line.startswith("River Reach="):
+            key = tuple(v.strip() for v in line.split("=", 1)[1].split(",")[:2])
+            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "lateral": [], "culverts": [],
+                                   "skipped": []}
+        elif line.startswith("Type RM Length L Ch R"):
+            kind = int(line.split("=", 1)[1].split(",")[0])
+            if kind == 1:
+                now["sections"].append(read_section(g, i))
+            elif kind == 2:
+                now["culverts"].append((len(now["sections"]) - 1, read_culverts(g, i)))
+            elif kind == 3:
+                now["bridges"].append((len(now["sections"]) - 1, read_bridge(g, i)))
+            elif kind == 5:
+                now["inline"].append((len(now["sections"]) - 1, read_inline(g, i)))
+            elif kind == 6:
+                now["lateral"].append(read_lateral(g, i, len(now["sections"]) - 1))
+            else:
+                now["skipped"].append((kind, line.split(",")[1].strip()))
+    return reaches
+
+
+def bridge_fields(bridges, station):
+    """Four-section bridge inputs; `station` gives the position of a bridge on the reach."""
+    c = [[v or 0 for v in b["coef"]] for _, b in bridges]
+    # Momentum and Yarnell are computed where their flag is -1; 1 means that they are switched off.
+    method = lambda c: {0: 4 + (1 if c[1] == -1 else 0) + (2 if c[2] == -1 else 0), 1: 3, 2: 2, 3: 1}[int(c[10])]
+    out = {
+        "bridge_stations": [station(k, b) for k, b in bridges],
+        "bridge_computation_methods": [1] * len(bridges),
+        "bridge_low_flow_methods": [3 if method(v) == 4 else method(v) for v in c],
+        "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
+        "bridge_pressure_flow_coeffs_inlet": [v[6] for v in c],
+        "bridge_orifice_coeffs": [v[7] for v in c],
+        "bridge_pier_drag_coeffs": [v[9] for v in c],
+        "bridge_yarnell_coeffs": [v[3] for v in c],
+    }
+    b = [b for _, b in bridges]
+    for name, key in (("upstream_distances", "distance"), ("lengths", "width"), ("weir_coeffs", "weir"),
+                      ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir"),
+                      ("skew_angles", "skew")):
+        out["bridge_" + name] = [x[key] for x in b]
+    for side, tail in (("up", ""), ("down", "_downstream")):
+        for k, name in enumerate(("stations", "high_elevations", "low_elevations")):
+            out[f"bridge_deck_{name}{tail}"] = [x[side][k] for x in b]
+    if any(x["abutments"] for x in b):
+        # The side of an abutment is the side on which it is highest.
+        for side in ("left", "right"):
+            own = [[a for a in x["abutments"] if (a[1][0] >= a[1][-1]) == (side == "left")] for x in b]
+            for k, name in enumerate(("stations", "elevations")):
+                out[f"bridge_abutment_{side}_top_profile_{name}"] = [a[0][k] if a else [] for a in own]
+    out["bridge_pier_stations"] = [[p[0] for p in x["piers"]] for x in b]
+    out["bridge_pier_stations_downstream"] = [[p[3] for p in x["piers"]] for x in b]
+    out["bridge_pier_width_elevations"] = [[p[2] for p in x["piers"]] for x in b]
+    out["bridge_pier_width_values"] = [[p[1] for p in x["piers"]] for x in b]
+    return out
+
+
+def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
+    """Engine inputs for one reach."""
+    sections = reach["sections"]
+    station, at = 0.0, []
+    for k, xs in reversed(list(enumerate(sections))):
+        station += xs["lengths"][1] if k < len(sections) - 1 else 0.0
+        at.insert(0, station)
+    out, levees = [], []
+    for xs, s in zip(sections, at):
+        left, right = xs["banks"]
+        # A blank end, or one left of the start, means the end of the section.
+        blocks = [{"station": b[1] if (b[1] or 0.0) > (b[0] or 0.0) else xs["x"][-1],
+                   "elevation": b[2] if b[2] is not None else 1e6, "start": b[0] or 0.0, "permanent": b[3]}
+                  for b in xs["ineffective"] if b[0] or b[1]]
+        out.append({
+            "station": s, "x": xs["x"], "y": xs["y"], "unit_system": units,
+            "n_stations": xs["n_stations"], "n_values": xs["n_values"],
+            "is_overbank": [not left <= x <= right for x in xs["x"]],
+            "coeff_contraction": xs["contraction"], "coeff_expansion": xs["expansion"],
+            "ineffective_flow_areas": {"left_blocks": blocks, "right_blocks": []} if blocks else None,
+            "blocked_obstructions": [{"stations": [b[0] or xs["x"][0], b[1]], "elevations": [b[2], b[2]]}
+                                     for b in xs.get("blocked", [])] or None,
+        })
+        levees.append(xs.get("levee", [0.0] * 6))
+    p = {
+        "cross_sections": out, "flow_rate": flows[0], "flow_rates": list(flows), "regime": 0,
+        "downstream_wsel": level,
+        "reach_lengths_left": [xs["lengths"][0] for xs in sections],
+        "reach_lengths_right": [xs["lengths"][2] for xs in sections],
+        "levee_left_stations": [v[1] if v[0] else 0.0 for v in levees],
+        "levee_left_elevations": [v[2] if v[0] else 0.0 for v in levees],
+        "levee_right_stations": [v[4] if v[3] else 0.0 for v in levees],
+        "levee_right_elevations": [v[5] if v[3] else 0.0 for v in levees],
+    }
+    if reach["bridges"]:
+        p.update(bridge_fields(reach["bridges"], lambda k, b: 0.5 * (at[k] + at[k + 1])))
+    if reach.get("culverts"):
+        p.update(culvert_fields(reach["culverts"], at))
+    if reach["inline"] and openings is not None:
+        p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
+    return p
+
+
+def friction_method(path):
+    """Engine value of the friction slope method in a plan file; its numbers are one higher."""
+    for line in Lines(path).lines:
+        if line.startswith("Friction Slope Method="):
+            return max(int(line.split("=")[1]) - 1, 0)
+    return 0
+
+
+def hecras_results(path):
+    """Values per (river, reach, section) for every profile."""
+    import h5py  # only needed here, so reading geometry works without it
+
+    f = h5py.File(path, "r")
+    names = []
+    for row in f[GEOMETRY][:]:
+        text = row.decode("latin1")
+        names.append((text[:16].strip(), text[16:33].strip(), text[33:].strip().rstrip("*")))
+    data = {"wsel": f[XS + "Water Surface"][:], "q": f[XS + "Flow"][:]}
+    for name, key in (("critical", "Critical Water Surface"), ("velocity", "Velocity Total"),
+                      ("area", "Area Flow Total"), ("top", "Top Width Total including Ineffective"),
+                      ("slope", "EG Slope"), ("alpha", "Alpha"), ("conveyance", "Conveyance Total")):
+        if XS + "Additional Variables/" + key in f:
+            data[name] = f[XS + "Additional Variables/" + key][:]
+    return names, data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("geometry")
+    parser.add_argument("results")
+    parser.add_argument("--dump", help="write the inputs and the HEC-RAS levels as JSON")
+    parser.add_argument("--flow", help="steady flow file, for the gate openings of inline structures")
+    parser.add_argument("--list", type=int, default=5, help="sections with the largest difference to show")
+    args = parser.parse_args()
+    import stream1d
+
+    reaches = read_geometry(args.geometry)
+    names, ras = hecras_results(args.results)
+    openings = read_gate_openings(args.flow) if args.flow else None
+    plan = args.results.removesuffix(".hdf")
+    friction = friction_method(plan) if os.path.exists(plan) else 0
+    cases = []
+    for (river, name), reach in reaches.items():
+        rows = []
+        for xs in reach["sections"]:
+            rows.append(next(k for k, n in enumerate(names)
+                             if n[0] == river and n[1] == name and number(n[2].split()[0]) == number(xs["rm"])))
+        for profile in range(ras["wsel"].shape[0]):
+            get = lambda key: ras[key][profile][rows].astype(float)
+            levels = get("wsel")
+            p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
+            p["friction_slope_method"] = friction
+            r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
+            d = np.array(r["wsel"]) - levels
+            critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0
+            print(f"{river} / {name}, profile {profile + 1}: {len(d)} sections, "
+                  f"mean {np.abs(d).mean():.3f}, max {np.abs(d).max():.3f}; bridges {r.get('bridge_flow_types')}")
+            for k in np.argsort(-np.abs(d))[:args.list]:
+                print(f"    {reach['sections'][k]['rm']:>9}  HEC-RAS {levels[k]:9.3f}  difference {d[k]:+.3f}"
+                      f"  critical {critical[k]:+.3f}")
+            for w in r["warnings"]:
+                print("    !", w[:160])
+            cases.append({"name": f"{river} / {name} {profile + 1}", "payload": p, "hecras_wsel": levels.tolist()})
+    if args.dump:
+        with open(args.dump, "w") as f:
+            json.dump(cases, f)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

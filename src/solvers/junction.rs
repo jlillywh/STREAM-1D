@@ -1,23 +1,49 @@
-use crate::geometry::CrossSection;
-use crate::solvers::steady::{solve_steady_single_reach, SteadyInputs, SteadyResult};
+//! Rivers with tributaries: steady, subcritical reaches that meet at junctions.
+
+use crate::geometry::processor::flow_area_for_row;
+use crate::geometry::{CrossSection, GeometryTable};
+use crate::solvers::bridge::four_section::{section_force, ReachSection};
+use crate::solvers::steady::{
+    solve_critical_depth_table, solve_steady, solve_steady_single_reach, SteadyInputs, SteadyResult, Tributary,
+};
+use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
 const STATION_TOL: f64 = 1e-4;
 
+/// Junction methods, as in `SteadyInputs::junction_method`.
+const ENERGY: i32 = 1;
+const MOMENTUM: i32 = 2;
+
 pub fn has_tributary_junction(inputs: &SteadyInputs) -> bool {
-    inputs
-        .tributary_cross_sections
-        .as_ref()
-        .map(|xs| !xs.is_empty())
-        .unwrap_or(false)
+    inputs.tributary_cross_sections.as_ref().is_some_and(|xs| !xs.is_empty())
         && inputs.tributary_flow_rate.is_some()
         && inputs.junction_main_station.is_some()
 }
 
-fn strip_junction_fields(inputs: &SteadyInputs) -> SteadyInputs {
+pub(crate) fn has_junction(inputs: &SteadyInputs) -> bool {
+    has_tributary_junction(inputs) || inputs.tributaries.as_ref().is_some_and(|t| !t.is_empty())
+}
+
+/// The reach of `inputs` alone.
+pub(crate) fn without_junctions(inputs: &SteadyInputs) -> SteadyInputs {
     SteadyInputs {
+        tributaries: None,
         tributary_cross_sections: None,
         tributary_flow_rate: None,
         junction_main_station: None,
+        junction_method: None,
+        junction_tributary_length: None,
+        junction_tributary_angle: None,
+        junction_main_angle: None,
+        ..inputs.clone()
+    }
+}
+
+/// The reach given by the single `tributary_*` inputs, which has no structures of its own.
+fn single_tributary(inputs: &SteadyInputs) -> Tributary {
+    let reach = SteadyInputs {
+        cross_sections: inputs.tributary_cross_sections.clone().unwrap_or_default(),
+        flow_rate: inputs.tributary_flow_rate.unwrap_or(0.0),
         flow_rates: None,
         levee_left_stations: None,
         levee_left_elevations: None,
@@ -25,349 +51,390 @@ fn strip_junction_fields(inputs: &SteadyInputs) -> SteadyInputs {
         levee_right_elevations: None,
         reach_lengths_left: None,
         reach_lengths_right: None,
-        ..inputs.clone()
-    }
-}
-
-fn find_section_index(sections: &[CrossSection], station: f64) -> Option<usize> {
-    sections
-        .iter()
-        .position(|xs| (xs.station - station).abs() < STATION_TOL)
-}
-
-fn filter_main_downstream(sections: &[CrossSection], junction_station: f64) -> Vec<CrossSection> {
-    let mut out: Vec<CrossSection> = sections
-        .iter()
-        .filter(|xs| xs.station <= junction_station + STATION_TOL)
-        .cloned()
-        .collect();
-    out.sort_by(|a, b| b.station.partial_cmp(&a.station).unwrap());
-    out
-}
-
-fn filter_main_upstream(sections: &[CrossSection], junction_station: f64) -> Vec<CrossSection> {
-    let mut out: Vec<CrossSection> = sections
-        .iter()
-        .filter(|xs| xs.station >= junction_station - STATION_TOL)
-        .cloned()
-        .collect();
-    out.sort_by(|a, b| b.station.partial_cmp(&a.station).unwrap());
-    out
-}
-
-/// Re-index per-section main-stem flows onto a filtered section list, adding `extra` to each.
-fn flow_rates_for_sections(
-    inputs: &SteadyInputs,
-    sections: &[CrossSection],
-    extra: f64,
-) -> Option<Vec<f64>> {
-    let rates = inputs.flow_rates.as_ref()?;
-    Some(
-        sections
-            .iter()
-            .map(|xs| {
-                find_section_index(&inputs.cross_sections, xs.station)
-                    .and_then(|idx| rates.get(idx))
-                    .copied()
-                    .unwrap_or(inputs.flow_rate)
-                    + extra
-            })
-            .collect(),
-    )
-}
-
-/// Copy levees and overbank lengths onto a filtered main-stem section list.
-fn copy_section_arrays(inputs: &SteadyInputs, sections: &[CrossSection], out: &mut SteadyInputs) {
-    let pick = |values: &Option<Vec<f64>>| {
-        values.as_ref().map(|v| {
-            sections
-                .iter()
-                .map(|xs| {
-                    find_section_index(&inputs.cross_sections, xs.station)
-                        .and_then(|idx| v.get(idx))
-                        .copied()
-                        .unwrap_or(0.0)
-                })
-                .collect()
-        })
+        upstream_wsel: None,
+        upstream_bc_type: None,
+        culvert_stations: None,
+        bridge_stations: None,
+        inline_structure_stations: None,
+        ..without_junctions(inputs)
     };
-    out.levee_left_stations = pick(&inputs.levee_left_stations);
-    out.levee_left_elevations = pick(&inputs.levee_left_elevations);
-    out.levee_right_stations = pick(&inputs.levee_right_stations);
-    out.levee_right_elevations = pick(&inputs.levee_right_elevations);
-    out.reach_lengths_left = pick(&inputs.reach_lengths_left);
-    out.reach_lengths_right = pick(&inputs.reach_lengths_right);
+    Tributary {
+        reach: Box::new(reach),
+        junction_station: inputs.junction_main_station.unwrap_or(0.0),
+        junction_method: inputs.junction_method.unwrap_or(0),
+        junction_length: inputs.junction_tributary_length.unwrap_or(0.0),
+        angle: inputs.junction_tributary_angle.unwrap_or(0.0),
+        main_angle: inputs.junction_main_angle.unwrap_or(0.0),
+    }
 }
 
-fn wsel_at_station(result: &SteadyResult, sections: &[CrossSection], station: f64) -> Option<f64> {
-    find_section_index(sections, station).map(|idx| result.wsel[idx])
+pub(crate) fn own_flow(inputs: &SteadyInputs, i: usize) -> f64 {
+    inputs.flow_rates.as_ref().and_then(|q| q.get(i)).copied().unwrap_or(inputs.flow_rate)
 }
 
-/// Steady subcritical junction: tributary joins main channel at a shared WSEL node.
-///
-/// `flow_rate` is main-channel discharge upstream of the junction.
-/// `tributary_flow_rate` is added below the junction on the main stem.
-/// `flow_rates`, if set, are main-stem flows excluding this tributary.
-pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
-    let junction_station = inputs.junction_main_station.unwrap();
-    let q_trib = inputs.tributary_flow_rate.unwrap();
-    let q_main = inputs.flow_rate;
+pub(crate) fn lowest_section(sections: &[CrossSection]) -> usize {
+    (0..sections.len()).min_by(|&a, &b| sections[a].station.total_cmp(&sections[b].station)).unwrap_or(0)
+}
 
-    find_section_index(&inputs.cross_sections, junction_station).expect(
-        "junction_main_station must match a main-channel cross-section station",
-    );
+/// Flow that leaves a reach at its mouth, with everything that joins it.
+pub(crate) fn outflow(reach: &SteadyInputs) -> f64 {
+    let own = own_flow(reach, lowest_section(&reach.cross_sections));
+    let joined: f64 = reach.tributaries.iter().flatten().map(|t| outflow(&t.reach)).sum();
+    let single = if has_tributary_junction(reach) { reach.tributary_flow_rate.unwrap_or(0.0) } else { 0.0 };
+    own + joined + single
+}
 
-    let trib_sections = inputs
-        .tributary_cross_sections
-        .as_ref()
-        .expect("tributary_cross_sections required")
-        .clone();
+/// Sections `keep` of `inputs`, with the values that belong to them.
+pub(crate) fn part(inputs: &SteadyInputs, keep: &[usize], extra_flow: f64) -> SteadyInputs {
+    let pick = |v: &Option<Vec<f64>>| {
+        v.as_ref().map(|v| keep.iter().map(|&i| v.get(i).copied().unwrap_or(0.0)).collect())
+    };
+    SteadyInputs {
+        cross_sections: keep.iter().map(|&i| inputs.cross_sections[i].clone()).collect(),
+        flow_rate: inputs.flow_rate + extra_flow,
+        flow_rates: Some(keep.iter().map(|&i| own_flow(inputs, i) + extra_flow).collect()),
+        levee_left_stations: pick(&inputs.levee_left_stations),
+        levee_left_elevations: pick(&inputs.levee_left_elevations),
+        levee_right_stations: pick(&inputs.levee_right_stations),
+        levee_right_elevations: pick(&inputs.levee_right_elevations),
+        reach_lengths_left: pick(&inputs.reach_lengths_left),
+        reach_lengths_right: pick(&inputs.reach_lengths_right),
+        regime: 0,
+        ..without_junctions(inputs)
+    }
+}
 
-    assert!(
-        !trib_sections.is_empty(),
-        "tributary_cross_sections must not be empty"
-    );
+fn set_mouth_level(reach: &mut SteadyInputs, level: f64) {
+    reach.regime = 0;
+    reach.downstream_wsel = Some(level);
+    reach.downstream_bc_type = Some(0);
+}
 
-    // 1) Main channel downstream of junction (includes junction node): Q_main + Q_trib
-    let ds_sections = filter_main_downstream(&inputs.cross_sections, junction_station);
-    assert!(
-        ds_sections.len() >= 2,
-        "Need at least two main cross-sections at/below the junction"
-    );
+/// Section `i` of a reach in metric units, with its levees and flow.
+pub(crate) struct Node {
+    xs: CrossSection,
+    table: GeometryTable,
+    bed: f64,
+    critical: f64,
+    q: f64,
+}
 
-    let mut ds_inputs = strip_junction_fields(inputs);
-    ds_inputs.cross_sections = ds_sections.clone();
-    ds_inputs.flow_rate = q_main + q_trib;
-    ds_inputs.flow_rates = flow_rates_for_sections(inputs, &ds_sections, q_trib);
-    copy_section_arrays(inputs, &ds_sections, &mut ds_inputs);
-    ds_inputs.regime = 0;
-    ds_inputs.upstream_wsel = None;
-    ds_inputs.upstream_bc_type = None;
-
-    let ds_result = solve_steady_single_reach(&ds_inputs);
-    let junction_wsel = wsel_at_station(&ds_result, &ds_sections, junction_station)
-        .expect("junction WSEL missing from downstream main solve");
-
-    // 2) Main channel upstream of junction: Q_main, downstream BC = junction WSEL
-    let us_sections = filter_main_upstream(&inputs.cross_sections, junction_station);
-    assert!(
-        us_sections.len() >= 1,
-        "Need at least one main cross-section at/above the junction"
-    );
-
-    let mut us_inputs = strip_junction_fields(inputs);
-    us_inputs.cross_sections = us_sections.clone();
-    us_inputs.flow_rate = q_main;
-    us_inputs.flow_rates = flow_rates_for_sections(inputs, &us_sections, 0.0);
-    copy_section_arrays(inputs, &us_sections, &mut us_inputs);
-    us_inputs.regime = 0;
-    us_inputs.downstream_wsel = Some(junction_wsel);
-    us_inputs.downstream_bc_type = Some(0);
-
-    let us_result = solve_steady_single_reach(&us_inputs);
-
-    // 3) Tributary reach: mouth at minimum station, downstream BC = junction WSEL
-    let mut trib_inputs = strip_junction_fields(inputs);
-    trib_inputs.cross_sections = trib_sections.clone();
-    trib_inputs.flow_rate = q_trib;
-    trib_inputs.regime = 0;
-    trib_inputs.downstream_wsel = Some(junction_wsel);
-    trib_inputs.downstream_bc_type = Some(0);
-    trib_inputs.upstream_wsel = None;
-    trib_inputs.upstream_bc_type = None;
-    trib_inputs.culvert_stations = None;
-    trib_inputs.bridge_stations = None;
-
-    let trib_result = solve_steady_single_reach(&trib_inputs);
-
-    // 4) Merge main-channel profiles back into original cross-section order
-    let mut out_wsel = vec![0.0; inputs.cross_sections.len()];
-    let mut out_yc = vec![0.0; inputs.cross_sections.len()];
-    let mut out_vel = vec![0.0; inputs.cross_sections.len()];
-    let mut out_area = vec![0.0; inputs.cross_sections.len()];
-    let mut out_fr = vec![0.0; inputs.cross_sections.len()];
-    let mut out_top_width = vec![0.0; inputs.cross_sections.len()];
-    let mut out_eg_slope = vec![0.0; inputs.cross_sections.len()];
-
-    for (orig_idx, xs) in inputs.cross_sections.iter().enumerate() {
-        let st = xs.station;
-        let below = st <= junction_station + STATION_TOL;
-        let above = st >= junction_station - STATION_TOL;
-
-        let (src, src_idx) = if (st - junction_station).abs() < STATION_TOL {
-            // Junction node: prefer downstream combined-flow solve
-            (
-                &ds_result,
-                find_section_index(&ds_sections, st).unwrap(),
-            )
-        } else if below {
-            (
-                &ds_result,
-                find_section_index(&ds_sections, st)
-                    .unwrap_or_else(|| panic!("missing downstream section {}", st)),
-            )
-        } else if above {
-            (
-                &us_result,
-                find_section_index(&us_sections, st)
-                    .unwrap_or_else(|| panic!("missing upstream section {}", st)),
-            )
-        } else {
-            panic!("cross-section station {} not in main network", st);
+impl Node {
+    pub(crate) fn new(inputs: &SteadyInputs, i: usize, flow: f64) -> Self {
+        let us = inputs.cross_sections[i].unit_system == UnitSystem::USCustomary;
+        let (length, rate) = if us { (FT_TO_M, CFS_TO_CMS) } else { (1.0, 1.0) };
+        let levee = |stations: &Option<Vec<f64>>, tops: &Option<Vec<f64>>| {
+            let at = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(0.0);
+            let (station, top) = (at(stations), at(tops));
+            (station != 0.0 || top != 0.0).then(|| (station * length, (top != 0.0).then_some(top * length)))
         };
-
-        out_wsel[orig_idx] = src.wsel[src_idx];
-        out_yc[orig_idx] = src.critical_wsel[src_idx];
-        out_vel[orig_idx] = src.velocity[src_idx];
-        out_area[orig_idx] = src.area[src_idx];
-        out_fr[orig_idx] = src.froude[src_idx];
-        out_top_width[orig_idx] = src.top_width[src_idx];
-        out_eg_slope[orig_idx] = src.eg_slope[src_idx];
+        let xs = inputs.cross_sections[i].to_metric();
+        let table = xs.generate_lookup_table_with_levees(
+            inputs.num_slices.unwrap_or(100).max(2),
+            levee(&inputs.levee_left_stations, &inputs.levee_left_elevations),
+            levee(&inputs.levee_right_stations, &inputs.levee_right_elevations),
+        );
+        let bed = xs.y.iter().copied().fold(f64::INFINITY, f64::min);
+        let q = flow * rate;
+        let critical = bed + solve_critical_depth_table(&table, q);
+        Self { xs, table, bed, critical, q }
     }
 
-    let culvert_control_types = merge_culvert_controls(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_control_types.as_deref(),
-        us_result.culvert_control_types.as_deref(),
-    );
-    let culvert_wsel_inlet = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_wsel_inlet.as_deref(),
-        us_result.culvert_wsel_inlet.as_deref(),
-    );
-    let culvert_wsel_outlet = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_wsel_outlet.as_deref(),
-        us_result.culvert_wsel_outlet.as_deref(),
-    );
-    let culvert_q_barrels = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_q_barrels.as_deref(),
-        us_result.culvert_q_barrels.as_deref(),
-    );
-    let culvert_q_weirs = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_q_weirs.as_deref(),
-        us_result.culvert_q_weirs.as_deref(),
-    );
-    let culvert_barrel_depths = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_barrel_depths.as_deref(),
-        us_result.culvert_barrel_depths.as_deref(),
-    );
-    let culvert_barrel_velocities = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_barrel_velocities.as_deref(),
-        us_result.culvert_barrel_velocities.as_deref(),
-    );
-    let culvert_barrel_froude = merge_culvert_f64(
-        inputs.culvert_stations.as_deref(),
-        ds_result.culvert_barrel_froude.as_deref(),
-        us_result.culvert_barrel_froude.as_deref(),
-    );
+    /// Mean bed of the main channel: the level less the mean depth of its wet part.
+    fn mean_bed(&self, level: f64) -> f64 {
+        let (x, y) = (&self.xs.x, &self.xs.y);
+        let banks = self.xs.is_overbank.as_ref().filter(|f| f.len() == x.len()).and_then(|f| {
+            Some((x[f.iter().position(|o| !o)?], x[f.iter().rposition(|o| !o)?]))
+        });
+        let (left, right) = banks.unwrap_or((x[0], x[x.len() - 1]));
+        let (mut area, mut width) = (0.0, 0.0);
+        for i in 1..x.len() {
+            if x[i - 1] < left - 1e-9 || x[i] > right + 1e-9 || x[i] - x[i - 1] < 1e-9 {
+                continue;
+            }
+            let (a, b) = (level - y[i - 1], level - y[i]);
+            let wet = if a.min(b) >= 0.0 { 1.0 } else { (a.max(b) / (a - b).abs()).clamp(0.0, 1.0) };
+            let w = wet * (x[i] - x[i - 1]);
+            width += w;
+            area += w * 0.5 * (a.max(0.0) + b.max(0.0));
+        }
+        if width > 0.0 { level - area / width } else { self.bed }
+    }
 
-    let inline_structure_wsel_inlet = merge_culvert_f64(
-        inputs.inline_structure_stations.as_deref(),
-        ds_result.inline_structure_wsel_inlet.as_deref(),
-        us_result.inline_structure_wsel_inlet.as_deref(),
-    );
-    let inline_structure_wsel_outlet = merge_culvert_f64(
-        inputs.inline_structure_stations.as_deref(),
-        ds_result.inline_structure_wsel_outlet.as_deref(),
-        us_result.inline_structure_wsel_outlet.as_deref(),
-    );
-    let inline_structure_q_weirs = merge_culvert_f64(
-        inputs.inline_structure_stations.as_deref(),
-        ds_result.inline_structure_q_weirs.as_deref(),
-        us_result.inline_structure_q_weirs.as_deref(),
-    );
+    /// Energy level at a water level, both metric.
+    pub(crate) fn energy(&self, level: f64) -> f64 {
+        let row = self.table.interpolate(level);
+        let area = flow_area_for_row(&row);
+        if area < 1e-6 { level } else { level + row.alpha * (self.q / area).powi(2) / (2.0 * G_METRIC) }
+    }
 
-    let mut warnings = ds_result.warnings;
-    warnings.extend(us_result.warnings);
-    warnings.extend(trib_result.warnings.iter().map(|w| format!("Tributary: {w}")));
-
-    SteadyResult {
-        warnings,
-        wsel: out_wsel,
-        critical_wsel: out_yc,
-        velocity: out_vel,
-        area: out_area,
-        froude: out_fr,
-        top_width: out_top_width,
-        eg_slope: out_eg_slope,
-        tributary_wsel: Some(trib_result.wsel),
-        tributary_velocity: Some(trib_result.velocity),
-        tributary_froude: Some(trib_result.froude),
-        culvert_control_types,
-        culvert_wsel_inlet,
-        culvert_wsel_outlet,
-        culvert_q_barrels,
-        culvert_q_weirs,
-        culvert_barrel_depths,
-        culvert_barrel_velocities,
-        culvert_barrel_froude,
-        inline_structure_wsel_inlet,
-        inline_structure_wsel_outlet,
-        inline_structure_q_weirs,
+    fn section(&self) -> ReachSection<'_> {
+        ReachSection { table: &self.table, xs: &self.xs }
     }
 }
 
-fn merge_culvert_f64(
-    stations: Option<&[f64]>,
-    ds: Option<&[f64]>,
-    us: Option<&[f64]>,
-) -> Option<Vec<f64>> {
-    let n = stations?.len();
-    if n == 0 {
+/// The water level (metric) in all reaches above a junction at which the forces along the
+/// direction of the flow below it balance (HEC-RAS momentum method, with friction and weight).
+/// `above` holds each reach's last section, its angle in degrees and its distance (m).
+/// `None` when the flow below cannot hold the water above critical depth.
+fn momentum_level(below: &Node, level: f64, above: &[(Node, f64, f64)]) -> Option<f64> {
+    let down = section_force(&below.section(), level)?;
+    let force = |f: &crate::solvers::bridge::four_section::SectionForce, q: f64| {
+        f.beta * q * q / (G_METRIC * f.area) + f.moment
+    };
+    // Force from above minus the force below.
+    let excess = |w: f64| -> Option<f64> {
+        let mut sum = -force(&down, below.q);
+        for (node, angle, length) in above {
+            let up = section_force(&node.section(), w)?;
+            let along = angle.to_radians().cos();
+            let friction = ((node.q + below.q) / (up.conveyance + down.conveyance)).powi(2);
+            let slope = if *length > 0.0 { (node.mean_bed(w) - below.mean_bed(level)) / length } else { 0.0 };
+            let share = if below.q.abs() > 0.0 { node.q / below.q } else { 0.0 };
+            sum += force(&up, node.q) * along
+                + (slope - friction) * 0.5 * length * (up.area * along + down.area * share);
+        }
+        Some(sum)
+    };
+    let start = above.iter().map(|(node, ..)| node.critical).fold(f64::NEG_INFINITY, f64::max);
+    const STEP: f64 = 0.02;
+    let mut low = start;
+    if excess(low)? >= 0.0 {
         return None;
     }
-    let mut out = vec![0.0; n];
-    for i in 0..n {
-        if let Some(ds_vals) = ds {
-            if i < ds_vals.len() && ds_vals[i].abs() > 1e-12 {
-                out[i] = ds_vals[i];
+    for _ in 0..5000 {
+        let mut high = low + STEP;
+        if excess(high)? >= 0.0 {
+            for _ in 0..50 {
+                let mid = 0.5 * (low + high);
+                if excess(mid)? >= 0.0 { high = mid } else { low = mid }
             }
+            return Some(0.5 * (low + high));
         }
-        if let Some(us_vals) = us {
-            if i < us_vals.len() && us_vals[i].abs() > 1e-12 {
-                out[i] = us_vals[i];
-            }
-        }
+        low = high;
     }
-    if out.iter().all(|v| v.abs() < 1e-12) {
-        None
-    } else {
-        Some(out)
-    }
+    None
 }
 
-fn merge_culvert_controls(
-    stations: Option<&[f64]>,
-    ds: Option<&[String]>,
-    us: Option<&[String]>,
-) -> Option<Vec<String>> {
-    let n = stations?.len();
-    if n == 0 {
-        return None;
+/// A river and everything that joins it, solved from its mouth upstream.
+///
+/// `flow_rate` and `flow_rates` are the river's own flow; below every junction the outflow of the
+/// reaches that join there is added.
+pub fn solve_steady_junction(inputs: &SteadyInputs) -> SteadyResult {
+    let mut tributaries: Vec<Tributary> = Vec::new();
+    let single = has_tributary_junction(inputs);
+    if single {
+        tributaries.push(single_tributary(inputs));
     }
-    let mut out = vec![String::new(); n];
-    for i in 0..n {
-        if let Some(ds_types) = ds {
-            if i < ds_types.len() && !ds_types[i].is_empty() {
-                out[i] = ds_types[i].clone();
+    tributaries.extend(inputs.tributaries.iter().flatten().cloned());
+
+    let mut solved: Vec<Option<SteadyResult>> = vec![None; tributaries.len()];
+    let refs: Vec<(usize, &Tributary)> = tributaries.iter().enumerate().collect();
+    let mut result = solve_river(inputs, &refs, &mut solved);
+    let mut solved: Vec<SteadyResult> = solved.into_iter().flatten().collect();
+    for (i, reach) in solved.iter().enumerate() {
+        let name = if solved.len() > 1 { format!("Tributary {}", i + 1) } else { "Tributary".to_string() };
+        result.warnings.extend(reach.warnings.iter().map(|w| format!("{name}: {w}")));
+    }
+    if inputs.regime != 0 {
+        result.warnings.push("Rivers with tributaries are solved as subcritical flow.".to_string());
+    }
+    if single {
+        let first = solved.remove(0);
+        result.tributary_wsel = Some(first.wsel);
+        result.tributary_velocity = Some(first.velocity);
+        result.tributary_froude = Some(first.froude);
+    }
+    if inputs.tributaries.is_some() {
+        result.tributaries = Some(solved);
+    }
+    result
+}
+
+/// Solves the river up to its lowest junction, then each reach above that junction.
+fn solve_river(
+    inputs: &SteadyInputs,
+    tributaries: &[(usize, &Tributary)],
+    solved: &mut [Option<SteadyResult>],
+) -> SteadyResult {
+    let Some(at) = tributaries.iter().map(|(_, t)| t.junction_station).min_by(f64::total_cmp) else {
+        return solve_steady_single_reach(&SteadyInputs { regime: 0, ..without_junctions(inputs) });
+    };
+    let sections = &inputs.cross_sections;
+    let junction = (0..sections.len())
+        .min_by(|&a, &b| (sections[a].station - at).abs().total_cmp(&(sections[b].station - at).abs()))
+        .expect("a river has cross sections");
+    let (here, above): (Vec<_>, Vec<_>) =
+        tributaries.iter().copied().partition(|(_, t)| t.junction_station <= at + STATION_TOL);
+    let joining: f64 = here.iter().map(|(_, t)| outflow(&t.reach)).sum();
+    let from_above: f64 = above.iter().map(|(_, t)| outflow(&t.reach)).sum();
+
+    let is_below = |i: &usize| sections[*i].station <= at + STATION_TOL;
+    let (below, mut upper): (Vec<usize>, Vec<usize>) = (0..sections.len()).partition(is_below);
+    let mut down_inputs = part(inputs, &below, joining + from_above);
+    (down_inputs.upstream_wsel, down_inputs.upstream_bc_type) = (None, None);
+    let down = solve_steady_single_reach(&down_inputs);
+    let junction_below = below.iter().position(|&i| i == junction).expect("the junction section is below");
+    let level = down.wsel[junction_below];
+    let below_flow = own_flow(inputs, junction) + joining + from_above;
+
+    let (method, main_angle) = (here[0].1.junction_method, here[0].1.main_angle);
+    let mut warnings = Vec::new();
+    let mut upper_level = level;
+    if method == MOMENTUM {
+        let scale = if sections[junction].unit_system == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+        let mut nodes: Vec<(Node, f64, f64)> = here
+            .iter()
+            .map(|(_, t)| {
+                let mouth = lowest_section(&t.reach.cross_sections);
+                (Node::new(&t.reach, mouth, outflow(&t.reach)), t.angle, t.junction_length.max(0.0) * scale)
+            })
+            .collect();
+        if let Some(&last) = upper.iter().min_by(|&&a, &&b| sections[a].station.total_cmp(&sections[b].station)) {
+            let length = (sections[last].station - sections[junction].station) * scale;
+            nodes.push((Node::new(inputs, last, own_flow(inputs, last) + from_above), main_angle, length));
+        }
+        match momentum_level(&Node::new(inputs, junction, below_flow), level * scale, &nodes) {
+            Some(w) => upper_level = w / scale,
+            None => warnings.push(format!(
+                "Momentum could not be balanced at the junction at station {at:.2}; the water level below it was used above it."
+            )),
+        }
+    }
+
+    // The energy method starts every upper reach at the junction section with the combined flow,
+    // so the step across the junction has losses. With one level it starts there with its own flow.
+    if method != MOMENTUM {
+        upper.push(junction);
+    }
+    let up = (!upper.is_empty()).then(|| {
+        let mut up_inputs = part(inputs, &upper, 0.0);
+        if method == ENERGY {
+            if let Some(last) = up_inputs.flow_rates.as_mut().and_then(|q| q.last_mut()) {
+                *last += joining;
             }
         }
-        if let Some(us_types) = us {
-            if i < us_types.len() && !us_types[i].is_empty() {
-                out[i] = us_types[i].clone();
+        set_mouth_level(&mut up_inputs, upper_level);
+        solve_river(&up_inputs, &above, solved)
+    });
+
+    for (slot, tributary) in &here {
+        let mut reach = (*tributary.reach).clone();
+        let own_sections = reach.cross_sections.len();
+        if method == ENERGY {
+            add_junction_section(&mut reach, inputs, junction, tributary.junction_length, below_flow);
+        }
+        set_mouth_level(&mut reach, if method == MOMENTUM { upper_level } else { level });
+        let mut result = solve_steady(&reach);
+        for values in section_values(&mut result) {
+            values.truncate(own_sections);
+        }
+        solved[*slot] = Some(result);
+    }
+
+    let mut result = merge(inputs, &below, down, &upper, up, at);
+    result.warnings.extend(warnings);
+    result
+}
+
+/// Puts the junction section, with the flow below the junction, at the mouth of `reach`.
+fn add_junction_section(reach: &mut SteadyInputs, main: &SteadyInputs, junction: usize, length: f64, flow: f64) {
+    let n = reach.cross_sections.len();
+    let mouth = lowest_section(&reach.cross_sections);
+    let mut section = main.cross_sections[junction].clone();
+    section.station = reach.cross_sections[mouth].station - length.max(0.01);
+    // What joins the reach itself is added later.
+    let joined = outflow(reach) - own_flow(reach, mouth);
+    let mut flows: Vec<f64> = (0..n).map(|i| own_flow(reach, i)).collect();
+    flows.push(flow - joined);
+    reach.flow_rates = Some(flows);
+    for (own, from) in [
+        (&mut reach.levee_left_stations, &main.levee_left_stations),
+        (&mut reach.levee_left_elevations, &main.levee_left_elevations),
+        (&mut reach.levee_right_stations, &main.levee_right_stations),
+        (&mut reach.levee_right_elevations, &main.levee_right_elevations),
+    ] {
+        let value = from.as_ref().and_then(|v| v.get(junction)).copied().unwrap_or(0.0);
+        if own.is_some() || value != 0.0 {
+            let values = own.get_or_insert_with(Vec::new);
+            values.resize(n, 0.0);
+            values.push(value);
+        }
+    }
+    for lengths in [&mut reach.reach_lengths_left, &mut reach.reach_lengths_right].into_iter().flatten() {
+        lengths.resize(n, 0.0);
+        lengths[mouth] = length.max(0.01);
+        lengths.push(0.0);
+    }
+    reach.cross_sections.push(section);
+}
+
+/// The values a result has for every cross section.
+fn section_values(r: &mut SteadyResult) -> [&mut Vec<f64>; 7] {
+    [
+        &mut r.wsel,
+        &mut r.critical_wsel,
+        &mut r.velocity,
+        &mut r.area,
+        &mut r.froude,
+        &mut r.top_width,
+        &mut r.eg_slope,
+    ]
+}
+
+/// One result for the river from the parts below and above a junction at station `at`.
+/// The junction section itself belongs to the part below.
+fn merge(
+    inputs: &SteadyInputs,
+    below: &[usize],
+    mut down: SteadyResult,
+    upper: &[usize],
+    up: Option<SteadyResult>,
+    at: f64,
+) -> SteadyResult {
+    let mut out = down.clone();
+    let n = inputs.cross_sections.len();
+    for (values, from) in section_values(&mut out).into_iter().zip(section_values(&mut down)) {
+        *values = vec![0.0; n];
+        for (&i, v) in below.iter().zip(from.iter()) {
+            values[i] = *v;
+        }
+    }
+    let Some(mut up) = up else { return out };
+    for (values, from) in section_values(&mut out).into_iter().zip(section_values(&mut up)) {
+        for (&i, v) in upper.iter().zip(from.iter()).filter(|(i, _)| !below.contains(i)) {
+            values[i] = *v;
+        }
+    }
+    out.warnings.extend(up.warnings);
+
+    /// Values per structure, from the part that holds the structure.
+    fn pick<T: Clone>(out: &mut Option<Vec<T>>, up: Option<Vec<T>>, stations: &Option<Vec<f64>>, at: f64) {
+        let Some(up) = up else { return };
+        let values = out.get_or_insert_with(|| up.clone());
+        for (i, _) in stations.iter().flatten().enumerate().filter(|(_, &s)| s > at) {
+            if let (Some(v), Some(u)) = (values.get_mut(i), up.get(i)) {
+                *v = u.clone();
             }
         }
     }
-    if out.iter().all(|s| s.is_empty()) {
-        None
-    } else {
-        Some(out)
-    }
+    let (bridges, culverts, weirs) =
+        (&inputs.bridge_stations, &inputs.culvert_stations, &inputs.inline_structure_stations);
+    pick(&mut out.bridge_flow_types, up.bridge_flow_types, bridges, at);
+    pick(&mut out.bridge_q_weirs, up.bridge_q_weirs, bridges, at);
+    pick(&mut out.culvert_control_types, up.culvert_control_types, culverts, at);
+    pick(&mut out.culvert_wsel_inlet, up.culvert_wsel_inlet, culverts, at);
+    pick(&mut out.culvert_wsel_outlet, up.culvert_wsel_outlet, culverts, at);
+    pick(&mut out.culvert_q_barrels, up.culvert_q_barrels, culverts, at);
+    pick(&mut out.culvert_q_weirs, up.culvert_q_weirs, culverts, at);
+    pick(&mut out.culvert_barrel_depths, up.culvert_barrel_depths, culverts, at);
+    pick(&mut out.culvert_barrel_velocities, up.culvert_barrel_velocities, culverts, at);
+    pick(&mut out.culvert_barrel_froude, up.culvert_barrel_froude, culverts, at);
+    pick(&mut out.inline_structure_wsel_inlet, up.inline_structure_wsel_inlet, weirs, at);
+    pick(&mut out.inline_structure_wsel_outlet, up.inline_structure_wsel_outlet, weirs, at);
+    pick(&mut out.inline_structure_q_weirs, up.inline_structure_q_weirs, weirs, at);
+    pick(&mut out.inline_structure_q_gates, up.inline_structure_q_gates, weirs, at);
+    out
 }
 
 #[cfg(test)]
@@ -394,20 +461,25 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_culvert_controls() {
-        let merged = merge_culvert_controls(
-            Some(&[100.0, 50.0]),
-            Some(&[String::new(), "outlet".to_string()]),
-            Some(&["inlet".to_string(), String::new()]),
-        )
+    fn energy_method_adds_losses_across_the_junction() {
+        let mut inputs: SteadyInputs = serde_json::from_value(serde_json::json!({
+            "cross_sections": [], "flow_rate": 20.0, "num_slices": 100, "regime": 0,
+            "tributary_flow_rate": 10.0, "junction_main_station": 100.0, "downstream_wsel": 2.0,
+        }))
         .unwrap();
-        assert_eq!(merged, vec!["inlet", "outlet"]);
-        assert!(merge_culvert_controls(
-            Some(&[100.0]),
-            Some(&[String::new()]),
-            Some(&[String::new()])
-        )
-        .is_none());
+        inputs.cross_sections = vec![rect(200.0, 0.2, 0.03), rect(100.0, 0.1, 0.03), rect(0.0, 0.0, 0.03)];
+        inputs.tributary_cross_sections = Some(vec![rect(100.0, 0.2, 0.03), rect(0.0, 0.1, 0.03)]);
+        let level = solve_steady_junction(&inputs);
+        inputs.junction_method = Some(1);
+        inputs.junction_tributary_length = Some(50.0);
+        let energy = solve_steady_junction(&inputs);
+
+        assert_eq!(level.wsel[1], energy.wsel[1]);
+        let tributary = energy.tributary_wsel.unwrap();
+        assert_eq!(tributary.len(), 2);
+        // Slower water upstream stands higher than at the junction.
+        assert!(tributary[1] > level.tributary_wsel.unwrap()[1] + 0.01);
+        assert!(energy.wsel[0] > level.wsel[0]);
     }
 
     fn us_rect(station: f64, bed: f64, n: f64) -> CrossSection {
@@ -517,7 +589,7 @@ mod tests {
         let result = solve_steady_junction(&inputs);
 
         // Junction WSEL shared between main and trib mouth solve
-        let j_idx = find_section_index(&inputs.cross_sections, 500.0).unwrap();
+        let j_idx = 1;
         let trib_mouth_idx = 2; // station 400 is downstream end of trib
         assert!(
             (result.wsel[j_idx] - result.tributary_wsel.as_ref().unwrap()[trib_mouth_idx]).abs()
@@ -526,7 +598,7 @@ mod tests {
         );
 
         // Downstream of junction should reflect combined discharge (higher velocity than upstream at same depth trend)
-        let ds_idx = find_section_index(&inputs.cross_sections, 0.0).unwrap();
+        let ds_idx = 2;
         let us_idx = j_idx;
         assert!(
             result.velocity[ds_idx] > result.velocity[us_idx],
@@ -536,5 +608,81 @@ mod tests {
         for &fr in result.tributary_froude.as_ref().unwrap() {
             assert!(fr < 1.0, "Tributary should remain subcritical, got Fr={fr}");
         }
+    }
+
+    /// A river with two sections above, at and below station 100, and `tributaries`.
+    fn river(tributaries: Vec<Tributary>) -> SteadyInputs {
+        SteadyInputs {
+            cross_sections: vec![rect(300.0, 0.3, 0.03), rect(200.0, 0.2, 0.03), rect(100.0, 0.1, 0.03), rect(0.0, 0.0, 0.03)],
+            flow_rate: 20.0,
+            num_slices: Some(100),
+            downstream_wsel: Some(2.5),
+            tributaries: Some(tributaries),
+            ..Default::default()
+        }
+    }
+
+    fn tributary(flow_rate: f64, junction_station: f64, junction_method: i32) -> Tributary {
+        Tributary {
+            reach: Box::new(SteadyInputs {
+                cross_sections: vec![rect(100.0, 0.4, 0.03), rect(0.0, 0.3, 0.03)],
+                flow_rate,
+                num_slices: Some(100),
+                ..Default::default()
+            }),
+            junction_station,
+            junction_method,
+            junction_length: 50.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn single_tributary_inputs_equal_one_listed_reach() {
+        for method in 0..=2 {
+            let listed = solve_steady(&river(vec![tributary(8.0, 100.0, method)]));
+            let mut inputs = river(vec![]);
+            inputs.tributaries = None;
+            inputs.tributary_cross_sections = Some(tributary(8.0, 100.0, 0).reach.cross_sections);
+            inputs.tributary_flow_rate = Some(8.0);
+            inputs.junction_main_station = Some(100.0);
+            inputs.junction_method = Some(method);
+            inputs.junction_tributary_length = Some(50.0);
+            let single = solve_steady(&inputs);
+            assert_eq!(single.wsel, listed.wsel);
+            assert_eq!(single.tributary_wsel.unwrap(), listed.tributaries.unwrap()[0].wsel);
+        }
+    }
+
+    #[test]
+    fn flows_add_up_over_two_junctions_and_a_nested_reach() {
+        for method in 0..=2 {
+            let mut creek = tributary(4.0, 200.0, method);
+            creek.reach.cross_sections.insert(0, rect(200.0, 0.5, 0.03));
+            creek.reach.tributaries = Some(vec![tributary(3.0, 100.0, method)]);
+            let result = solve_steady(&river(vec![creek, tributary(5.0, 100.0, method)]));
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            let flow = |r: &SteadyResult, i: usize| r.velocity[i] * r.area[i];
+            for (i, q) in [20.0, 27.0, 32.0, 32.0].into_iter().enumerate() {
+                assert!((flow(&result, i) - q).abs() < 1e-6, "method {method} section {i}: {}", flow(&result, i));
+            }
+            let reaches = result.tributaries.as_ref().unwrap();
+            for (i, q) in [4.0, 7.0, 7.0].into_iter().enumerate() {
+                assert!((flow(&reaches[0], i) - q).abs() < 1e-6);
+            }
+            assert_eq!(reaches[0].tributaries.as_ref().unwrap()[0].wsel.len(), 2);
+            // Momentum balances the width of all channels, so only these two keep the levels close.
+            assert!(method == MOMENTUM || (0.0..0.2).contains(&(reaches[1].wsel[1] - result.wsel[2])));
+        }
+    }
+
+    #[test]
+    fn momentum_raises_the_level_more_for_a_tributary_at_an_angle() {
+        let level = |angle: f64| {
+            let mut t = tributary(15.0, 100.0, MOMENTUM);
+            t.angle = angle;
+            solve_steady(&river(vec![t])).wsel[1]
+        };
+        assert!(level(90.0) > level(45.0) + 1e-3 && level(45.0) > level(0.0) + 1e-3);
     }
 }

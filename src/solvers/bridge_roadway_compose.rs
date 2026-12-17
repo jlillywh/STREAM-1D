@@ -1130,9 +1130,9 @@ mod tests {
             bridge_low_chords: Some(vec![5.0]),
             bridge_high_chords: Some(vec![6.5]),
             bridge_low_flow_methods: Some(vec![3]),
-            bridge_opening_reach_station_origins: Some(vec![10.0]),
-            bridge_upstream_cross_sections: Some(vec![bu]),
-            bridge_downstream_cross_sections: Some(vec![face(48.0)]),
+            bridge_opening_reach_station_origins: Some(vec![Some(10.0)]),
+            bridge_upstream_cross_sections: Some(vec![Some(bu)]),
+            bridge_downstream_cross_sections: Some(vec![Some(face(48.0))]),
             bridge_roadway_embankments: Some(vec![Some(sample_embankment())]),
             ..Default::default()
         };

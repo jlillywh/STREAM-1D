@@ -14,9 +14,9 @@ fn test_sluice_gate_cd_increases_with_submergence() {
 #[test]
 fn test_bradley_submergence_reduces_weir_factor() {
     assert!((bradley_weir_submergence_factor(0.0) - 1.0).abs() < 1e-6);
-    assert!(bradley_weir_submergence_factor(0.9) < bradley_weir_submergence_factor(0.5));
-    assert!(bradley_weir_submergence_factor(0.95) < 0.3);
-    assert!(bradley_weir_submergence_factor(0.99) <= 0.08);
+    for (submergence, factor) in [(0.5, 1.0), (0.84, 0.985), (0.91, 0.905), (0.96, 0.72), (1.0, 0.0)] {
+        assert!((bradley_weir_submergence_factor(submergence) - factor).abs() < 1e-9);
+    }
 }
 #[test]
 fn test_bu_bd_min_opening_weighting_for_pressure_flow() {

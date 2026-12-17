@@ -26,7 +26,8 @@ fn shift_ineffective_stations(
 ) -> IneffectiveFlowAreas {
     let shift = |b: IneffectiveBlock| IneffectiveBlock {
         station: b.station + station_offset,
-        elevation: b.elevation,
+        start: b.start.map(|start| start + station_offset),
+        ..b
     };
     IneffectiveFlowAreas {
         left_blocks: areas.left_blocks.iter().copied().map(shift).collect(),
@@ -645,12 +646,14 @@ pub fn interior_from_steady(
             .bridge_upstream_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         bd: inputs
             .bridge_downstream_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         internal: inputs
             .bridge_internal_cross_sections
             .as_ref()
@@ -661,7 +664,8 @@ pub fn interior_from_steady(
             .bridge_opening_reach_station_origins
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         opening_anchor_mode: inputs
             .bridge_opening_anchor_modes
             .as_ref()
@@ -672,37 +676,44 @@ pub fn interior_from_steady(
             .bridge_opening_anchor_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         approach: inputs
             .bridge_approach_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         departure: inputs
             .bridge_departure_cross_sections
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         approach_reach_station: inputs
             .bridge_approach_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         departure_reach_station: inputs
             .bridge_departure_reach_stations
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .copied(),
+            .copied()
+            .flatten(),
         approach_guide_banks: inputs
             .bridge_approach_guide_banks
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
         departure_guide_banks: inputs
             .bridge_departure_guide_banks
             .as_ref()
             .and_then(|v| v.get(b_idx))
-            .cloned(),
+            .cloned()
+            .flatten(),
     }
 }
 
@@ -1144,6 +1155,35 @@ fn bridge_length_user_steady(inputs: &crate::solvers::steady::SteadyInputs, b_id
         .unwrap_or(0.0)
 }
 
+/// Reach ends of bridge `b_idx`: its faces, or the cross sections around it for the four-section
+/// method.
+fn bridge_interval_ends(
+    inputs: &crate::solvers::steady::SteadyInputs,
+    b_idx: usize,
+    center: f64,
+    raw_units: UnitSystem,
+    interior: &BridgeInteriorInput,
+) -> BridgeFaceStations {
+    if crate::solvers::steady::bridge_uses_four_sections(inputs, b_idx) {
+        let stations = inputs.cross_sections.iter().map(|xs| xs.station);
+        let above = stations.clone().filter(|&s| s > center).fold(f64::INFINITY, f64::min);
+        let below = stations.filter(|&s| s <= center).fold(f64::NEG_INFINITY, f64::max);
+        if above.is_finite() && below.is_finite() {
+            return BridgeFaceStations {
+                bu_station_m: user_length_to_metric(above, raw_units),
+                bd_station_m: user_length_to_metric(below, raw_units),
+            };
+        }
+    }
+    resolve_bridge_face_stations_metric(
+        center,
+        raw_units,
+        interior.bu.as_ref(),
+        interior.bd.as_ref(),
+        bridge_length_user_steady(inputs, b_idx),
+    )
+}
+
 /// Insert BU/BD/internal nodes and return bridge interval index per bridge (`None` if unmatched).
 pub fn apply_bridge_reach_layout_steady(
     inputs: &crate::solvers::steady::SteadyInputs,
@@ -1162,14 +1202,11 @@ pub fn apply_bridge_reach_layout_steady(
 
     for (b_idx, &center) in centers.iter().enumerate() {
         let interior = interior_from_steady(inputs, b_idx);
-        let faces = resolve_bridge_face_stations_metric(
-            center,
-            raw_units,
-            interior.bu.as_ref(),
-            interior.bd.as_ref(),
-            bridge_length_user_steady(inputs, b_idx),
-        );
+        let faces = bridge_interval_ends(inputs, b_idx, center, raw_units, &interior);
         face_list.push(faces);
+        if crate::solvers::steady::bridge_uses_four_sections(inputs, b_idx) {
+            continue;
+        }
         all_cuts.extend(layout_cuts_for_bridge(
             &interior,
             faces,
@@ -1227,24 +1264,22 @@ pub fn re_resolve_bridge_intervals(
         .enumerate()
         .map(|(b_idx, &center)| {
             let interior = interior_from_steady(inputs, b_idx);
-            let faces = resolve_bridge_face_stations_metric(
-                center,
-                raw_units,
-                interior.bu.as_ref(),
-                interior.bd.as_ref(),
-                bridge_length_user_steady(inputs, b_idx),
-            );
+            let faces = bridge_interval_ends(inputs, b_idx, center, raw_units, &interior);
             find_bridge_face_interval(faces, stations)
         })
         .collect()
 }
 
 /// Re-map original cross-section indices after layout nodes are inserted.
+///
+/// Returns the stations that a structure covers: those sections are no longer in the profile and
+/// take the nearest one that is.
 pub fn refresh_original_to_densified(
     original_stations: &[f64],
     densified_stations: &[f64],
     original_to_densified: &mut [usize],
-) {
+) -> Vec<f64> {
+    let mut covered = Vec::new();
     for (orig_idx, slot) in original_to_densified.iter_mut().enumerate() {
         let target = original_stations[orig_idx];
         if let Some(i) = densified_stations
@@ -1252,8 +1287,15 @@ pub fn refresh_original_to_densified(
             .position(|&s| (s - target).abs() <= STRUCTURE_STATION_TOL)
         {
             *slot = i;
+        } else {
+            covered.push(target);
+            let distance = |i: usize| (densified_stations[i] - target).abs();
+            *slot = (0..densified_stations.len())
+                .min_by(|&a, &b| distance(a).total_cmp(&distance(b)))
+                .unwrap_or(0);
         }
     }
+    covered
 }
 
 pub fn bridge_intervals_from_faces(face_intervals: &[Option<usize>]) -> Vec<(usize, usize)> {
@@ -1888,14 +1930,14 @@ mod tests {
         use crate::solvers::steady::SteadyInputs;
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_approach_guide_banks: Some(vec![GuideBanks {
+            bridge_approach_guide_banks: Some(vec![Some(GuideBanks {
                 left_toe: Some(GuideBankToe {
                     station: 12.0,
                     elevation: 0.0,
                 }),
                 ..Default::default()
-            }]),
-            bridge_departure_reach_stations: Some(vec![40.0]),
+            })]),
+            bridge_departure_reach_stations: Some(vec![Some(40.0)]),
             ..Default::default()
         };
         let interior = interior_from_steady(&inputs, 0);
@@ -2181,7 +2223,7 @@ mod tests {
             bridge_lengths: Some(vec![10.0]),
             bridge_ineffective_left_stations_upstream: Some(vec![vec![5.0]]),
             bridge_ineffective_left_elevations_upstream: Some(vec![vec![3.0]]),
-            bridge_opening_reach_station_origins: Some(vec![0.0]),
+            bridge_opening_reach_station_origins: Some(vec![Some(0.0)]),
             densify_reach_modifier_policy: Some(1),
             ..Default::default()
         };
@@ -2252,11 +2294,11 @@ mod tests {
     fn test_remove_internal_nodes_inside_bounds_direct() {
         let mut stations = vec![100.0, 80.0, 50.0, 20.0, 0.0];
         let mut tables = vec![
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
-            GeometryTable { rows: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
+            GeometryTable { rows: vec![], above: vec![], levee_left: None, levee_right: None },
         ];
         let mut z_mins = vec![0.0, 0.0, 0.0, 0.0, 0.0];
         let mut xs = vec![None, None, None, None, None];

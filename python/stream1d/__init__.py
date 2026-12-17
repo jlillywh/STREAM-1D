@@ -34,7 +34,7 @@ class CrossSection:
         unit_system: str = "Metric",
         is_overbank: Optional[List[bool]] = None,
         blocked_obstructions: Optional[List[Dict[str, List[float]]]] = None,
-        ineffective_flow_areas: Optional[Dict[str, List[Dict[str, float]]]] = None,
+        ineffective_flow_areas: Optional[Dict[str, List[Dict[str, Any]]]] = None,
         coeff_contraction: Optional[float] = None,
         coeff_expansion: Optional[float] = None,
         guide_banks: Optional[Dict[str, Any]] = None,
@@ -81,9 +81,11 @@ def _cross_sections_to_dict(items: list) -> list:
 
 
 def _to_plain(value: Any) -> Any:
-    """Convert any `CrossSection` inside nested lists to its dict form."""
+    """Convert any `CrossSection` or `SteadyInputs` inside lists and dicts to its dict form."""
     if isinstance(value, (list, tuple)):
         return [_to_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _to_plain(v) for k, v in value.items()}
     return value.to_dict() if hasattr(value, "to_dict") else value
 
 
@@ -118,6 +120,10 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'inline_structure_departure_reach_stations',
     'inline_structure_roadway_stations',
     'inline_structure_roadway_elevations',
+    'inline_structure_gates',
+    'inline_structure_weir_shapes',
+    'inline_structure_design_heads',
+    'inline_structure_crest_on_section',
     'bridge_opening_blockage_factors',
     'bridge_pier_debris_widths',
     'bridge_pier_debris_heights',
@@ -145,6 +151,22 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'bridge_departure_guide_banks',
     'bridge_roadway_embankments',
     'friction_slope_method',
+    'bridge_computation_methods',
+    'bridge_upstream_distances',
+    'bridge_deck_stations_downstream',
+    'bridge_deck_low_elevations_downstream',
+    'bridge_deck_high_elevations_downstream',
+    'bridge_pier_drag_coeffs',
+    'bridge_pier_stations_downstream',
+    'bridge_yarnell_coeffs',
+    'bridge_min_weir_elevations',
+    'junction_method',
+    'junction_tributary_length',
+    'junction_tributary_angle',
+    'junction_main_angle',
+    'tributaries',
+    'lateral_structures',
+    'lateral_flow_removed',
 )
 
 
@@ -551,6 +573,19 @@ def solve_steady(inputs: Any) -> dict:
     json_in = json.dumps(payload)
     json_out = _stream1d.solve_steady_json(json_in)
     return json.loads(json_out)
+
+def solve_unsteady(inputs: dict) -> dict:
+    """
+    Simulates unsteady flow. `inputs` is a dict with `reach` (a SteadyInputs instance or dict), `time_step`
+    and `duration` in seconds, `upstream` (one hydrograph `{"kind": 0, "times": [...], "values": [...]}`
+    per reach; kind 0 = flow, 1 = water level) and the options described in `docs/reference/equations.md` section 4.
+    Returns `times`, `reaches` (each with `wsel`, `flow`, `velocity` per output time and the maxima),
+    the volume balance, `completed` and `warnings`.
+    """
+    payload = dict(inputs)
+    if hasattr(payload.get("reach"), "to_dict"):
+        payload["reach"] = payload["reach"].to_dict()
+    return json.loads(_stream1d.solve_unsteady_json(json.dumps(payload)))
 
 def compute_culvert_rating_curve(payload: Any) -> dict:
     """

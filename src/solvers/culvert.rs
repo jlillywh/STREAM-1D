@@ -303,6 +303,12 @@ fn horseshoe_crown_depth(span: f64, rise: f64, invert_depth: f64) -> f64 {
     }
 }
 
+/// Width of a circular arc at distance `d` from its apex, for an arc `span` wide and `height` high.
+fn arc_chord(span: f64, height: f64, d: f64) -> f64 {
+    let r = span * span / (8.0 * height) + height / 2.0;
+    (2.0 * (2.0 * r * d - d * d).max(0.0).sqrt()).min(span)
+}
+
 /// Top water width at depth `y` (ft above invert) for extended shapes.
 fn extended_shape_width(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f64 {
     if y <= 0.0 || span <= 0.0 || rise <= 0.0 {
@@ -330,20 +336,14 @@ fn extended_shape_width(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f6
             if yi >= crown_h {
                 return 0.0;
             }
-            let r = span * span / (8.0 * crown_h) + crown_h / 2.0;
-            (2.0 * (2.0 * r * yi - yi * yi).max(0.0).sqrt()).min(span)
+            arc_chord(span, crown_h, crown_h - yi)
         }
         CulvertShape::Horseshoe => {
             let h_i = horseshoe_invert_depth(span, rise);
             let h_c = horseshoe_crown_depth(span, rise, h_i);
             let spring_top = rise - h_c;
             if y_clamp <= h_i {
-                let ri = span / 2.0;
-                let dy = ri - y_clamp;
-                if dy.abs() >= ri {
-                    return 0.0;
-                }
-                2.0 * (ri * ri - dy * dy).max(0.0).sqrt()
+                arc_chord(span, h_i, y_clamp)
             } else if y_clamp <= spring_top {
                 span
             } else {
@@ -351,8 +351,7 @@ fn extended_shape_width(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f6
                 if yi >= h_c {
                     return 0.0;
                 }
-                let r = span * span / (8.0 * h_c) + h_c / 2.0;
-                (2.0 * (2.0 * r * yi - yi * yi).max(0.0).sqrt()).min(span)
+                arc_chord(span, h_c, h_c - yi)
             }
         }
         _ => 0.0,
@@ -880,18 +879,200 @@ pub(crate) fn barrel_q_for_wsel(params: &CulvertSolveParams, target_wsel: f64) -
     if target_wsel <= params.tw_wsel + 1e-9 {
         return 0.0;
     }
-    let mut low = 0.0;
-    let mut high = estimate_max_barrel_q(params).max(1.0);
-    for _ in 0..45 {
-        let mid = 0.5 * (low + high);
-        let hw = solve_culvert_barrel_internal(params, mid).wsel;
-        if hw < target_wsel - 1e-6 {
-            low = mid;
+    let excess = |q: f64| solve_culvert_barrel_internal(params, q).wsel - target_wsel;
+    let mut most = estimate_max_barrel_q(params).max(1e-3);
+    while excess(most) < 0.0 && most < 1e9 {
+        most *= 2.0;
+    }
+    increasing_root(0.0, most, excess)
+}
+
+/// Root of an increasing function between `low` and `high`, or the end nearest to it.
+/// False position, with a bisection every third step so that jumps in the function don't stall it.
+fn increasing_root(mut low: f64, mut high: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let mut f_low = f(low);
+    if f_low >= 0.0 {
+        return low;
+    }
+    let mut f_high = f(high);
+    if f_high <= 0.0 {
+        return high;
+    }
+    for step in 0..120 {
+        if high - low < 1e-7 {
+            break;
+        }
+        let x = if step % 3 == 2 {
+            0.5 * (low + high)
         } else {
-            high = mid;
+            (low - f_low * (high - low) / (f_high - f_low)).clamp(low, high)
+        };
+        let value = f(x);
+        if value.abs() < 1e-7 {
+            return x;
+        }
+        // Halving the weight of the end that stays keeps false position from creeping (Illinois method).
+        if value < 0.0 {
+            low = x;
+            f_low = value;
+            f_high *= 0.5;
+        } else {
+            high = x;
+            f_high = value;
+            f_low *= 0.5;
         }
     }
     0.5 * (low + high)
+}
+
+/// Level above `lowest` at which `flow`, which grows with the level, reaches `q`.
+fn level_passing(lowest: f64, q: f64, flow: impl Fn(f64) -> f64) -> f64 {
+    let mut rise = 1.0;
+    while flow(lowest + rise) < q && rise < 1e6 {
+        rise *= 2.0;
+    }
+    increasing_root(lowest, lowest + rise, |level| flow(level) - q)
+}
+
+/// Energy level (user units) needed upstream of one culvert, with levels in the result also given
+/// as energy levels.
+pub(crate) fn culvert_energy_level(params: &CulvertSolveParams) -> (f64, Vec<CulvertSolveResult>) {
+    let mut still = params.clone();
+    still.us_velocity = 0.0;
+    let result = solve_culvert(&still);
+    (result.wsel, vec![result])
+}
+
+/// As [`culvert_energy_level`], for culverts side by side that share `q_total`.
+pub(crate) fn culvert_group_energy_level(
+    culverts: &[CulvertSolveParams],
+    q_total: f64,
+) -> (f64, Vec<CulvertSolveResult>) {
+    let mut culverts = culverts.to_vec();
+    for i in 0..culverts.len() {
+        culverts[i].us_velocity = 0.0;
+        // One road crossing several culverts: water flows over it once.
+        let (before, rest) = culverts.split_at_mut(i);
+        let road = |p: &CulvertSolveParams| p.roadway_elevations.as_ref().is_some_and(|e| e.len() >= 2);
+        if road(&rest[0])
+            && before.iter().any(|p| {
+                p.roadway_stations == rest[0].roadway_stations
+                    && p.roadway_elevations == rest[0].roadway_elevations
+            })
+        {
+            rest[0].roadway_stations = None;
+            rest[0].roadway_elevations = None;
+            rest[0].crest_elev = None;
+        }
+    }
+    let barrels = |p: &CulvertSolveParams, level: f64| {
+        let own = resolve_barrel_geometries(p);
+        // Barrels of one size carry the same flow.
+        let mut solved: Vec<((f64, f64), f64)> = Vec::new();
+        own.iter()
+            .map(|&size| {
+                if let Some((_, q)) = solved.iter().find(|(s, _)| *s == size) {
+                    return *q;
+                }
+                let q = barrel_q_for_wsel(&barrel_params_for_geometry(p, size.0, size.1), level);
+                solved.push((size, q));
+                q
+            })
+            .sum::<f64>()
+    };
+    let lowest = culverts.iter().map(|p| p.tw_wsel).fold(f64::INFINITY, f64::min);
+    let energy = level_passing(lowest, q_total, |level| {
+        culverts.iter().map(|p| barrels(p, level) + road_flow(p, level)).sum()
+    });
+    let results = culverts
+        .iter()
+        .map(|p| {
+            let (q_barrel, q_weir) = (barrels(p, energy), road_flow(p, energy));
+            let solved = solve_culvert_barrels(p, q_barrel.max(1e-9));
+            let control = if q_weir > 0.01 * (q_barrel + q_weir) {
+                "overtopping".to_string()
+            } else {
+                barrel_control_type(&solved)
+            };
+            let mut result = assemble_culvert_result(p, &solved, q_barrel, q_weir, control);
+            result.wsel = energy;
+            result
+        })
+        .collect();
+    (energy, results)
+}
+
+/// Elevation and velocity (user units) of free outflow at the downstream end for barrel flow
+/// `q_barrels`: critical depth at the inlet drawn down along a steep barrel, critical depth at the
+/// outlet of a flat one.
+pub(crate) fn free_outflow(params: &CulvertSolveParams, q_barrels: f64) -> (f64, f64) {
+    let metric = params.units == UnitSystem::Metric;
+    let feet = |v: f64| if metric { v / FT_TO_M } else { v };
+    let sizes = resolve_barrel_geometries(params);
+    let (span, rise) = sizes.first().copied().unwrap_or((params.span, params.rise));
+    let geom = CulvertGeometry::new(params, feet(span), feet(rise));
+    let q = q_barrels / sizes.len().max(1) as f64 / if metric { CFS_TO_CMS } else { 1.0 };
+    let blocked = feet(params.depth_blocked).min(geom.rise);
+    let critical = geom.critical_depth(q, blocked);
+    let steps = 10;
+    let dx = feet(params.length) / steps as f64;
+    let (top, bottom) = (feet(params.z_up), feet(params.z_down));
+    let z = |i: usize| top + (bottom - top) * i as f64 / steps as f64;
+    let mut depth = critical;
+    for i in 0..steps {
+        depth = solve_gvf_step(
+            &geom,
+            q,
+            params.roughness_n,
+            params.manning_n_bottom,
+            feet(params.depth_bottom_n),
+            blocked,
+            depth,
+            z(i),
+            z(i + 1),
+            dx,
+            false,
+            critical,
+        )
+        .min(critical);
+    }
+    let area = geom.effective_area(depth, blocked);
+    let velocity = if area > 1e-9 { q / area } else { 0.0 };
+    let user = |v: f64| if metric { v * FT_TO_M } else { v };
+    (user(bottom + depth), user(velocity))
+}
+
+/// Flow over the road beside a culvert (user units) for an upstream energy level in user units.
+fn road_flow(params: &CulvertSolveParams, energy: f64) -> f64 {
+    let metric = params.units == UnitSystem::Metric;
+    let feet = |v: f64| if metric { v / FT_TO_M } else { v };
+    let coeff = match params.weir_coeff {
+        c if c > 0.0 && metric => c / FT_TO_M.sqrt(),
+        c if c > 0.0 => c,
+        _ => 2.6,
+    };
+    let (level, tail) = (feet(energy), feet(params.tw_wsel));
+    let profile = params
+        .roadway_stations
+        .as_ref()
+        .zip(params.roadway_elevations.as_ref())
+        .filter(|(s, e)| s.len() >= 2 && s.len() == e.len());
+    let cfs = if let Some((stations, elevations)) = profile {
+        let in_feet = |v: &[f64]| v.iter().copied().map(feet).collect::<Vec<f64>>();
+        roadway_profile_weir_flow(
+            coeff, level, tail, &in_feet(stations), &in_feet(elevations), params.skew_deg,
+        )
+    } else if let Some(crest) = params.crest_elev {
+        let length = if params.weir_length > 0.0 {
+            params.weir_length
+        } else {
+            default_weir_length_user(params)
+        };
+        weir_flow_us(coeff, feet(length), level, feet(crest), tail)
+    } else {
+        0.0
+    };
+    if metric { cfs * CFS_TO_CMS } else { cfs }
 }
 
 pub(crate) fn default_weir_length_user(params: &CulvertSolveParams) -> f64 {
@@ -919,44 +1100,41 @@ pub(crate) fn default_weir_length_user(params: &CulvertSolveParams) -> f64 {
 
 fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> BarrelSolveInternal {
     let geoms = resolve_barrel_geometries(base);
-    let barrel_bases: Vec<CulvertSolveParams> = geoms
-        .iter()
-        .map(|(span, rise)| barrel_params_for_geometry(base, *span, *rise))
-        .collect();
-
-    let tw = base.tw_wsel;
-    let mut low = tw;
-    let mut high = tw
-        + if base.units == UnitSystem::Metric {
-            60.0
-        } else {
-            200.0
-        };
-
-    for _ in 0..50 {
-        let mid = 0.5 * (low + high);
-        let sum_q: f64 = barrel_bases.iter().map(|p| barrel_q_for_wsel(p, mid)).sum();
-        if sum_q < q_total {
-            low = mid;
-        } else {
-            high = mid;
+    // Equal barrels carry equal flow, so each size is solved once.
+    let mut sizes: Vec<((f64, f64), f64)> = Vec::new();
+    for size in geoms {
+        match sizes.iter_mut().find(|(known, _)| *known == size) {
+            Some((_, count)) => *count += 1.0,
+            None => sizes.push((size, 1.0)),
         }
     }
-    let wsel = 0.5 * (low + high);
+    let barrel_bases: Vec<(CulvertSolveParams, f64)> = sizes
+        .iter()
+        .map(|((span, rise), count)| (barrel_params_for_geometry(base, *span, *rise), *count))
+        .collect();
+    if let [(barrel, count)] = barrel_bases.as_slice() {
+        return solve_culvert_barrel_internal(barrel, q_total / count);
+    }
+
+    let tw = base.tw_wsel;
+    let wsel = level_passing(tw, q_total, |level| {
+        barrel_bases.iter().map(|(p, count)| count * barrel_q_for_wsel(p, level)).sum()
+    });
 
     let mut total_depth = 0.0;
     let mut total_vel = 0.0;
     let mut total_fr = 0.0;
     let mut total_q = 0.0;
-    let mut max_inlet = 0.0f64;
-    let mut max_outlet = 0.0f64;
+    let mut max_inlet = f64::NEG_INFINITY;
+    let mut max_outlet = f64::NEG_INFINITY;
 
-    for p in &barrel_bases {
-        let q_i = barrel_q_for_wsel(p, wsel);
-        if q_i < 1e-9 {
+    for (p, count) in &barrel_bases {
+        let q_barrel = barrel_q_for_wsel(p, wsel);
+        if q_barrel < 1e-9 {
             continue;
         }
-        let bi = solve_culvert_barrel_internal(p, q_i);
+        let bi = solve_culvert_barrel_internal(p, q_barrel);
+        let q_i = count * q_barrel;
         total_q += q_i;
         total_depth += bi.barrel_depth_ft * q_i;
         total_vel += bi.barrel_velocity_ft * q_i;
@@ -1784,8 +1962,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     } else {
         params.us_velocity
     };
-    // Apply velocity distribution coefficient alpha (~1.3 for contracted sections near culverts)
-    let us_vel_hd = (us_vel_ft * us_vel_ft) / (2.0 * G_ENGLISH) * 1.3;
+    let us_vel_hd = (us_vel_ft * us_vel_ft) / (2.0 * G_ENGLISH);
 
     let ds_vel_ft = if params.units == UnitSystem::Metric {
         params.ds_velocity / FT_TO_M
@@ -1816,7 +1993,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     );
 
     // Face Control WSEL (if tapered)
-    let mut wsel_face = 0.0;
+    let mut wsel_face = f64::NEG_INFINITY;
     let fall_ft = if params.units == UnitSystem::Metric {
         params.tapered_fall / FT_TO_M
     } else {
@@ -1850,7 +2027,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     }
 
     // Crest Control WSEL (slope-tapered only)
-    let mut wsel_crest = 0.0;
+    let mut wsel_crest = f64::NEG_INFINITY;
     if params.tapered_type == 2 {
         let crest_len_ft = params.tapered_crest_weir_length
             .map(|v| if params.units == UnitSystem::Metric { v / FT_TO_M } else { v })
@@ -1886,6 +2063,8 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     if wsel_crest > wsel_inlet {
         wsel_inlet = wsel_crest;
     }
+    // Inlet control gives an energy level. Turn it into a water level, as for outlet control.
+    wsel_inlet -= us_vel_hd;
 
     let wsel_outlet = compute_gvf_outlet_control(
         &geom,
@@ -1957,37 +2136,6 @@ fn barrel_control_type(barrel: &BarrelSolveInternal) -> String {
     }
 }
 
-const BRADLEY_SUBMERGENCE_PCT: [f64; 12] = [
-    0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 95.0, 98.0,
-];
-const BRADLEY_FLOW_FACTOR: [f64; 12] = [
-    1.0, 1.0, 0.99, 0.97, 0.94, 0.90, 0.84, 0.75, 0.62, 0.40, 0.22, 0.08,
-];
-
-fn bradley_weir_submergence_factor(submergence_ratio: f64) -> f64 {
-    if submergence_ratio <= 0.0 {
-        return 1.0;
-    }
-    if submergence_ratio >= 1.0 {
-        return 0.0;
-    }
-    let pct = submergence_ratio * 100.0;
-    if pct > 98.0 {
-        // Linearly interpolate from 0.08 at 98% to 0.0 at 100%
-        let t = (pct - 98.0) / (100.0 - 98.0);
-        return 0.08 * (1.0 - t);
-    }
-    for i in 1..BRADLEY_SUBMERGENCE_PCT.len() {
-        if pct <= BRADLEY_SUBMERGENCE_PCT[i] {
-            let t = (pct - BRADLEY_SUBMERGENCE_PCT[i - 1])
-                / (BRADLEY_SUBMERGENCE_PCT[i] - BRADLEY_SUBMERGENCE_PCT[i - 1]);
-            return BRADLEY_FLOW_FACTOR[i - 1]
-                + t * (BRADLEY_FLOW_FACTOR[i] - BRADLEY_FLOW_FACTOR[i - 1]);
-        }
-    }
-    0.0
-}
-
 pub(crate) fn weir_flow_us(
     cw: f64,
     length_ft: f64,
@@ -2001,7 +2149,7 @@ pub(crate) fn weir_flow_us(
     }
     let tail_above = (tw_ft - crest_ft).max(0.0);
     let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
-    let factor = bradley_weir_submergence_factor(submergence_ratio);
+    let factor = crate::solvers::bridge::bradley_weir_submergence_factor(submergence_ratio);
     cw * length_ft * head.powf(1.5) * factor
 }
 
@@ -2013,6 +2161,20 @@ pub(crate) fn roadway_profile_weir_flow(
     elevations_ft: &[f64],
     skew_deg: f64,
 ) -> f64 {
+    let road = crate::solvers::gates::Crest::default();
+    profile_weir_flow(cw_us, wsel_ft, tw_ft, stations_ft, elevations_ft, skew_deg, road)
+}
+
+/// Flow over a crest that follows a line of points.
+pub(crate) fn profile_weir_flow(
+    cw_us: f64,
+    wsel_ft: f64,
+    tw_ft: f64,
+    stations_ft: &[f64],
+    elevations_ft: &[f64],
+    skew_deg: f64,
+    crest: crate::solvers::gates::Crest,
+) -> f64 {
     if stations_ft.len() < 2 || elevations_ft.len() != stations_ft.len() {
         return 0.0;
     }
@@ -2023,15 +2185,24 @@ pub(crate) fn roadway_profile_weir_flow(
         if w <= 0.0 {
             continue;
         }
-        let crest_ft = 0.5 * (elevations_ft[i] + elevations_ft[i + 1]);
-        let head = (wsel_ft - crest_ft).max(0.0);
-        if head < 1e-9 {
+        // Integrate over the wet part of the segment, where the head varies linearly.
+        let (h0, h1) = (wsel_ft - elevations_ft[i], wsel_ft - elevations_ft[i + 1]);
+        let (low, high) = (h0.min(h1), h0.max(h1));
+        if high < 1e-9 {
             continue;
         }
-        let tail_above = (tw_ft - crest_ft).max(0.0);
+        let wet = if low >= 0.0 { w } else { w * high / (high - low) };
+        let low = low.max(0.0);
+        let mean_head_power = if high - low > 1e-6 {
+            0.4 * (high.powf(2.5) - low.powf(2.5)) / (high - low)
+        } else {
+            high.powf(1.5)
+        };
+        let head = 0.5 * (low + high);
+        let tail_above = (tw_ft - (wsel_ft - head)).max(0.0);
         let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
-        let factor = bradley_weir_submergence_factor(submergence_ratio);
-        total_q += cw_us * w * head.powf(1.5) * factor;
+        let factor = crest.factor(head, submergence_ratio);
+        total_q += cw_us * wet * mean_head_power * factor;
     }
     total_q
 }
@@ -2041,6 +2212,20 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
     let mut params = params.clone();
     normalize_culvert_params(&mut params);
     let q_total = params.q;
+    // A crossing without a road profile sends empty lists when another crossing has one.
+    if params.roadway_stations.as_ref().is_some_and(|v| v.len() < 2) {
+        params.roadway_stations = None;
+        params.roadway_elevations = None;
+    }
+    // Flow over the road is driven by the energy grade upstream, not by the water surface.
+    let velocity_head_ft = {
+        let v = if params.units == UnitSystem::Metric {
+            params.us_velocity / FT_TO_M
+        } else {
+            params.us_velocity
+        };
+        v * v / (2.0 * G_ENGLISH)
+    };
 
     let roadway_stations_ft: Option<Vec<f64>> = params.roadway_stations.as_ref().map(|v| {
         if params.units == UnitSystem::Metric {
@@ -2126,6 +2311,7 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
     }
 
     let get_q_weir_cfs = |wsel_f: f64| -> f64 {
+        let wsel_f = wsel_f + velocity_head_ft;
         if let (Some(ref sts), Some(ref els)) = (&roadway_stations_ft, &roadway_elevations_ft) {
             roadway_profile_weir_flow(cw_us, wsel_f, tw_ft, sts, els, params.skew_deg)
         } else {
@@ -2141,7 +2327,7 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
         barrel_full.wsel
     };
 
-    if wsel_full_ft <= crest_ft + 1e-6 {
+    if wsel_full_ft + velocity_head_ft <= crest_ft + 1e-6 {
         return assemble_culvert_result(&params, &barrel_full, q_total, 0.0, last_control);
     }
 
@@ -2186,6 +2372,8 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
         barrel_control_type(&best_barrel)
     };
 
+    // A drowned road can pass more than is left at the tailwater's own level.
+    let best_q_weir = best_q_weir.min(q_total - best_q_barrel);
     assemble_culvert_result(&params, &best_barrel, best_q_barrel, best_q_weir, control)
 }
 
@@ -2214,6 +2402,9 @@ pub fn solve_culvert_from_headwater(
     }
 
     for _ in 0..50 {
+        if hi - lo < 1e-6 {
+            break;
+        }
         let mid = 0.5 * (lo + hi);
         if headwater_at(mid).wsel >= hw_wsel - 1e-4 {
             hi = mid;
@@ -3765,6 +3956,22 @@ mod tests {
     }
 
     #[test]
+    fn test_equal_barrels_match_the_general_search() {
+        let mut params = us_circular_baseline();
+        params.num_barrels = 3;
+        params.active_barrels = 3;
+        for q in [5.0, 60.0, 240.0, 600.0] {
+            let equal = solve_multi_barrel_barrels(&params, q);
+            // A negligible difference in size takes the general path.
+            params.barrel_spans = Some(vec![params.span, params.span, params.span + 1e-9]);
+            let general = solve_multi_barrel_barrels(&params, q);
+            params.barrel_spans = None;
+            assert!((equal.wsel - general.wsel).abs() < 1e-3, "q {q}: {} vs {}", equal.wsel, general.wsel);
+            assert!((equal.barrel_depth_ft - general.barrel_depth_ft).abs() < 1e-2);
+        }
+    }
+
+    #[test]
     fn test_multi_barrel_conserves_total_discharge() {
         let mut p = us_circular_baseline();
         p.num_barrels = 3;
@@ -3888,8 +4095,8 @@ mod tests {
         // E.g. at wsel = 15.0:
         // Unsubmerged weir flow (crest 14.15, tw 12.0)
         let q_unsub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 12.0);
-        // Submerged weir flow (crest 14.15, tw 14.4)
-        let q_sub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 14.4);
+        // Submerged weir flow (crest 14.15, tw 14.9): 88% submerged
+        let q_sub = weir_flow_us(2.6, 5.0, 15.0, 14.15, 14.9);
         assert!(
             q_sub < q_unsub,
             "Submerged weir flow {} should be less than unsubmerged {}",

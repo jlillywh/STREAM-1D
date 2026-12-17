@@ -46,6 +46,8 @@ pub fn validate_steady_inputs_wasm(inputs_val: JsValue) -> Result<JsValue, JsVal
 pub fn solve_steady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
     let inputs: crate::solvers::SteadyInputs = serde_wasm_bindgen::from_value(inputs_val)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse SteadyInputs: {}", e)))?;
+    // Checked here too: going through JSON drops values that are not numbers.
+    crate::solvers::check_steady_inputs(&inputs).map_err(|e| JsValue::from_str(&e.join("\n")))?;
     let json = serde_json::to_string(&inputs)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize SteadyInputs: {}", e)))?;
     let out_json = json_api::steady_result_json(&json)
@@ -56,6 +58,17 @@ pub fn solve_steady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
             serde_wasm_bindgen::to_value(&v)
                 .map_err(|e| JsValue::from_str(&format!("Failed to serialize SteadyResult: {}", e)))
         })
+}
+
+/// Runs an unsteady simulation. Receives an `UnsteadyInputs` JS object and returns an
+/// `UnsteadyResult`.
+#[wasm_bindgen(js_name = solveUnsteady)]
+pub fn solve_unsteady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
+    let inputs: crate::solvers::UnsteadyInputs = serde_wasm_bindgen::from_value(inputs_val)
+        .map_err(|e| JsValue::from_str(&format!("Failed to parse UnsteadyInputs: {}", e)))?;
+    let result = crate::solvers::try_solve_unsteady(&inputs).map_err(|e| JsValue::from_str(&e))?;
+    serde_wasm_bindgen::to_value(&result)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize UnsteadyResult: {}", e)))
 }
 
 /// Compute culvert headwater vs discharge at fixed tailwater (rating curve).

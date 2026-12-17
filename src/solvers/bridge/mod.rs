@@ -1,4 +1,5 @@
 mod coupling;
+pub mod four_section;
 mod geometry;
 mod headwater;
 mod high_flow;
@@ -50,6 +51,7 @@ pub(crate) use geometry::*;
 pub(crate) use opening::*;
 #[cfg(test)]
 pub(crate) use low_flow::*;
+pub(crate) use high_flow::bradley_weir_submergence_factor;
 #[cfg(test)]
 pub(crate) use high_flow::*;
 #[cfg(test)]

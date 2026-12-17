@@ -48,21 +48,21 @@ fn validate_bridge_guide_banks(inputs: &SteadyInputs) -> Vec<String> {
         if let Some(gb) = inputs
             .bridge_approach_guide_banks
             .as_ref()
-            .and_then(|v| v.get(b_idx))
+            .and_then(|v| v.get(b_idx).and_then(|x| x.as_ref()))
         {
             warnings.extend(gb.validation_warnings(&format!("{label} approach")));
         }
         if let Some(gb) = inputs
             .bridge_departure_guide_banks
             .as_ref()
-            .and_then(|v| v.get(b_idx))
+            .and_then(|v| v.get(b_idx).and_then(|x| x.as_ref()))
         {
             warnings.extend(gb.validation_warnings(&format!("{label} departure")));
         }
         if let Some(xs) = inputs
             .bridge_approach_cross_sections
             .as_ref()
-            .and_then(|v| v.get(b_idx))
+            .and_then(|v| v.get(b_idx).and_then(|x| x.as_ref()))
         {
             if let Some(ref gb) = xs.guide_banks {
                 warnings.extend(gb.validation_warnings(&format!("{label} approach cross section")));
@@ -71,7 +71,7 @@ fn validate_bridge_guide_banks(inputs: &SteadyInputs) -> Vec<String> {
         if let Some(xs) = inputs
             .bridge_departure_cross_sections
             .as_ref()
-            .and_then(|v| v.get(b_idx))
+            .and_then(|v| v.get(b_idx).and_then(|x| x.as_ref()))
         {
             if let Some(ref gb) = xs.guide_banks {
                 warnings.extend(gb.validation_warnings(&format!("{label} departure cross section")));
@@ -342,8 +342,8 @@ mod tests {
             bridge_deck_stations: Some(vec![deck.clone()]),
             bridge_deck_low_elevations: Some(vec![vec![5.0; deck.len()]]),
             bridge_deck_high_elevations: Some(vec![vec![7.0; deck.len()]]),
-            bridge_opening_reach_station_origins: origin.map(|o| vec![o]),
-            bridge_upstream_cross_sections: Some(vec![parent]),
+            bridge_opening_reach_station_origins: origin.map(|o| vec![Some(o)]),
+            bridge_upstream_cross_sections: Some(vec![Some(parent)]),
             ..Default::default()
         }
     }
@@ -376,13 +376,13 @@ mod tests {
             bridge_stations: Some(vec![50.0]),
             bridge_low_chords: Some(vec![5.0]),
             bridge_high_chords: Some(vec![7.0]),
-            bridge_approach_guide_banks: Some(vec![GuideBanks {
+            bridge_approach_guide_banks: Some(vec![Some(GuideBanks {
                 left_polylines: vec![GuideBankPolyline {
                     stations: vec![0.0, 0.0],
                     elevations: vec![1.0, 2.0],
                 }],
                 ..Default::default()
-            }]),
+            })]),
             ..Default::default()
         };
         let result = validate_steady_inputs(&inputs);
@@ -411,7 +411,7 @@ mod tests {
             bridge_pier_stations: Some(vec![vec![50.0]]),
             bridge_pier_widths: Some(vec![2.0]),
             bridge_opening_anchor_modes: Some(vec![1]),
-            bridge_opening_anchor_reach_stations: Some(vec![600.0]),
+            bridge_opening_anchor_reach_stations: Some(vec![Some(600.0)]),
             ..Default::default()
         };
         let result = validate_steady_inputs(&inputs);
@@ -424,13 +424,13 @@ mod tests {
         use crate::geometry::{GuideBankPolyline, GuideBanks};
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_departure_guide_banks: Some(vec![GuideBanks {
+            bridge_departure_guide_banks: Some(vec![Some(GuideBanks {
                 right_polylines: vec![GuideBankPolyline {
                     stations: vec![1.0, 1.0],
                     elevations: vec![2.0, 3.0],
                 }],
                 ..Default::default()
-            }]),
+            })]),
             ..Default::default()
         };
         let result = validate_steady_inputs(&inputs);
@@ -451,7 +451,7 @@ mod tests {
         });
         let inputs = SteadyInputs {
             bridge_stations: Some(vec![50.0]),
-            bridge_approach_cross_sections: Some(vec![approach]),
+            bridge_approach_cross_sections: Some(vec![Some(approach)]),
             ..Default::default()
         };
         let result = validate_steady_inputs(&inputs);
@@ -468,7 +468,7 @@ mod tests {
             bridge_stations: Some(vec![50.0]),
             bridge_low_chords: Some(vec![5.0]),
             bridge_high_chords: Some(vec![7.0]),
-            bridge_upstream_cross_sections: Some(vec![parent]),
+            bridge_upstream_cross_sections: Some(vec![Some(parent)]),
             ..Default::default()
         };
         assert!(validate_steady_inputs(&inputs).warnings.is_empty());

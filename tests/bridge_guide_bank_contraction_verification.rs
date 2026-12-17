@@ -71,11 +71,11 @@ fn steady_inputs(case: &BenchmarkCase, with_guide_banks: bool) -> SteadyInputs {
     inputs.bridge_low_flow_methods = Some(vec![3]);
     inputs.coeff_contraction = Some(0.0);
     inputs.coeff_expansion = Some(case.coeff_expansion);
-    inputs.bridge_upstream_cross_sections = Some(vec![bu]);
-    inputs.bridge_downstream_cross_sections = Some(vec![bd]);
-    inputs.bridge_approach_cross_sections = Some(vec![approach]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(bu)]);
+    inputs.bridge_downstream_cross_sections = Some(vec![Some(bd)]);
+    inputs.bridge_approach_cross_sections = Some(vec![Some(approach)]);
     inputs.bridge_approach_guide_banks = if with_guide_banks {
-        Some(vec![GuideBanks {
+        Some(vec![Some(GuideBanks {
             left_toe: Some(GuideBankToe {
                 station: case.guide_left_toe_m,
                 elevation: 0.0,
@@ -85,7 +85,7 @@ fn steady_inputs(case: &BenchmarkCase, with_guide_banks: bool) -> SteadyInputs {
                 elevation: 0.0,
             }),
             ..Default::default()
-        }])
+        })])
     } else {
         None
     };

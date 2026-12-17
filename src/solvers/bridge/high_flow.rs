@@ -12,11 +12,20 @@ use super::low_flow::{
 use super::opening::{obstructed_hydraulics, opening_height_below_deck_m, velocity_head};
 use super::types::{BridgeFlowRegimeKind, BridgeHeadwaterSolve, HighFlowMethod};
 
-/// Bradley (1978) trapezoidal-weir submergence curve (HEC-RAS Fig. 5-8): percent submergence → flow factor.
-const BRADLEY_SUBMERGENCE_PCT: [f64; 12] =
-    [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 95.0, 98.0];
-const BRADLEY_FLOW_FACTOR: [f64; 12] =
-    [1.0, 1.0, 0.99, 0.97, 0.94, 0.90, 0.84, 0.75, 0.62, 0.40, 0.22, 0.08];
+/// Share of free weir flow left at a given submergence: the Bradley (1978) trapezoidal-weir curve,
+/// read from the HEC-RAS hydraulic reference manual ("Discharge Reduction for Submerged Flow").
+const BRADLEY_CURVE: [(f64, f64); 10] = [
+    (0.76, 1.0),
+    (0.84, 0.985),
+    (0.88, 0.96),
+    (0.90, 0.93),
+    (0.92, 0.88),
+    (0.94, 0.82),
+    (0.96, 0.72),
+    (0.98, 0.575),
+    (0.994, 0.40),
+    (1.0, 0.0),
+];
 pub(crate) fn sluice_gate_discharge_coeff(y3_over_z: f64, user_coeff: f64) -> f64 {
     if user_coeff > 1e-6 {
         return user_coeff;
@@ -25,20 +34,17 @@ pub(crate) fn sluice_gate_discharge_coeff(y3_over_z: f64, user_coeff: f64) -> f6
     0.27 + 0.23 * r
 }
 
-pub(crate) fn bradley_weir_submergence_factor(submergence_ratio: f64) -> f64 {
-    if submergence_ratio <= 0.0 {
+pub(crate) fn bradley_weir_submergence_factor(submergence: f64) -> f64 {
+    if submergence <= BRADLEY_CURVE[0].0 {
         return 1.0;
     }
-    let pct = (submergence_ratio * 100.0).clamp(0.0, 98.0);
-    for i in 1..BRADLEY_SUBMERGENCE_PCT.len() {
-        if pct <= BRADLEY_SUBMERGENCE_PCT[i] {
-            let t = (pct - BRADLEY_SUBMERGENCE_PCT[i - 1])
-                / (BRADLEY_SUBMERGENCE_PCT[i] - BRADLEY_SUBMERGENCE_PCT[i - 1]);
-            return BRADLEY_FLOW_FACTOR[i - 1]
-                + t * (BRADLEY_FLOW_FACTOR[i] - BRADLEY_FLOW_FACTOR[i - 1]);
-        }
+    if submergence >= 1.0 {
+        return 0.0;
     }
-    BRADLEY_FLOW_FACTOR[BRADLEY_FLOW_FACTOR.len() - 1]
+    BRADLEY_CURVE
+        .windows(2)
+        .find(|w| submergence <= w[1].0)
+        .map_or(0.0, |w| w[0].1 + (submergence - w[0].0) / (w[1].0 - w[0].0) * (w[1].1 - w[0].1))
 }
 
 pub(crate) fn weir_submergence_ratio(tw_m: f64, e_upstream: f64, crest_m: f64) -> f64 {

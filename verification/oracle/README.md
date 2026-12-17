@@ -16,7 +16,7 @@ python3 verification/oracle/scripts/run_oracle_ci.py
 
 Covers the ConSpan culvert profiles and two open-channel reaches (`python/test_hecras_open_channel.py`).
 
-The unsteady solver was removed in `64d7b8b`, so unsteady scenarios cannot run. The unsteady `projects/` files and references are kept for when it returns.
+The unsteady references are used by `python/test_unsteady.py` (ConSpan plan 08) and `python/test_hecras_open_channel.py`. `compare_unsteady_project.py` compares any solved HEC-RAS 1D unsteady project.
 
 ## Scenarios
 

@@ -12,10 +12,14 @@ export interface BlockedObstruction {
   elevations: number[];
 }
 
-/** One normal ineffective-flow block (reach lateral `station`, activation `elevation`). */
+/** One ineffective-flow block (reach lateral `station`, activation `elevation`). */
 export interface IneffectiveBlock {
   station: number;
   elevation: number;
+  /** Left blocks only: other edge of an area inside the section, which then covers `start` to `station`. */
+  start?: number;
+  /** When true, the water below `elevation` never carries flow, even after the water rises above it. */
+  permanent?: boolean;
 }
 
 /** Normal ineffective flow (OR across blocks). See equations.md §H0. */
@@ -173,7 +177,28 @@ export interface BridgeArrays {
   bridge_abutment_left_top_profile_elevations?: number[][];
   bridge_abutment_right_top_profile_stations?: number[][];
   bridge_abutment_right_top_profile_elevations?: number[][];
-  /** Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO. */
+  /**
+   * 0 = STREAM-1D opening method (default). 1 = HEC-RAS four-section method: the bridge is solved
+   * between the cross sections on each side of it, and deck, pier and abutment stations are
+   * cross-section stations. See equations.md §A2.
+   */
+  bridge_computation_methods?: number[];
+  /** Four-section method: distance from the upstream cross section to the deck (default: centred). */
+  bridge_upstream_distances?: number[];
+  /** Four-section method: deck on the downstream face (default: the upstream deck). */
+  bridge_deck_stations_downstream?: number[][];
+  bridge_deck_low_elevations_downstream?: number[][];
+  bridge_deck_high_elevations_downstream?: number[][];
+  /** Four-section method: pier drag coefficient for momentum and pier K for Yarnell (default: from the pier shape). */
+  bridge_pier_drag_coeffs?: number[];
+  bridge_yarnell_coeffs?: number[];
+  /** Four-section method: lowest water level that can flow over the road (0 = the lowest high chord). */
+  bridge_min_weir_elevations?: number[];
+  /**
+   * Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO.
+   * Four-section method only: 5 = highest of energy and momentum, 6 = highest of energy and
+   * Yarnell, 7 = highest of all three. There, 0 and 4 use energy.
+   */
   bridge_low_flow_methods?: number[];
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
   bridge_high_flow_methods?: number[];
@@ -250,6 +275,8 @@ export interface BridgeArrays {
   bridge_skew_angles?: number[];
   /** Pier centerline stations across opening per bridge `[bridge][pier]`. */
   bridge_pier_stations?: number[][];
+  /** Four-section bridges: the same piers at the downstream face, where their stations differ. */
+  bridge_pier_stations_downstream?: number[][];
   /** Pier top width (perpendicular to flow) per bridge `[bridge][pier]` — linear taper with `bridge_pier_bottom_widths`. */
   bridge_pier_top_widths?: number[][];
   bridge_pier_bottom_widths?: number[][];
@@ -267,32 +294,32 @@ export interface BridgeArrays {
   bridge_pier_nosing_lengths?: number[][];
   bridge_pier_nosing_widths?: number[][];
   /** HEC-RAS BU (bridge upstream face) cross section per bridge. */
-  bridge_upstream_cross_sections?: CrossSection[];
+  bridge_upstream_cross_sections?: (CrossSection | null)[];
   /** HEC-RAS BD (bridge downstream face) cross section per bridge. */
-  bridge_downstream_cross_sections?: CrossSection[];
+  bridge_downstream_cross_sections?: (CrossSection | null)[];
   /** Optional interior bridge cuts per bridge `[bridge][section]`, US → DS. */
   bridge_internal_cross_sections?: CrossSection[][];
   /** Reach XS lateral `x` at bridge opening station 0 per bridge (explicit anchor). */
-  bridge_opening_reach_station_origins?: number[];
+  bridge_opening_reach_station_origins?: (number | null)[];
   /**
    * Opening ↔ reach anchor mode per bridge: 0 = BU left `min(x)`, 1 = reach river station,
    * 2 = explicit lateral `x` (requires `bridge_opening_reach_station_origins`).
    */
   bridge_opening_anchor_modes?: number[];
   /** Longitudinal reach river station (user units) for anchor mode 1 per bridge. */
-  bridge_opening_anchor_reach_stations?: number[];
+  bridge_opening_anchor_reach_stations?: (number | null)[];
   /** Explicit approach (upstream) cross section per bridge — HEC-RAS section 4 equivalent. */
-  bridge_approach_cross_sections?: CrossSection[];
+  bridge_approach_cross_sections?: (CrossSection | null)[];
   /** Explicit departure (exit) cross section per bridge. */
-  bridge_departure_cross_sections?: CrossSection[];
+  bridge_departure_cross_sections?: (CrossSection | null)[];
   /** Reach river station of approach cut when explicit section omitted. */
-  bridge_approach_reach_stations?: number[];
+  bridge_approach_reach_stations?: (number | null)[];
   /** Reach river station of departure cut when explicit section omitted. */
-  bridge_departure_reach_stations?: number[];
+  bridge_departure_reach_stations?: (number | null)[];
   /** Guide banks on approach cut when not on `CrossSection.guide_banks`. */
-  bridge_approach_guide_banks?: GuideBanks[];
+  bridge_approach_guide_banks?: (GuideBanks | null)[];
   /** Guide banks on departure cut when not on `CrossSection.guide_banks`. */
-  bridge_departure_guide_banks?: GuideBanks[];
+  bridge_departure_guide_banks?: (GuideBanks | null)[];
   /**
    * Unified roadway embankment per bridge (API v26). Composes deck, abutment, ineffective,
    * and embankment blocked tops from grade profiles. See `equations.md` §G2.
@@ -349,6 +376,79 @@ export interface BridgeRoadwayEmbankment {
   derive_ineffective?: boolean;
 }
 
+/** Equal gates in an inline structure, all open by the same height. */
+export interface GateGroup {
+  /** 0 = sluice (default), 1 = radial, 2 = overflow gate, open at the top. */
+  gate_type?: number;
+  /** Lateral structures: position along the crest. */
+  station?: number;
+  width: number;
+  /** Sill elevation; for an overflow gate, its top as it is set. */
+  invert: number;
+  /** Opening height; 0 is closed. */
+  opening?: number;
+  /** Number of open gates, default 1. */
+  count?: number;
+  /** Free flow, default 0.6. */
+  discharge_coeff?: number;
+  /** Submerged flow, default 0.8. */
+  orifice_coeff?: number;
+  /** Radial gates: trunnion height above the sill, and the exponents (defaults 0, 1 and 0.5). */
+  trunnion_height?: number;
+  trunnion_exponent?: number;
+  opening_exponent?: number;
+  head_exponent?: number;
+  /** Sill while the water does not touch the gate; default 2.6 (US) or 1.44 (metric). */
+  weir_coeff?: number;
+  /** 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  weir_shape?: number;
+  design_head?: number;
+}
+
+/** A weir, gates or both along the side of a river. */
+export interface LateralStructure {
+  /** Station of the cross section just upstream of the structure. */
+  upstream_station: number;
+  /** Distance from that section to the start of the structure. */
+  distance?: number;
+  /** Reach lengths along which it lies: 0 = left overbank, 1 = channel (default), 2 = right overbank. */
+  side?: number;
+  /** Crest positions from upstream to downstream (any origin) and elevations; optional with gates. */
+  weir_stations?: number[];
+  weir_elevations?: number[];
+  /** Default 2.0 (US) or 1.1 (metric). */
+  weir_coeff?: number;
+  /** 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  weir_shape?: number;
+  design_head?: number;
+  /** Use the energy level of the river instead of its water level. */
+  use_energy?: boolean;
+  gates?: GateGroup[];
+  /** Water level on the other side, such as that of a storage area. None: it falls freely. */
+  tailwater?: number | null;
+}
+
+export interface LateralFlow {
+  q_weir: number;
+  q_gates: number;
+  /** Flow between every two sections that the structure passes, from upstream to downstream. */
+  q_segments: number[];
+  wsel_upstream: number;
+  wsel_downstream: number;
+}
+
+/** A reach that joins another one. Its level at the mouth comes from the junction. */
+export interface Tributary {
+  reach: SteadyInputs;
+  /** Station of the cross section it joins, the first one below the junction. */
+  junction_station: number;
+  /** 0 = same water level (default), 1 = energy, 2 = momentum. */
+  junction_method?: number;
+  junction_length?: number;
+  angle?: number;
+  main_angle?: number;
+}
+
 export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   cross_sections: CrossSection[];
   flow_rate: number;
@@ -378,6 +478,19 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   tributary_cross_sections?: CrossSection[];
   tributary_flow_rate?: number;
   junction_main_station?: number;
+  /** 0 = same water level in all reaches at the junction (default), 1 = HEC-RAS energy method, 2 = HEC-RAS momentum method. */
+  junction_method?: number;
+  /** Energy and momentum methods: distance from the last tributary section to the junction section. */
+  junction_tributary_length?: number;
+  /** Momentum method: angles (degrees) of the tributary and of the main river to the flow below the junction. */
+  junction_tributary_angle?: number;
+  junction_main_angle?: number;
+  /** Any number of reaches that join this one; use these or the single `tributary_*` reach above. */
+  tributaries?: Tributary[];
+  /** Weirs and gates along the side of the river. */
+  lateral_structures?: LateralStructure[];
+  /** Whether the flow through lateral structures leaves the river (default true); when false it is only reported. */
+  lateral_flow_removed?: boolean;
   /** Roadway profile stations per culvert (optional). */
   culvert_roadway_stations?: number[][];
   /** Roadway profile elevations per culvert (optional). */
@@ -424,6 +537,14 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   inline_structure_roadway_stations?: number[][];
   /** Roadway profile elevations per inline structure (optional). */
   inline_structure_roadway_elevations?: number[][];
+  /** Gate groups `[structure][group]`. A structure with gates and a weir length of 0 has no weir. */
+  inline_structure_gates?: GateGroup[][];
+  /** Crest shape: 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  inline_structure_weir_shapes?: number[];
+  /** Ogee crests: the head for which the weir coefficient holds. */
+  inline_structure_design_heads?: number[];
+  /** True when the crest profile uses the horizontal positions of the section upstream; ground above it then closes it. */
+  inline_structure_crest_on_section?: boolean[];
   /** Deck vent left station per bridge `[bridge][vent]` (opening `s` frame). */
   bridge_deck_vent_left_stations?: number[][];
   bridge_deck_vent_right_stations?: number[][];
@@ -466,6 +587,15 @@ export interface SteadyResult {
   tributary_wsel?: number[];
   tributary_velocity?: number[];
   tributary_froude?: number[];
+  /** Results of every reach in `tributaries`, in the same order. */
+  tributaries?: SteadyResult[];
+  /** Flow out of the river through every lateral structure; negative where water enters. */
+  lateral_structures?: LateralFlow[];
+  /** Flow at each cross section after the lateral structures (only with `lateral_structures`). */
+  section_flow_rates?: number[];
+  /** Four-section bridges only, aligned with `bridge_stations`: flow type and flow over the road. */
+  bridge_flow_types?: string[];
+  bridge_q_weirs?: number[];
   /** Tier 1 — aligned with `culvert_stations`; omitted when no culverts modeled */
   culvert_control_types?: CulvertControlType[];
   /** Tier 2a — inlet-control headwater per culvert */
@@ -484,6 +614,8 @@ export interface SteadyResult {
   inline_structure_wsel_outlet?: number[];
   /** Solved weir discharge per inline structure (user units). */
   inline_structure_q_weirs?: number[];
+  /** Flow through the gates (only with `inline_structure_gates`). */
+  inline_structure_q_gates?: number[];
 }
 
 /** Inputs for `computeCulvertRatingCurve` — `q` in culvert fields is ignored. */
@@ -670,6 +802,91 @@ export interface WasmEnumEntry {
   description: string;
 }
 
+/** A flow or water level that changes with time. The first and last values hold before and after. */
+export interface Hydrograph {
+  /** 0 = flow, 1 = water level. */
+  kind: 0 | 1;
+  /** Seconds from the start, increasing. */
+  times: number[];
+  values: number[];
+}
+
+export interface LateralInflow {
+  /** 0 = the main river, then the reaches that join it, as in `upstream`. */
+  reach?: number;
+  /** Enters just below the section at this station. */
+  station: number;
+  /** Spread evenly from `station` down to this one. */
+  downstream_station?: number;
+  times: number[];
+  /** Negative values take water out. */
+  flows: number[];
+}
+
+/** A pond with one level, filled and drained through lateral structures. */
+export interface StorageArea {
+  initial_wsel: number;
+  elevations: number[];
+  /** Volume (cubic feet or cubic metres) at each elevation. */
+  volumes: number[];
+  /** Lateral structures that lead to it: [reach, index in its `lateral_structures`]. */
+  lateral_structures?: [number, number][];
+  inflow?: Hydrograph;
+}
+
+export interface UnsteadyInputs {
+  /** The river with its structures. Its steady profile is the initial state: for its own flows, or for
+   * the hydrographs at time zero if `flow_rate` is 0. */
+  reach: SteadyInputs;
+  /** Seconds. */
+  time_step: number;
+  duration: number;
+  /** Seconds; default: every time step. */
+  output_interval?: number;
+  /** For the main river, then every reach in `tributaries`, each followed by its own tributaries. */
+  upstream: Hydrograph[];
+  /** Default: the downstream boundary of `reach`. */
+  downstream?: Hydrograph;
+  lateral_inflows?: LateralInflow[];
+  storage_areas?: StorageArea[];
+  /** Weight of the new time level, 0.5 to 1 (default 1). */
+  theta?: number;
+  /** Reduces the inertia terms near critical flow, for rivers that are partly supercritical. */
+  mixed_flow?: boolean;
+  /** 0 = average conveyance, 1 = average friction slope (default), 2 = geometric, 3 = harmonic. */
+  friction_slope_method?: 0 | 1 | 2 | 3;
+  /** Height between the rows of the section property tables (default: 250 rows). */
+  table_increment?: number;
+}
+
+/** Rows are output times, columns the sections as given. */
+export interface UnsteadyReach {
+  wsel: number[][];
+  flow: number[][];
+  velocity: number[][];
+  /** Highest values over all time steps and when they occur (s). */
+  max_wsel: number[];
+  max_wsel_time: number[];
+  max_flow: number[];
+  max_flow_time: number[];
+  /** Flow out of the river through each lateral structure. */
+  lateral_flow?: number[][];
+}
+
+export interface UnsteadyResult {
+  times: number[];
+  /** In the order of `upstream`. */
+  reaches: UnsteadyReach[];
+  storage_area_wsel?: number[][];
+  volume_in: number;
+  volume_out: number;
+  volume_stored: number;
+  volume_error_percent: number;
+  /** False if the simulation had to stop early; the results end there. */
+  completed: boolean;
+  warnings: string[];
+}
+
 export interface WasmApiMetadata {
   engine_version: string;
   api_version: number;
@@ -707,6 +924,7 @@ export interface Streams1dWasmModule {
   getWasmApiMetadata: () => WasmApiMetadata;
   validateSteadyInputs: (inputs: SteadyInputs) => SteadyValidationResult;
   solveSteady: (inputs: SteadyInputs) => SteadyResult;
+  solveUnsteady: (inputs: UnsteadyInputs) => UnsteadyResult;
   computeCulvertRatingCurve: (inputs: CulvertRatingCurveInputs) => CulvertRatingCurveResult;
   computeBridgeRatingCurve: (inputs: BridgeRatingCurveInputs) => BridgeRatingCurveResult;
 }

@@ -221,8 +221,8 @@ fn steady_validation_bridge_opening_width_warning() {
     inputs.bridge_deck_stations = Some(vec![vec![0.0, 35.0]]);
     inputs.bridge_deck_low_elevations = Some(vec![vec![5.0, 5.0]]);
     inputs.bridge_deck_high_elevations = Some(vec![vec![7.0, 7.0]]);
-    inputs.bridge_opening_reach_station_origins = Some(vec![100.0]);
-    inputs.bridge_upstream_cross_sections = Some(vec![parent]);
+    inputs.bridge_opening_reach_station_origins = Some(vec![Some(100.0)]);
+    inputs.bridge_upstream_cross_sections = Some(vec![Some(parent)]);
     let result = validate_steady_inputs(&inputs);
     assert_eq!(result.warnings.len(), 1);
     assert!(result.warnings[0].contains("exceeds parent"));
@@ -234,23 +234,68 @@ fn steady_validation_guide_bank_polyline_warning() {
     use stream1d::solvers::{validate_steady_inputs, SteadyInputs};
     let mut inputs = SteadyInputs::default();
     inputs.bridge_stations = Some(vec![50.0]);
-    inputs.bridge_departure_guide_banks = Some(vec![GuideBanks {
+    inputs.bridge_departure_guide_banks = Some(vec![Some(GuideBanks {
         right_polylines: vec![GuideBankPolyline {
             stations: vec![1.0, 1.0],
             elevations: vec![2.0, 3.0],
         }],
         ..Default::default()
-    }]);
+    })]);
     let result = validate_steady_inputs(&inputs);
     assert_eq!(result.warnings.len(), 1);
     assert!(result.warnings[0].contains("departure"));
 }
 
 #[test]
+fn steady_one_bridge_with_its_own_sections_and_one_without() {
+    use stream1d::solvers::{solve_steady, SteadyInputs};
+    let section = |station: f64| {
+        serde_json::json!({
+            "station": station, "x": [0.0, 0.0, 20.0, 20.0], "y": [10.0, 0.0, 0.0, 10.0],
+            "n_stations": [0.0], "n_values": [0.03], "unit_system": "Metric"
+        })
+    };
+    let mut json = serde_json::json!({
+        "cross_sections": [section(300.0), section(200.0), section(100.0), section(0.0)],
+        "flow_rate": 30.0, "regime": 0, "downstream_wsel": 3.0,
+        "bridge_stations": [50.0, 250.0], "bridge_low_chords": [5.0, 5.0], "bridge_high_chords": [7.0, 7.0],
+        "bridge_pier_widths": [1.0, 1.0], "bridge_num_piers": [2, 2]
+    });
+    let plain = solve_steady(&serde_json::from_value::<SteadyInputs>(json.clone()).unwrap()).wsel;
+
+    let keys = [
+        "bridge_upstream_cross_sections",
+        "bridge_downstream_cross_sections",
+        "bridge_approach_cross_sections",
+        "bridge_departure_cross_sections",
+        "bridge_approach_guide_banks",
+        "bridge_departure_guide_banks",
+        "bridge_approach_reach_stations",
+        "bridge_departure_reach_stations",
+        "bridge_opening_reach_station_origins",
+        "bridge_opening_anchor_reach_stations",
+    ];
+    for key in keys {
+        json[key] = serde_json::json!([null, null]);
+    }
+    let empty = solve_steady(&serde_json::from_value::<SteadyInputs>(json.clone()).unwrap()).wsel;
+    assert_eq!(plain, empty);
+
+    let mut narrow = section(250.0);
+    narrow["x"] = serde_json::json!([5.0, 5.0, 11.0, 11.0]);
+    json["bridge_upstream_cross_sections"] = serde_json::json!([null, narrow.clone()]);
+    json["bridge_downstream_cross_sections"] = serde_json::json!([null, narrow]);
+    let one = solve_steady(&serde_json::from_value::<SteadyInputs>(json).unwrap()).wsel;
+    let n = plain.len();
+    assert!((one[n - 2] - plain[n - 2]).abs() < 1e-9, "the bridge without sections is unchanged");
+    assert!(one[0] > plain[0], "the narrow bridge backs water up: {} vs {}", one[0], plain[0]);
+}
+
+#[test]
 fn wasm_api_metadata_version() {
     let meta = build_api_metadata();
     assert_eq!(meta.api_version, API_VERSION);
-    assert_eq!(API_VERSION, 41);
+    assert_eq!(API_VERSION, 43);
     assert!(meta
         .culvert_tier1_fields
         .inputs

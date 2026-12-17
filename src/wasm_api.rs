@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 /// API contract version — increment when SteadyInputs / SteadyResult fields change.
-pub const API_VERSION: u32 = 41;
+pub const API_VERSION: u32 = 43;
 
 /// Engine package version (keep in sync with `Cargo.toml`).
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -65,6 +65,7 @@ pub fn build_api_metadata() -> WasmApiMetadata {
         entry_points: vec![
             "init".to_string(),
             "solveSteady".to_string(),
+            "solveUnsteady".to_string(),
             "getEngineVersion".to_string(),
             "getWasmApiMetadata".to_string(),
             "validateSteadyInputs".to_string(),
@@ -252,6 +253,14 @@ pub fn build_api_metadata() -> WasmApiMetadata {
                 "bridge_ice_thicknesses".to_string(),
                 "bridge_ice_modes".to_string(),
                 "bridge_deck_ice_thicknesses".to_string(),
+                "bridge_computation_methods".to_string(),
+                "bridge_upstream_distances".to_string(),
+                "bridge_deck_stations_downstream".to_string(),
+                "bridge_deck_low_elevations_downstream".to_string(),
+                "bridge_deck_high_elevations_downstream".to_string(),
+                "bridge_pier_drag_coeffs".to_string(),
+                "bridge_yarnell_coeffs".to_string(),
+                "bridge_min_weir_elevations".to_string(),
                 "bridge_wspro_coeffs".to_string(),
                 "bridge_pressure_flow_coeffs_inlet".to_string(),
                 "bridge_max_weir_submergence".to_string(),
@@ -418,7 +427,7 @@ mod tests {
     fn test_api_metadata_serializes() {
         let json = serde_json::to_string(&build_api_metadata()).unwrap();
         assert!(json.contains("culvert_inlet_types"));
-        assert!(json.contains("\"api_version\":41"));
+        assert!(json.contains("\"api_version\":43"));
         assert!(json.contains("structure_coupling_orders"));
     }
 
@@ -441,6 +450,11 @@ mod tests {
             tributary_wsel: None,
             tributary_velocity: None,
             tributary_froude: None,
+            tributaries: None,
+            lateral_structures: None,
+            section_flow_rates: None,
+            bridge_flow_types: None,
+            bridge_q_weirs: None,
             culvert_control_types: Some(vec!["inlet".to_string()]),
             culvert_wsel_inlet: Some(vec![14.5]),
             culvert_wsel_outlet: Some(vec![13.0]),
@@ -452,6 +466,7 @@ mod tests {
             inline_structure_wsel_inlet: None,
             inline_structure_wsel_outlet: None,
             inline_structure_q_weirs: None,
+            inline_structure_q_gates: None,
         })
         .unwrap();
         assert!(result_json.contains("culvert_control_types"));

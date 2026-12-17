@@ -85,12 +85,13 @@ pub(crate) fn solve_low_flow_energy_or_wspro(
     };
 
     let mut low = tw_m;
-    let mut high = geom.low_chord_m;
+    // Above the low chord the opening holds no more water, so look for the level above the tailwater.
+    let mut high = if tw_m < geom.low_chord_m { geom.low_chord_m } else { tw_m + 20.0 };
     let mut best = low;
     let res_low = residual(low);
     let mut res_high = residual(high);
     if res_low * res_high > 0.0 {
-        high = geom.low_chord_m + 20.0;
+        high = geom.low_chord_m.max(tw_m) + 20.0;
         res_high = residual(high);
     }
     for _ in 0..50 {
