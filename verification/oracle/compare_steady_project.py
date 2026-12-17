@@ -10,7 +10,6 @@ import json
 import os
 import sys
 
-import h5py
 import numpy as np
 
 XS = "Results/Steady/Output/Output Blocks/Base Output/Steady Profiles/Cross Sections/"
@@ -380,6 +379,8 @@ def friction_method(path):
 
 def hecras_results(path):
     """Values per (river, reach, section) for every profile."""
+    import h5py  # only needed here, so reading geometry works without it
+
     f = h5py.File(path, "r")
     names = []
     for row in f[GEOMETRY][:]:
