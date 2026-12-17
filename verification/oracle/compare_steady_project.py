@@ -56,7 +56,15 @@ def read_section(g, i):
             xs["x"], xs["y"] = v[0::2], v[1::2]
         elif key == "#Mann":
             v, _ = g.values(i + 1, 3 * int(args[0]), 9)
-            xs["n_stations"], xs["n_values"] = v[0::3], v[1::3]
+            points = []
+            for station, n in zip(v[0::3], v[1::3]):
+                if station is None or not n:
+                    continue
+                # Some files repeat the list; the last one counts.
+                if points and station <= points[0][0]:
+                    points = []
+                points.append((station, n))
+            xs["n_stations"], xs["n_values"] = [p[0] for p in points], [p[1] for p in points]
         elif key == "Bank Sta":
             xs["banks"] = (float(args[0]), float(args[1]))
         elif key == "#XS Ineff":
@@ -104,6 +112,46 @@ def read_bridge(g, i):
         elif line.startswith("BR Coef="):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
     return b
+
+
+def read_culverts(g, i):
+    """Culvert crossing: the road and its circular and box culverts; others are left out."""
+    road, culverts = read_bridge(g, i), []
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        key, _, rest = g.lines[i].partition("=")
+        f = [v.strip() for v in rest.split(",")]
+        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in ("1", "2"):
+            several = key != "Culvert"
+            culverts.append({
+                "shape_types": int(f[0]) - 1, "rises": float(f[1]), "spans": number(f[2], float(f[1])),
+                "lengths": float(f[3]), "roughness_ns": float(f[4]), "entrance_loss_coeffs": float(f[5]),
+                "exit_loss_coeffs": float(f[6]), "chart_numbers": int(f[7]), "scale_numbers": int(f[8]),
+                "z_ups": float(f[9]), "z_downs": float(f[10 if several else 11]),
+                "barrels": int(f[11]) if several else 1,
+            })
+        elif key == "Culvert Bottom n" and culverts:
+            culverts[-1]["roughness_n_bottoms"] = float(f[0])
+    return {"rm": road["rm"], "road": road, "culverts": culverts}
+
+
+def culvert_fields(crossings, at):
+    """`at` holds the stations of the sections."""
+    flat = [(k, c["road"], v) for k, c in crossings for v in c["culverts"]]
+    if not flat:
+        return {}
+    out = {"culvert_" + key: [v[key] for _, _, v in flat] for key in flat[0][2]}
+    roads = [r for _, r, _ in flat]
+    out.update({
+        "culvert_stations": [0.5 * (at[k] + at[k + 1]) for k, _, _ in flat],
+        "culvert_approach_reach_stations": [at[k] for k, _, _ in flat],
+        "culvert_departure_reach_stations": [at[k + 1] for k, _, _ in flat],
+        "culvert_crest_elevs": [min(r["up"][1]) for r in roads],
+        "culvert_weir_coeffs": [r["weir"] for r in roads],
+        "culvert_roadway_stations": [r["up"][0] for r in roads],
+        "culvert_roadway_elevations": [r["up"][1] for r in roads],
+    })
+    return out
 
 
 def read_inline(g, i):
@@ -224,11 +272,14 @@ def read_geometry(path):
     for i, line in enumerate(g.lines):
         if line.startswith("River Reach="):
             key = tuple(v.strip() for v in line.split("=", 1)[1].split(",")[:2])
-            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "lateral": [], "skipped": []}
+            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "lateral": [], "culverts": [],
+                                   "skipped": []}
         elif line.startswith("Type RM Length L Ch R"):
             kind = int(line.split("=", 1)[1].split(",")[0])
             if kind == 1:
                 now["sections"].append(read_section(g, i))
+            elif kind == 2:
+                now["culverts"].append((len(now["sections"]) - 1, read_culverts(g, i)))
             elif kind == 3:
                 now["bridges"].append((len(now["sections"]) - 1, read_bridge(g, i)))
             elif kind == 5:
@@ -312,6 +363,8 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     }
     if reach["bridges"]:
         p.update(bridge_fields(reach["bridges"], lambda k, b: 0.5 * (at[k] + at[k + 1])))
+    if reach.get("culverts"):
+        p.update(culvert_fields(reach["culverts"], at))
     if reach["inline"] and openings is not None:
         p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
     return p

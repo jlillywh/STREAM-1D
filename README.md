@@ -1,6 +1,6 @@
 # STREAM-1D
 
-**STREAM-1D** is a 1D open-channel hydraulics engine for research and scripting. It solves **steady gradually varied flow** (standard step) on a single reach with optional **inline culverts**, **bridges** (Class A/B/C, pressure and weir overtopping, roadway decks and piers), and **one tributary junction** (steady, subcritical).
+**STREAM-1D** is a 1D open-channel hydraulics engine for research and scripting. It solves **steady gradually varied flow** (standard step) and **unsteady flow** (implicit, full momentum equation) in rivers with any number of joining reaches, **culverts**, **bridges** (HEC-RAS four-section method or by opening; pressure and weir flow, decks and piers), **inline and lateral weirs and gates**.
 
 **Python** is the primary interface (`pip install stream1d` or `maturin develop` from source). You pass cross-section geometry and boundary conditions in; you get water-surface, discharge, and structure diagnostics out. There is no GUI, project database, or HEC-RAS file importer in this repository — [stream1d.com](https://stream1d.com) is a separate hosted product built on this solver ([License](#license)).
 
@@ -10,13 +10,13 @@
 
 | Analysis | Structures |
 |----------|------------|
-| Steady GVF (subcritical, supercritical, mixed) | Culverts (FHWA inlet/outlet), bridges (HEC-RAS Class A/B/C, pressure, weir, tapered piers) |
+| Steady GVF (subcritical, supercritical, mixed); unsteady flow | Culverts (FHWA inlet/outlet), bridges (HEC-RAS Class A/B/C, pressure, weir, tapered piers) |
 
 ## Limitations (read before comparing to HEC-RAS)
 
 | Topic | In this engine |
 |-------|----------------|
-| Topology | Single reach; one tributary junction (steady, subcritical) |
+| Topology | Reaches that join (subcritical junctions); no split flow or loops |
 | Reach geometry | `blocked_obstructions`; `ineffective_flow_areas` on any cross section |
 | Reach densification | `max_spacing` inserts interior nodes; set `densify_reach_modifier_policy: 1` when reach ineffective or blocked must apply between user sections (default `0` = table blend only) |
 | Bridge cuts | `guide_banks`, `bridge_ineffective_*`, approach/departure ineffective on explicit cuts; interpolated BU/BD inherit bridge ineffective, not reach modifiers |
@@ -80,6 +80,20 @@ print(result["velocity"])
 ```
 
 
+### Unsteady flow
+
+```python
+reach = st.SteadyInputs(cross_sections=[xs_us, xs_ds], flow_rate=0.0, downstream_wsel=1.5)
+flood = st.solve_unsteady({
+    "reach": reach,
+    "time_step": 60.0,
+    "duration": 6 * 3600.0,
+    "output_interval": 600.0,
+    "upstream": [{"kind": 0, "times": [0.0, 3600.0, 7200.0], "values": [15.0, 40.0, 15.0]}],
+})
+print(flood["reaches"][0]["max_wsel"], flood["volume_error_percent"])
+```
+
 ### JSON fixtures
 
 Load geometry from JSON with `stream1d.import_utils.cross_section_from_dict`. Example payloads: [`tests/fixtures/`](tests/fixtures/) (culvert, bridge, steady). Culvert, bridge, junction, and rating-curve walkthroughs: [`docs/python/getting_started.md`](docs/python/getting_started.md).
@@ -105,6 +119,8 @@ More verification scenarios: [`verification/README.md`](verification/README.md).
 **Cross sections** — river station; (*x*, *y*) polyline; Manning *n* zones; optional `is_overbank`, `blocked_obstructions`, `ineffective_flow_areas`, `guide_banks`. Modifier semantics: [`docs/reference/equations.md`](docs/reference/equations.md) §H0.
 
 **Steady** — `flow_rate` (default global flow rate), `flow_rates` (optional flow at each cross section, in `cross_sections` order, for lateral or tributary inflows; with a modeled junction these exclude the tributary), `reach_lengths_left` / `reach_lengths_right` (overbank distance to the next section downstream), `friction_slope_method` (0 average conveyance, 1 average slope, 2 geometric, 3 harmonic), `regime` (0 subcritical, 1 supercritical, 2 mixed), downstream boundary (`downstream_wsel`, normal depth, rating curve, etc.), optional `max_spacing` and `densify_reach_modifier_policy` (0 none, 1 upstream, 2 downstream, 3 nearest). Structure fields: `culvert_*` (including direct FHWA HDS-5 `culvert_chart_numbers` and `culvert_scale_numbers`), `bridge_*`. Pier, deck vent, ice, reverse-flow extensions: [`docs/development/bridge_extensions.md`](docs/development/bridge_extensions.md).
+
+**Unsteady** — `solve_unsteady` takes the steady inputs as `reach` plus `time_step`, `duration` and one `upstream` hydrograph per reach; optional `downstream` hydrograph, `lateral_inflows`, `storage_areas`, `mixed_flow`. See [`equations.md` §4](docs/reference/equations.md).
 
 **Results** — `wsel`, `velocity` as lists of floats (one value per cross section). With culverts: control type, inlet/outlet HW, barrel and weir discharge. With bridges: flow regime, head loss.
 

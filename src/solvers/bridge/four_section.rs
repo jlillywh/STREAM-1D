@@ -5,6 +5,7 @@
 //! 2 and 3 with the deck, abutments and piers taken out. Reference: HEC-RAS Hydraulic Reference
 //! Manual, chapter 5. All values are metric.
 
+use crate::solvers::memory::StructureMemory;
 use crate::geometry::{
     flow_area_for_row, geometry_row_at_elevation, obstruction_top_at, BlockedObstruction,
     CrossSection, GeometryTable,
@@ -15,7 +16,7 @@ use crate::utils::G_METRIC;
 use super::high_flow::bradley_weir_submergence_factor;
 
 /// Step used to find the first water level that balances, as a share of the search range.
-pub(crate) const SEARCH_STEPS: usize = 400;
+const SEARCH_STEPS: usize = 400;
 
 /// Deck and roadway outline across one face, in cross-section stations.
 #[derive(Debug, Clone, Default)]
@@ -112,8 +113,8 @@ pub struct FourSectionBridge<'a> {
     pub downstream: ReachSection<'a>,
     pub deck_up: FaceDeck,
     pub deck_down: FaceDeck,
-    /// Levels tried in the search for a solution, usually [`SEARCH_STEPS`].
-    pub search_steps: usize,
+    /// Shared by the solutions of an unsteady simulation, with the number of this bridge in it.
+    pub memory: Option<(std::sync::Arc<StructureMemory>, usize)>,
     pub piers: Vec<FacePier>,
     /// Piers of the downstream face, where they stand at other stations.
     pub piers_down: Option<Vec<FacePier>>,
@@ -147,7 +148,7 @@ pub struct FourSectionResult {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Props {
+pub(crate) struct Props {
     area: f64,
     conveyance: f64,
     alpha: f64,
@@ -176,6 +177,20 @@ pub(crate) fn section_force(section: &ReachSection<'_>, wsel: f64) -> Option<Sec
 }
 
 impl Props {
+    pub(crate) fn mix(&self, other: &Props, t: f64) -> Props {
+        let f = |a: f64, b: f64| a + t * (b - a);
+        Props {
+            area: f(self.area, other.area),
+            conveyance: f(self.conveyance, other.conveyance),
+            alpha: f(self.alpha, other.alpha),
+            top_width: f(self.top_width, other.top_width),
+            moment: f(self.moment, other.moment),
+            pier_area: f(self.pier_area, other.pier_area),
+            pier_moment: f(self.pier_moment, other.pier_moment),
+            beta: f(self.beta, other.beta),
+        }
+    }
+
     fn velocity_head(&self, q: f64) -> f64 {
         self.alpha * q * q / (2.0 * G_METRIC * self.area * self.area)
     }
@@ -186,7 +201,7 @@ impl Props {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Section {
     Two,
     Bu,
@@ -221,6 +236,10 @@ impl Zone {
 }
 
 impl FourSectionBridge<'_> {
+    fn search_steps(&self) -> usize {
+        if self.memory.is_some() { StructureMemory::SEARCH_STEPS } else { SEARCH_STEPS }
+    }
+
     fn face_piers(&self, section: Section) -> &[FacePier] {
         match (section, &self.piers_down) {
             (Section::Two | Section::Bd, Some(piers)) => piers,
@@ -239,22 +258,33 @@ impl FourSectionBridge<'_> {
         self.face(section).0.xs.y.iter().copied().fold(f64::INFINITY, f64::min)
     }
 
+    fn recall(&self, section: Section, moment: bool, wsel: f64, exact: impl Fn(f64) -> Props) -> Props {
+        match &self.memory {
+            Some((memory, number)) => memory.props((*number, section, moment), wsel, exact),
+            None => exact(wsel),
+        }
+    }
+
     fn props(&self, section: Section, wsel: f64) -> Option<Props> {
         let p = match section {
             Section::Two | Section::Three => {
                 let (reach, _) = self.face(section);
-                let row = geometry_row_at_elevation(reach.table, Some(reach.xs), wsel, None, None);
-                Props {
-                    area: flow_area_for_row(&row),
-                    conveyance: row.conveyance,
-                    alpha: row.alpha,
-                    top_width: row.top_width,
-                    ..Props::default()
-                }
+                let exact = |w: f64| {
+                    let row = geometry_row_at_elevation(reach.table, Some(reach.xs), w, None, None);
+                    Props {
+                        area: flow_area_for_row(&row),
+                        conveyance: row.conveyance,
+                        alpha: row.alpha,
+                        top_width: row.top_width,
+                        ..Props::default()
+                    }
+                };
+                self.recall(section, false, wsel, exact)
             }
             Section::Bu | Section::Bd => {
                 let (reach, deck) = self.face(section);
-                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel)
+                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w);
+                self.recall(section, false, wsel, exact)
             }
         };
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
@@ -265,7 +295,8 @@ impl FourSectionBridge<'_> {
         let mut p = self.props(section, wsel)?;
         if matches!(section, Section::Two | Section::Three) {
             let xs = self.face(section).0.xs;
-            p.moment = integrate(xs, &FaceDeck::default(), &[], &[], wsel).moment;
+            let exact = |w: f64| integrate(xs, &FaceDeck::default(), &[], &[], w);
+            p.moment = self.recall(section, true, wsel, exact).moment;
         }
         Some(p)
     }
@@ -293,7 +324,7 @@ impl FourSectionBridge<'_> {
         let energy = |w: f64| {
             self.props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
         };
-        let n = self.search_steps;
+        let n = self.search_steps();
         let step = (top - bed).max(1e-3) / n as f64;
         let best = (1..=n)
             .map(|i| bed + i as f64 * step)
@@ -314,10 +345,10 @@ impl FourSectionBridge<'_> {
 
     /// First water level going away from critical depth where `residual` changes sign.
     fn root_from(&self, start: f64, end: f64, residual: impl Fn(f64) -> Option<f64>) -> Option<f64> {
-        let step = (end - start) / self.search_steps as f64;
+        let step = (end - start) / self.search_steps() as f64;
         let mut a = start;
         let mut ra = residual(a);
-        for i in 1..=self.search_steps {
+        for i in 1..=self.search_steps() {
             let b = start + i as f64 * step;
             let rb = residual(b);
             if let (Some(x), Some(y)) = (ra, rb) {

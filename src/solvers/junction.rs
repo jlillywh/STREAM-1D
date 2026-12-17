@@ -25,7 +25,7 @@ pub(crate) fn has_junction(inputs: &SteadyInputs) -> bool {
 }
 
 /// The reach of `inputs` alone.
-fn without_junctions(inputs: &SteadyInputs) -> SteadyInputs {
+pub(crate) fn without_junctions(inputs: &SteadyInputs) -> SteadyInputs {
     SteadyInputs {
         tributaries: None,
         tributary_cross_sections: None,
@@ -72,7 +72,7 @@ pub(crate) fn own_flow(inputs: &SteadyInputs, i: usize) -> f64 {
     inputs.flow_rates.as_ref().and_then(|q| q.get(i)).copied().unwrap_or(inputs.flow_rate)
 }
 
-fn lowest_section(sections: &[CrossSection]) -> usize {
+pub(crate) fn lowest_section(sections: &[CrossSection]) -> usize {
     (0..sections.len()).min_by(|&a, &b| sections[a].station.total_cmp(&sections[b].station)).unwrap_or(0)
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn outflow(reach: &SteadyInputs) -> f64 {
 }
 
 /// Sections `keep` of `inputs`, with the values that belong to them.
-fn part(inputs: &SteadyInputs, keep: &[usize], extra_flow: f64) -> SteadyInputs {
+pub(crate) fn part(inputs: &SteadyInputs, keep: &[usize], extra_flow: f64) -> SteadyInputs {
     let pick = |v: &Option<Vec<f64>>| {
         v.as_ref().map(|v| keep.iter().map(|&i| v.get(i).copied().unwrap_or(0.0)).collect())
     };

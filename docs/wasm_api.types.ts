@@ -802,6 +802,91 @@ export interface WasmEnumEntry {
   description: string;
 }
 
+/** A flow or water level that changes with time. The first and last values hold before and after. */
+export interface Hydrograph {
+  /** 0 = flow, 1 = water level. */
+  kind: 0 | 1;
+  /** Seconds from the start, increasing. */
+  times: number[];
+  values: number[];
+}
+
+export interface LateralInflow {
+  /** 0 = the main river, then the reaches that join it, as in `upstream`. */
+  reach?: number;
+  /** Enters just below the section at this station. */
+  station: number;
+  /** Spread evenly from `station` down to this one. */
+  downstream_station?: number;
+  times: number[];
+  /** Negative values take water out. */
+  flows: number[];
+}
+
+/** A pond with one level, filled and drained through lateral structures. */
+export interface StorageArea {
+  initial_wsel: number;
+  elevations: number[];
+  /** Volume (cubic feet or cubic metres) at each elevation. */
+  volumes: number[];
+  /** Lateral structures that lead to it: [reach, index in its `lateral_structures`]. */
+  lateral_structures?: [number, number][];
+  inflow?: Hydrograph;
+}
+
+export interface UnsteadyInputs {
+  /** The river with its structures. Its steady profile is the initial state: for its own flows, or for
+   * the hydrographs at time zero if `flow_rate` is 0. */
+  reach: SteadyInputs;
+  /** Seconds. */
+  time_step: number;
+  duration: number;
+  /** Seconds; default: every time step. */
+  output_interval?: number;
+  /** For the main river, then every reach in `tributaries`, each followed by its own tributaries. */
+  upstream: Hydrograph[];
+  /** Default: the downstream boundary of `reach`. */
+  downstream?: Hydrograph;
+  lateral_inflows?: LateralInflow[];
+  storage_areas?: StorageArea[];
+  /** Weight of the new time level, 0.5 to 1 (default 1). */
+  theta?: number;
+  /** Reduces the inertia terms near critical flow, for rivers that are partly supercritical. */
+  mixed_flow?: boolean;
+  /** 0 = average conveyance, 1 = average friction slope (default), 2 = geometric, 3 = harmonic. */
+  friction_slope_method?: 0 | 1 | 2 | 3;
+  /** Height between the rows of the section property tables (default: 250 rows). */
+  table_increment?: number;
+}
+
+/** Rows are output times, columns the sections as given. */
+export interface UnsteadyReach {
+  wsel: number[][];
+  flow: number[][];
+  velocity: number[][];
+  /** Highest values over all time steps and when they occur (s). */
+  max_wsel: number[];
+  max_wsel_time: number[];
+  max_flow: number[];
+  max_flow_time: number[];
+  /** Flow out of the river through each lateral structure. */
+  lateral_flow?: number[][];
+}
+
+export interface UnsteadyResult {
+  times: number[];
+  /** In the order of `upstream`. */
+  reaches: UnsteadyReach[];
+  storage_area_wsel?: number[][];
+  volume_in: number;
+  volume_out: number;
+  volume_stored: number;
+  volume_error_percent: number;
+  /** False if the simulation had to stop early; the results end there. */
+  completed: boolean;
+  warnings: string[];
+}
+
 export interface WasmApiMetadata {
   engine_version: string;
   api_version: number;
@@ -839,6 +924,7 @@ export interface Streams1dWasmModule {
   getWasmApiMetadata: () => WasmApiMetadata;
   validateSteadyInputs: (inputs: SteadyInputs) => SteadyValidationResult;
   solveSteady: (inputs: SteadyInputs) => SteadyResult;
+  solveUnsteady: (inputs: UnsteadyInputs) => UnsteadyResult;
   computeCulvertRatingCurve: (inputs: CulvertRatingCurveInputs) => CulvertRatingCurveResult;
   computeBridgeRatingCurve: (inputs: BridgeRatingCurveInputs) => BridgeRatingCurveResult;
 }

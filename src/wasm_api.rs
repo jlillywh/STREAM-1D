@@ -65,6 +65,7 @@ pub fn build_api_metadata() -> WasmApiMetadata {
         entry_points: vec![
             "init".to_string(),
             "solveSteady".to_string(),
+            "solveUnsteady".to_string(),
             "getEngineVersion".to_string(),
             "getWasmApiMetadata".to_string(),
             "validateSteadyInputs".to_string(),

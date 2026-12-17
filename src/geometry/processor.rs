@@ -375,6 +375,16 @@ pub struct GeometryRow {
     pub conveyance_right: f64,
 }
 
+/// Areas and conveyances of the left overbank, channel and right overbank.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ZoneSplit {
+    /// All water, with that in ineffective areas.
+    pub storage: [f64; 3],
+    /// Area that carries flow.
+    pub active: [f64; 3],
+    pub conveyance: [f64; 3],
+}
+
 /// A lookup table mapping elevation to geometric properties.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GeometryTable {
@@ -634,9 +644,22 @@ impl CrossSection {
         levee_left: Option<(f64, Option<f64>)>,
         levee_right: Option<(f64, Option<f64>)>,
     ) -> GeometryRow {
+        self.properties_and_zones(elev, ineffective, blocked, guide_banks, levee_left, levee_right).0
+    }
+
+    /// The same properties, also split over the left overbank, channel and right overbank.
+    pub(crate) fn properties_and_zones(
+        &self,
+        elev: f64,
+        ineffective: Option<&IneffectiveFlowAreas>,
+        blocked: Option<&[BlockedObstruction]>,
+        guide_banks: Option<&crate::geometry::GuideBanks>,
+        levee_left: Option<(f64, Option<f64>)>,
+        levee_right: Option<(f64, Option<f64>)>,
+    ) -> (GeometryRow, ZoneSplit) {
         let n_pts = self.x.len();
         if n_pts < 2 || elev <= self.y.iter().cloned().fold(f64::INFINITY, f64::min) {
-            return GeometryRow {
+            let empty = GeometryRow {
                 elevation: elev,
                 area: 0.0,
                 perimeter: 0.0,
@@ -649,6 +672,7 @@ impl CrossSection {
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             };
+            return (empty, ZoneSplit::default());
         }
 
         /// What starts a new subarea.
@@ -723,6 +747,9 @@ impl CrossSection {
         let mut lob_active = ZoneProperties::default();
         let mut ch_active  = ZoneProperties::default();
         let mut rob_active = ZoneProperties::default();
+
+        // Areas that hold water: all but those behind a levee.
+        let mut storage = [0.0; 3];
 
         let mut is_subdivided = false;
         let mut left_bank_x = 0.0;
@@ -866,6 +893,16 @@ impl CrossSection {
                     (&mut ch, &mut ch_active, if channel_divides { Split::N } else { Split::Never })
                 };
                 zone.add(xa, xb, seg_area, seg_wetted_len, n_val, 1.0, split);
+                if !is_levee_inactive {
+                    let side = if !is_subdivided || (left_bank_x..=right_bank_x).contains(&x_mid) {
+                        1
+                    } else if x_mid < left_bank_x {
+                        0
+                    } else {
+                        2
+                    };
+                    storage[side] += seg_area;
+                }
                 if active_scale > 1e-9 {
                     let idle = ineffective
                         .and_then(|i| i.permanent_top_at(x_mid, elev))
@@ -961,7 +998,12 @@ impl CrossSection {
             1.0
         };
 
-        GeometryRow {
+        let zones = ZoneSplit {
+            storage,
+            active: [a_lob, a_ch, a_rob],
+            conveyance: [k_lob, k_ch, k_rob],
+        };
+        let row = GeometryRow {
             elevation: elev,
             area,
             perimeter,
@@ -973,7 +1015,8 @@ impl CrossSection {
             alpha,
             conveyance_left: if is_subdivided { k_lob } else { 0.0 },
             conveyance_right: if is_subdivided { k_rob } else { 0.0 },
-        }
+        };
+        (row, zones)
     }
 }
 

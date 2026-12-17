@@ -7,6 +7,14 @@ pub(crate) fn steady_result_json(inputs_json: &str) -> Result<String, String> {
     serde_json::to_string(&result).map_err(|e| format!("Failed to serialize SteadyResult: {}", e))
 }
 
+#[cfg(feature = "python")]
+pub(crate) fn unsteady_result_json(inputs_json: &str) -> Result<String, String> {
+    let inputs: crate::solvers::UnsteadyInputs =
+        serde_json::from_str(inputs_json).map_err(|e| format!("Failed to parse UnsteadyInputs JSON: {}", e))?;
+    let result = crate::solvers::try_solve_unsteady(&inputs)?;
+    serde_json::to_string(&result).map_err(|e| format!("Failed to serialize UnsteadyResult: {}", e))
+}
+
 pub(crate) fn culvert_rating_curve_json(inputs_json: &str) -> Result<String, String> {
     let inputs: crate::solvers::CulvertRatingCurveInputs = serde_json::from_str(inputs_json)
         .map_err(|e| format!("Failed to parse CulvertRatingCurveInputs JSON: {}", e))?;

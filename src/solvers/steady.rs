@@ -508,9 +508,9 @@ pub struct SteadyInputs {
     pub(crate) bridge_composed_embankment_blocked:
         Option<Vec<Option<crate::solvers::bridge_roadway_compose::ComposedEmbankmentBlocked>>>,
 
-    /// Coarser search for the many bridge solutions of an unsteady simulation (runtime).
+    /// Speeds up the many solutions of the same structures in an unsteady simulation (runtime).
     #[serde(skip)]
-    pub(crate) bridge_search_steps: Option<usize>,
+    pub(crate) structure_memory: Option<std::sync::Arc<crate::solvers::memory::StructureMemory>>,
 
     /// Downstream boundary condition type (0 = Known WSEL, 1 = Critical Depth, 2 = Normal Depth, 3 = Rating Curve)
     #[serde(default)]
@@ -1620,7 +1620,7 @@ fn four_section_bridge<'a>(
         contraction: reach.contraction,
         expansion: reach.expansion,
         friction: reach.friction,
-        search_steps: inputs.bridge_search_steps.unwrap_or(crate::solvers::bridge::four_section::SEARCH_STEPS),
+        memory: inputs.structure_memory.clone().map(|m| (m, 2 * b_idx + usize::from(reversed))),
         low_flow: match pick(&inputs.bridge_low_flow_methods, b_idx).unwrap_or(0) {
             1 => LowFlowChoice::Yarnell,
             2 => LowFlowChoice::Momentum,
@@ -1725,7 +1725,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     let xs_list: Vec<CrossSection> = xs_with_indices.iter().map(|(_, xs)| xs.clone()).collect();
 
     // Generate geometry tables using original indices to lookup levee settings
-    let tables: Vec<GeometryTable> = xs_with_indices.iter().map(|(orig_idx, xs)| {
+    let make_table = |(orig_idx, xs): &(usize, CrossSection)| {
         let levee = |stations: &Option<Vec<f64>>, elevations: &Option<Vec<f64>>| {
             // Zero stands for "not given": a section without a levee has both at zero, and a
             // levee without its own elevation takes the ground there.
@@ -1739,7 +1739,10 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         let right_levee = levee(&inputs.levee_right_stations, &inputs.levee_right_elevations);
 
         xs.generate_lookup_table_with_levees(num_slices, left_levee, right_levee)
-    }).collect();
+    };
+    let make_tables = || xs_with_indices.iter().map(make_table).collect::<Vec<GeometryTable>>();
+    let memory = inputs.structure_memory.as_deref();
+    let tables = memory.map_or_else(make_tables, |m| m.tables(make_tables));
 
     let z_mins: Vec<f64> = xs_list.iter().map(|xs| xs.y.iter().cloned().fold(f64::INFINITY, f64::min)).collect();
 
@@ -1991,7 +1994,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     let mut unbalanced_nodes = std::collections::BTreeSet::new();
 
     // Calculate critical depths and elevations for the densified grid
-    let ycs: Vec<f64> = densified_tables
+    let find_critical = || -> Vec<f64> {
+        densified_tables
         .iter()
         .enumerate()
         .map(|(idx, table)| {
@@ -2002,7 +2006,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 .map(|xs| effective_table(table, xs));
             solve_critical_depth_table(effective.as_ref().unwrap_or(table), q_local_mag)
         })
-        .collect();
+        .collect()
+    };
+    let ycs = memory.map_or_else(find_critical, |m| m.critical_depths(&densified_q, find_critical));
     let critical_wsels: Vec<f64> = densified_z_mins
         .iter()
         .zip(&ycs)

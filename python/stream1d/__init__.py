@@ -574,6 +574,19 @@ def solve_steady(inputs: Any) -> dict:
     json_out = _stream1d.solve_steady_json(json_in)
     return json.loads(json_out)
 
+def solve_unsteady(inputs: dict) -> dict:
+    """
+    Simulates unsteady flow. `inputs` is a dict with `reach` (a SteadyInputs instance or dict), `time_step`
+    and `duration` in seconds, `upstream` (one hydrograph `{"kind": 0, "times": [...], "values": [...]}`
+    per reach; kind 0 = flow, 1 = water level) and the options described in `docs/reference/equations.md` section 4.
+    Returns `times`, `reaches` (each with `wsel`, `flow`, `velocity` per output time and the maxima),
+    the volume balance, `completed` and `warnings`.
+    """
+    payload = dict(inputs)
+    if hasattr(payload.get("reach"), "to_dict"):
+        payload["reach"] = payload["reach"].to_dict()
+    return json.loads(_stream1d.solve_unsteady_json(json.dumps(payload)))
+
 def compute_culvert_rating_curve(payload: Any) -> dict:
     """
     Headwater vs discharge at fixed tailwater for one culvert.

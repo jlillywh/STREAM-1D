@@ -14,6 +14,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Friction slope | Average conveyance (default), average slope, geometric, harmonic (`friction_slope_method`) |
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
 | Steady junctions | Any number of tributaries, which can have their own structures and tributaries (`tributaries`); subcritical; equal water level, energy or momentum method |
+| Unsteady flow | `solve_unsteady`: four-point implicit scheme with bridges, culverts, inline and lateral structures, joining reaches, lateral inflow, storage areas beside lateral structures, mixed flow option ([`equations.md`](reference/equations.md) §4) |
 | Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
 | Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), broad, ogee or sharp; sluice, radial and overflow gates (`inline_structure_gates`); flow in either direction |
 | Lateral structures | Weirs and gates along a river (`lateral_structures`), with a known level on the other side (a storage area) or free fall; the flow is taken out of the river until flow and levels agree |
@@ -27,7 +28,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 |---------|-----------|
 | 2D / coupled 1D–2D | **1D only** |
 | Multi-reach networks | Reaches that join; no split flow or loops |
-| Storage, pumps | Not modeled; a storage area is a known level beside a lateral structure |
+| Pumps, dam breach, gates that open and close, links between storage areas | Not modeled |
 | Lateral flow that returns to another reach, lateral culverts, Hager's equation | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
@@ -67,7 +68,6 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Bald Eagle Creek: 178 sections, 10 bridges, average friction slope | 0.003 ft mean, 0.03 ft maximum; every bridge within 0.005 ft |
 | Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
 | Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
-| Bald Eagle Creek: 178 sections, 10 bridges | 0.013 ft mean, 0.19 ft maximum |
 | Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
 | Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
@@ -76,6 +76,23 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
 | Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |
 | Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
+
+Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
+
+| Project | Highest levels | All levels | Highest flow |
+|---------|----------------|------------|--------------|
+| Beaver Creek: 57 sections, bridge with pressure and weir flow | 0.04 ft mean, 0.09 ft maximum | 0.06 ft mean | within 0.1% |
+| Beaver Creek with culverts | 0.06 ft mean, 0.19 ft maximum | 0.09 ft mean | equal |
+| Fall River and Butte Creek: junction and bridge | 0.14 ft mean, 0.24 ft maximum | 0.13 ft mean | within 0.1% |
+| Mixed flow: 153 sections | 0.06 ft mean | 0.18 ft mean | |
+| Bald Eagle Creek above its dam: 76 sections, bridge, 149 h | 0.02 ft mean, 0.18 ft maximum | 0.02 ft mean | 0.5% mean |
+| Bald Eagle Creek below its dam: 102 sections, 9 bridges | 0.30 ft mean, 2.7 ft maximum | 0.09 ft mean | 1.5% mean |
+
+The dam's gates move during the flood, which STREAM-1D does not model, so both parts use the HEC-RAS level or flow at the dam. The 2.7 ft arise at one bridge (river station 36713): STREAM-1D goes over to pressure and weir flow at the peak, with 570.5 ft upstream, and HEC-RAS does not. Its curves for that bridge end at 570 ft (`BC HTab HWMax`), which is the likely reason; the stored curves are not available to confirm it.
+
+Much of the difference comes from HEC-RAS's own lookup tables, which have rows 0.65 to 1 ft apart here: with the same spacing (`table_increment`), STREAM-1D gives nearly the same levels away from structures. Where a bridge changes from low flow to pressure flow, the level jumps; HEC-RAS spreads that jump over the spacing of its bridge curves, so levels there can differ by 1.6 ft for some minutes.
+
+To compare another project: `python verification/oracle/compare_unsteady_project.py project.p01`.
 
 Known differences:
 

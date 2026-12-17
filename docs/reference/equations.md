@@ -39,9 +39,42 @@ Section 3 is the junction section and $i$ runs over the last sections of the rea
 For mixed regime profiles (`regime = 2`), subcritical and supercritical sweeps are both computed; at each cross-section the result with the **higher specific force** is selected:
 $$M = \frac{Q^2}{g A} + A \bar{y}, \quad A \bar{y} = \int_{Y_{min}}^{WSEL} A(y) dy$$
 
-### 4. 1D Saint-Venant Equations (Unsteady Routing)
-* **Continuity:** $\frac{\partial A}{\partial t} + \frac{\partial Q}{\partial x} = 0$
-* **Momentum:** $\frac{\partial Q}{\partial t} + \frac{\partial}{\partial x} \left(\frac{Q^2}{A}\right) + gA\left(\frac{\partial y}{\partial x} - S_0 + S_f\right) = 0$
+### 4. Unsteady Flow
+
+`src/solvers/unsteady.rs`, `solve_unsteady` (Python), `solveUnsteady` (WASM). Every section has a flow $Q$ and a level $z$:
+
+* **Continuity:** $\frac{\partial (A + S)}{\partial t} + \frac{\partial Q}{\partial x} = q_l$, with $S$ the area where water stands still (ineffective areas)
+* **Momentum:** $\frac{\partial Q}{\partial t} + \frac{\partial (\beta Q^2 / A)}{\partial x} + gA\left(\frac{\partial z}{\partial x} + S_f\right) = 0$
+
+Both are written between neighbouring sections with the four-point implicit scheme of HEC-RAS. `theta` (0.5 to 1, default 1) is the weight of the new time level. Overbanks have their own reach lengths, areas and conveyances; $\beta$ follows from the conveyances. Expansion and contraction losses are not part of the momentum equation, as in HEC-RAS.
+
+| Input | Meaning |
+|-------|---------|
+| `reach` | A complete set of steady inputs: sections, structures, `tributaries`, `lateral_structures`, downstream boundary |
+| `time_step`, `duration`, `output_interval` | Seconds |
+| `upstream` | One hydrograph per reach: `kind` 0 = flow, 1 = level; `times` (s); `values`. Main river first, then each tributary followed by its own |
+| `downstream` | Flow or level hydrograph; default: the boundary of `reach` (level, critical depth, normal depth or rating curve) |
+| `lateral_inflows` | Flow entering at a `station`, or spread down to `downstream_station` |
+| `storage_areas` | Ponds with a volume curve, linked to lateral structures |
+| `friction_slope_method` | Default 1 (average friction slope), as in HEC-RAS for unsteady flow. Structures use the method of `reach` |
+| `mixed_flow` | Multiplies the inertia terms by $1 - Fr^{10}$, down to nothing at critical flow (HEC-RAS "LPI"). For rivers that are partly supercritical |
+| `table_increment` | Height between the rows of the section tables. The default of 250 rows is finer than that of HEC-RAS |
+
+**Solution.** All flows and levels, those of storage areas included, are solved together by Newton's method with a sparse elimination. A step that does not converge is divided, down to 1/128. The solver also tries from a level 0.1 and 0.3 m higher and lower at the section that keeps moving, since a level can have to pass from one side to the other where an ineffective area starts to carry flow. Where the curve of a structure jumps there may be no exact solution: the best iteration counts if it is within 0.03 m, and a warning gives the number of such steps and their largest error. Otherwise the run stops, `completed` is false and the results end there.
+
+**First state.** The steady profile for the hydrographs at time zero, or for `flow_rate` / `flow_rates` of `reach` if they are not zero. In the first case the levels then settle to the momentum equation.
+
+**Bridges, culverts, inline weirs and gates.** The steady solution of the structure gives the upstream level for a flow and a downstream level. It is computed on a grid when first needed and interpolated. Water may run in both directions. Where the steady level of a bridge falls with more flow or a higher tailwater (a change of method), the highest level so far holds. Four-section bridges interpolate their section properties between levels 1 cm apart. No volume is stored between the two sections beside a structure.
+
+**Outlet.** Where the given level or rating curve lies below critical depth, the water leaves at critical depth.
+
+**Junctions.** Equal level in all sections that meet; the flows add up.
+
+**Lateral structures.** The weir and gate equations of §6c, at the levels of the new time.
+
+**Near critical flow** (Froude number above 0.9) the equations can make false waves. A warning then advises `mixed_flow`.
+
+**Volume.** `volume_in`, `volume_out`, `volume_stored` and `volume_error_percent` give the balance over the whole run.
 
 ### 5. Structure Hydraulics: Culvert Solver
 The culvert solver evaluates both inlet and outlet control to determine the controlling upstream water surface elevation:
@@ -69,23 +102,18 @@ Based on Federal Highway Administration (FHWA) standards, the inlet control head
 * **Inlet types:** `culvert_inlet_types` per culvert — Circular: 1 square headwall, 2 groove end, 3 beveled 45°, 4 projecting; Box: 10 square edge, 11 flared wingwalls, 12 beveled top; Arch/ConSpan: 20 projecting, 21 smooth entry; 0 = legacy $K_e$ threshold.
 * **Invert overrides:** Optional `culvert_z_ups` / `culvert_z_downs` (defaults to adjacent section bed).
 * **Roadway overtopping:** Optional `culvert_crest_elevs` with `culvert_weir_coeffs` (default 2.6 US / 1.44 metric) and `culvert_weir_lengths` (default sum of projected active-barrel spans; omit `culvert_crest_elevs` entirely when overtopping is off). When the roadway crest is exceeded, total discharge splits iteratively between barrel flow and weir flow until balanced. The head on the road is measured from the upstream energy grade. A road profile (`culvert_roadway_stations`, `culvert_roadway_elevations`) is integrated over its wet width.
-* **Control reporting:** `solve_steady` and `solve_unsteady` return `culvert_control_types` aligned with `culvert_stations` (per culvert on steady; `[time_step][culvert]` on unsteady).
-* **Extended diagnostics:** Both solvers return `culvert_wsel_inlet`, `culvert_wsel_outlet`, `culvert_q_barrels`, `culvert_q_weirs`, `culvert_barrel_depths`, `culvert_barrel_velocities`, and `culvert_barrel_froude`. Barrel slope $S$ in the inlet nomograph includes adverse grade (upstream invert above downstream).
+* **Control reporting:** `solve_steady` returns `culvert_control_types` aligned with `culvert_stations`.
+* **Extended diagnostics:** The solver also returns `culvert_wsel_inlet`, `culvert_wsel_outlet`, `culvert_q_barrels`, `culvert_q_weirs`, `culvert_barrel_depths`, `culvert_barrel_velocities`, and `culvert_barrel_froude`. Barrel slope $S$ in the inlet nomograph includes adverse grade (upstream invert above downstream).
 * **Rating curve:** `computeCulvertRatingCurve` samples headwater vs discharge at fixed tailwater for a single culvert (same geometry/loss fields as the steady solver).
 * **Barrel skew:** Optional `culvert_skew_angles` (degrees from normal to flow) adjust projected inlet span ($B' = B\cos\theta$) and friction length ($L' = L/\cos\theta$), clamped to 59°.
 * **Active barrels:** Optional `culvert_active_barrels` (open barrels ≤ `culvert_barrels`) splits total discharge among open barrels only and reduces default overtopping weir length.
 * **Per-barrel geometry:** Optional `culvert_barrel_spans` and `culvert_barrel_rises` (nested arrays per culvert) assign span/rise to each open barrel; flow splits by barrel capacity at a shared headwater. Omit entries to use culvert-level `culvert_spans` / `culvert_rises`.
 * **Multi-barrel hydraulics:** Parallel barrels share one upstream pool elevation. With uniform geometry, discharge divides equally among `culvert_active_barrels`. With per-barrel span/rise, the solver bisects on headwater and assigns each barrel the flow its geometry carries at that elevation (capacity-based split). Reported barrel depth, velocity, and Froude are flow-weighted across active barrels.
 * **Supercritical / mixed-regime routing (steady):** In the upstream-to-downstream supercritical sweep (`regime` 1 or 2), culvert intervals invert the rating curve: given upstream headwater and discharge, the solver finds the minimum downstream tailwater that reproduces that headwater (`solve_culvert_from_headwater`). Bridge intervals use `solve_bridge_tailwater` (Class A/B/C low flow or pressure/weir high flow), not a critical-depth stub.
-* **Unsteady inline culverts (mode `0`, default):** After each Preissmann time step, culvert intervals apply the FHWA culvert solver with tolerance-based headwater iteration (up to 12 inner iterations per culvert) and up to **5 outer coupling passes** per time step (downstream culverts first). Initial conditions warm-start from a subcritical steady profile that includes culvert fields.
-* **Unsteady inline bridges (mode `0`, default):** After each Preissmann time step (and on initial-condition warm-start), bridge intervals apply the steady bridge solver (`solve_bridge_coupled`) with up to **5 outer coupling passes** per time step. Returns per-step `bridge_flow_regimes`, `bridge_wsel_upstream`, `bridge_wsel_downstream`, and `bridge_head_losses` (`[time_step][bridge_index]`).
-* **Combined structure coupling:** When both culverts and bridges are present, `structure_coupling_order` controls post-step processing: `0` (default) merges structures and couples **downstream-first** by reach interval; `1` = all culverts then all bridges (legacy); `2` = all bridges then all culverts.
-* **Hybrid Preissmann structure coupling (API v33+, mode `2`):** One Preissmann solve per step replaces the reach momentum row at eligible structure intervals with implicit headwater residuals (stages only; section $Q$ held). **Culvert:** inlet-controlled circular/box, single barrel, no overtopping. **Bridge:** subcritical low-flow (`low_a` / `low_b`) with regime pinning; high-flow, supercritical (`low_c`), and pressure/weir intervals defer to explicit post-step `solve_bridge_coupled` / `converge_culvert_headwater` that step. Mode `1` (reach–structure–reach outer loop) is reserved and not implemented. Details: [`unsteady_structure_coupling.md`](../development/unsteady_structure_coupling.md).
-* **Structure coupling diagnostics (API v34):** When inline structures are present, `solve_unsteady` returns per-step `structure_coupling_converged`, `structure_implicit_interval_count`, and `structure_explicit_fallback_count` (WASM metadata `unsteady_structure_coupling_outputs`).
 
 #### Culvert WASM / JSON field reference (`api_version` 8)
 
-Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInputs`** and **`UnsteadyInputs`** (same keys). Discover enums and field lists via `getWasmApiMetadata()`.
+Parallel arrays — index `i` matches `culvert_stations[i]`. Use on **`SteadyInputs`** (for unsteady flow, inside `reach`). Discover enums and field lists via `getWasmApiMetadata()`.
 
 | Field | Required | Description |
 |-------|----------|-------------|

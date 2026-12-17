@@ -13,6 +13,8 @@ pub mod deck_vent_geometry;
 pub mod gates;
 pub mod junction;
 pub mod lateral;
+pub(crate) mod memory;
+pub mod unsteady;
 pub mod inline_structure_reach_layout;
 
 pub use bridge::{
@@ -28,3 +30,4 @@ pub use input_check::check_steady_inputs;
 pub use steady::{solve_steady, try_solve_steady, SteadyInputs, SteadyResult, Tributary};
 pub use gates::GateGroup;
 pub use lateral::{LateralFlow, LateralStructure};
+pub use unsteady::{try_solve_unsteady, Hydrograph, LateralInflow, StorageArea, UnsteadyInputs, UnsteadyReach, UnsteadyResult};

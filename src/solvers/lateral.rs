@@ -149,81 +149,143 @@ fn one_way(coeff: f64, crest: Crest, length: f64, z: [f64; 2], high: [f64; 2], l
     q
 }
 
+/// The part of a lateral structure between two neighbouring cross sections.
+pub(crate) struct Segment {
+    coeff: f64,
+    crest: Crest,
+    /// Straight pieces of crest: position of both ends (0 to 1 between the sections), length (ft)
+    /// and elevations (ft).
+    pieces: Vec<([f64; 2], f64, [f64; 2])>,
+    /// Gates and their position, in US units.
+    gates: Vec<(f64, GateGroup)>,
+}
+
+impl Segment {
+    /// Weir and gate flow (cfs) out of the river. `level` and `driving` are the water level and
+    /// the level that drives the flow at both sections, `outside` is the level beyond (ft).
+    pub(crate) fn flow(&self, level: [f64; 2], driving: [f64; 2], outside: f64) -> (f64, f64) {
+        let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
+        let weir = self
+            .pieces
+            .iter()
+            .map(|(t, length, z)| {
+                let river = [mix(driving, t[0]), mix(driving, t[1])];
+                piece_flow(self.coeff, self.crest, *length, *z, river, outside)
+            })
+            .sum();
+        let gates = self
+            .gates
+            .iter()
+            .map(|(t, gate)| {
+                let (river, energy) = (mix(level, *t), mix(driving, *t));
+                if outside > energy {
+                    -gate.flow(outside, outside, river)
+                } else {
+                    gate.flow(energy, river.max(outside), outside)
+                }
+            })
+            .sum();
+        (weir, gates)
+    }
+}
+
+/// A lateral structure cut at the cross sections it passes.
+pub(crate) struct Placed {
+    /// The sections (as in the inputs) from the one above its start to the one below its end.
+    pub sections: Vec<usize>,
+    /// One per gap between them.
+    pub segments: Vec<Segment>,
+    /// Gap and position in it of the start and the end.
+    ends: [(usize, f64); 2],
+}
+
+pub(crate) fn place(inputs: &SteadyInputs, s: &LateralStructure) -> Placed {
+    let metric = inputs.cross_sections.first().is_some_and(|xs| xs.unit_system == UnitSystem::Metric);
+    let foot = if metric { FT_TO_M } else { 1.0 };
+    let line = distances(inputs, s.side);
+    let first = line
+        .iter()
+        .position(|(i, _)| (inputs.cross_sections[*i].station - s.upstream_station).abs() < 1e-4)
+        .unwrap_or(0);
+    let start = line[first].1 + s.distance;
+    let end = start + s.length();
+    let last = line.iter().position(|(_, d)| *d >= end - 1e-6 * end.abs().max(1.0)).unwrap_or(line.len() - 1);
+    let last = last.max((first + 1).min(line.len() - 1));
+    let reach = &line[first..=last];
+
+    let gap = |d: f64| (1..reach.len()).find(|&k| d <= reach[k].1).unwrap_or(reach.len() - 1) - 1;
+    let within = |k: usize, d: f64| {
+        let (a, b) = (reach[k].1, reach[k + 1].1);
+        if b > a { ((d - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }
+    };
+    let coeff = s.weir_coeff.unwrap_or(if metric { 1.1 } else { 2.0 }) / if metric { FT_TO_M.sqrt() } else { 1.0 };
+    let crest = Crest { shape: s.weir_shape, design_head: s.design_head / foot };
+    let mut segments: Vec<Segment> =
+        (1..reach.len()).map(|_| Segment { coeff, crest, pieces: Vec::new(), gates: Vec::new() }).collect();
+    let origin = s.weir_stations.first().copied().unwrap_or(0.0);
+    for (x, z) in s.weir_stations.windows(2).zip(s.weir_elevations.windows(2)) {
+        let (a, b) = (start + x[0] - origin, start + x[1] - origin);
+        if b - a < 1e-9 {
+            continue;
+        }
+        let mut cuts = vec![a];
+        cuts.extend(reach.iter().map(|(_, d)| *d).filter(|d| (a + 1e-9..b - 1e-9).contains(d)));
+        cuts.push(b);
+        let top = |d: f64| (z[0] + (d - a) / (b - a) * (z[1] - z[0])) / foot;
+        for c in cuts.windows(2) {
+            let k = gap(0.5 * (c[0] + c[1]));
+            let ends = [within(k, c[0]), within(k, c[1])];
+            segments[k].pieces.push((ends, (c[1] - c[0]) / foot, [top(c[0]), top(c[1])]));
+        }
+    }
+    for gate in &s.gates {
+        let at = start + gate.station - origin;
+        let k = gap(at);
+        segments[k].gates.push((within(k, at), gate.in_feet(metric)));
+    }
+    Placed {
+        sections: reach.iter().map(|(i, _)| *i).collect(),
+        segments,
+        ends: [start, end].map(|d| (gap(d), within(gap(d), d))),
+    }
+}
+
 /// Flow through all lateral structures of one reach for the levels of a solved profile.
 fn lateral_flows(inputs: &SteadyInputs, result: &SteadyResult, flows: &[f64]) -> Vec<(LateralFlow, Vec<(usize, f64)>)> {
     let metric = inputs.cross_sections.first().is_some_and(|xs| xs.unit_system == UnitSystem::Metric);
     let (foot, cfs) = if metric { (FT_TO_M, CFS_TO_CMS) } else { (1.0, 1.0) };
     let mut out = Vec::new();
     for s in inputs.lateral_structures.iter().flatten() {
-        let line = distances(inputs, s.side);
-        let first = line
-            .iter()
-            .position(|(i, _)| (inputs.cross_sections[*i].station - s.upstream_station).abs() < 1e-4)
-            .unwrap_or(0);
-        let start = line[first].1 + s.distance;
-        let end = start + s.length();
-        let last = line.iter().position(|(_, d)| *d >= end - 1e-6 * end.abs().max(1.0)).unwrap_or(line.len() - 1);
-        let last = last.max((first + 1).min(line.len() - 1));
-        let reach = &line[first..=last];
-
-        let level: Vec<f64> = reach.iter().map(|(i, _)| result.wsel[*i] / foot).collect();
+        let placed = place(inputs, s);
+        let level: Vec<f64> = placed.sections.iter().map(|&i| result.wsel[i] / foot).collect();
         let driving: Vec<f64> = if s.use_energy {
             let to_m = if metric { 1.0 } else { FT_TO_M };
-            reach
+            placed
+                .sections
                 .iter()
-                .map(|(i, _)| Node::new(inputs, *i, flows[*i]).energy(result.wsel[*i] * to_m) / FT_TO_M)
+                .map(|&i| Node::new(inputs, i, flows[i]).energy(result.wsel[i] * to_m) / FT_TO_M)
                 .collect()
         } else {
             level.clone()
         };
-        let along = |values: &[f64], d: f64| {
-            let k = (1..reach.len()).find(|&k| d <= reach[k].1).unwrap_or(reach.len() - 1);
-            let (a, b) = (reach[k - 1].1, reach[k].1);
-            let t = if b > a { ((d - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 };
-            values[k - 1] + t * (values[k] - values[k - 1])
-        };
         let outside = s.tailwater.map_or(-1e9, |t| t / foot);
-        let coeff = s.weir_coeff.unwrap_or(if metric { 1.1 } else { 2.0 }) / if metric { FT_TO_M.sqrt() } else { 1.0 };
-        let crest = Crest { shape: s.weir_shape, design_head: s.design_head / foot };
-        let origin = s.weir_stations.first().copied().unwrap_or(0.0);
-
-        let mut segments = vec![0.0; reach.len() - 1];
-        let segment = |d: f64| (1..reach.len()).find(|&k| d <= reach[k].1).unwrap_or(reach.len() - 1) - 1;
-        let mut q_weir = 0.0;
-        for (x, z) in s.weir_stations.windows(2).zip(s.weir_elevations.windows(2)) {
-            let (a, b) = (start + x[0] - origin, start + x[1] - origin);
-            if b - a < 1e-9 {
-                continue;
-            }
-            let mut cuts = vec![a];
-            cuts.extend(reach.iter().map(|(_, d)| *d).filter(|d| (a + 1e-9..b - 1e-9).contains(d)));
-            cuts.push(b);
-            let top = |d: f64| (z[0] + (d - a) / (b - a) * (z[1] - z[0])) / foot;
-            for c in cuts.windows(2) {
-                let river = [along(&driving, c[0]), along(&driving, c[1])];
-                let q = piece_flow(coeff, crest, (c[1] - c[0]) / foot, [top(c[0]), top(c[1])], river, outside);
-                segments[segment(0.5 * (c[0] + c[1]))] += q;
-                q_weir += q;
-            }
-        }
-        let mut q_gates = 0.0;
-        for gate in &s.gates {
-            let at = start + gate.station - origin;
-            let (river, energy) = (along(&level, at), along(&driving, at));
-            let gate = gate.in_feet(metric);
-            let q = if outside > energy { -gate.flow(outside, outside, river) } else { gate.flow(energy, river.max(outside), outside) };
-            segments[segment(at)] += q;
-            q_gates += q;
-        }
+        let found: Vec<(f64, f64)> = placed
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(k, g)| g.flow([level[k], level[k + 1]], [driving[k], driving[k + 1]], outside))
+            .collect();
+        let q_segments: Vec<f64> = found.iter().map(|(w, g)| (w + g) * cfs).collect();
+        let [from, to] = placed.ends.map(|(k, t)| (level[k] + t * (level[k + 1] - level[k])) * foot);
         // The first section below each piece is the first one without its flow.
-        let losses = segments.iter().enumerate().map(|(k, q)| (reach[k + 1].0, q * cfs)).collect();
+        let losses = q_segments.iter().enumerate().map(|(k, q)| (placed.sections[k + 1], *q)).collect();
         out.push((
             LateralFlow {
-                q_weir: q_weir * cfs,
-                q_gates: q_gates * cfs,
-                q_segments: segments.iter().map(|q| q * cfs).collect(),
-                wsel_upstream: along(&level, start) * foot,
-                wsel_downstream: along(&level, end) * foot,
+                q_weir: found.iter().map(|f| f.0).sum::<f64>() * cfs,
+                q_gates: found.iter().map(|f| f.1).sum::<f64>() * cfs,
+                q_segments,
+                wsel_upstream: from,
+                wsel_downstream: to,
             },
             losses,
         ));

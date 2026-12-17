@@ -60,6 +60,17 @@ pub fn solve_steady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
         })
 }
 
+/// Runs an unsteady simulation. Receives an `UnsteadyInputs` JS object and returns an
+/// `UnsteadyResult`.
+#[wasm_bindgen(js_name = solveUnsteady)]
+pub fn solve_unsteady_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
+    let inputs: crate::solvers::UnsteadyInputs = serde_wasm_bindgen::from_value(inputs_val)
+        .map_err(|e| JsValue::from_str(&format!("Failed to parse UnsteadyInputs: {}", e)))?;
+    let result = crate::solvers::try_solve_unsteady(&inputs).map_err(|e| JsValue::from_str(&e))?;
+    serde_wasm_bindgen::to_value(&result)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize UnsteadyResult: {}", e)))
+}
+
 /// Compute culvert headwater vs discharge at fixed tailwater (rating curve).
 #[wasm_bindgen(js_name = computeCulvertRatingCurve)]
 pub fn compute_culvert_rating_curve_wasm(inputs_val: JsValue) -> Result<JsValue, JsValue> {
