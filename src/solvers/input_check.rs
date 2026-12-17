@@ -52,6 +52,31 @@ pub(crate) fn unused_input_warnings(inputs: &SteadyInputs) -> Vec<String> {
     if !no_n.is_empty() {
         warnings.push(format!("No Manning's n was given at station {}; 0.035 was used.", no_n.join(", ")));
     }
+    for (side, wrong, levees, elevations) in [
+        ("left", "right", &inputs.levee_left_stations, &inputs.levee_left_elevations),
+        ("right", "left", &inputs.levee_right_stations, &inputs.levee_right_elevations),
+    ] {
+        let given = |v: &Option<Vec<f64>>, i: usize| v.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(0.0);
+        let cut_off: Vec<String> = inputs
+            .cross_sections
+            .iter()
+            .enumerate()
+            .filter(|&(i, xs)| {
+                let (levee, top) = (given(levees, i), given(elevations, i));
+                // Both at zero means that there is no levee.
+                let lowest = xs.x.iter().zip(&xs.y).min_by(|a, b| a.1.total_cmp(b.1));
+                (levee != 0.0 || top != 0.0)
+                    && lowest.is_some_and(|(&x, _)| if side == "left" { levee > x } else { levee < x })
+            })
+            .map(|(_, xs)| format!("{:.2}", xs.station))
+            .collect();
+        if !cut_off.is_empty() {
+            warnings.push(format!(
+                "The {side} levee is {wrong} of the channel at station {}, which keeps water out of the channel until it tops the levee.",
+                cut_off.join(", ")
+            ));
+        }
+    }
     let (kind, level) = if inputs.flow_rate < 0.0 {
         (inputs.upstream_bc_type, inputs.upstream_wsel)
     } else {
@@ -569,6 +594,13 @@ mod tests {
                 i.bridge_lengths = Some(vec![50.0]);
             }),
             "cross section at station 600.00 is inside a structure",
+        );
+        has(
+            warned(|i| {
+                i.levee_left_stations = Some(vec![0.0, 25.0, 0.0, 0.0]);
+                i.levee_left_elevations = Some(vec![0.0, 6.0, 0.0, 0.0]);
+            }),
+            "left levee is right of the channel at station 600.00,",
         );
         has(warned(|i| i.downstream_wsel = None), "No starting water level");
         has(warned(|i| i.cross_sections[0].n_stations.clear()), "No Manning's n was given at station 900.00");
