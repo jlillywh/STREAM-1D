@@ -850,6 +850,12 @@ fn step_flow_area(
     }
 }
 
+/// Velocity distribution factor that goes with [`step_flow_area`]: one where the channel alone is
+/// taken to carry the flow.
+fn step_alpha(row: &GeometryRow, use_channel: bool) -> f64 {
+    if use_channel && row.channel_area > 1e-6 { 1.0 } else { row.alpha }
+}
+
 /// Section next to a culvert, with `channel_area` set to the area that gives its velocity head as
 /// `(Q / area)^2 / 2g`. A section with its own ineffective areas uses its active area and its
 /// velocity distribution; any other section uses the channel alone.
@@ -1033,7 +1039,7 @@ pub fn solve_step_varying_flow(
     if area1 < 1e-6 {
         return None;
     }
-    let hv1 = row1.alpha * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
+    let hv1 = step_alpha(&row1, use_channel1) * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
     let k1 = row1.conveyance;
 
     let target_residual = |y2: f64| -> Option<f64> {
@@ -1042,7 +1048,7 @@ pub fn solve_step_varying_flow(
         if area2 < 1e-6 {
             return None;
         }
-        let hv2 = row2.alpha * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
+        let hv2 = step_alpha(&row2, use_channel2) * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
         let k2 = row2.conveyance;
 
         let sf = reach.friction.slope(q1, k1, q2, k2)?;
@@ -1665,7 +1671,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         if i < m - 1 {
             let dx = xs_list[i].station - xs_list[i + 1].station;
             if let Some(limit) = max_sp {
-                if limit > 0.0 && dx > limit {
+                // A culvert without its own bounding stations joins the two sections around it.
+                let (above, below) = (xs_list[i].station, xs_list[i + 1].station);
+                let holds_culvert = inputs.culvert_stations.iter().flatten().enumerate().any(|(c, &s)| {
+                    let s = if raw_units == UnitSystem::USCustomary { s * FT_TO_M } else { s };
+                    s < above
+                        && s > below
+                        && !crate::solvers::culvert_reach_layout::culvert_has_explicit_bounds_steady(inputs, c)
+                });
+                if limit > 0.0 && dx > limit && !holds_culvert {
                     let num_spaces = (dx / limit).ceil() as usize;
                     let ds = dx / num_spaces as f64;
                     for k in 1..num_spaces {

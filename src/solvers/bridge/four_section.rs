@@ -421,7 +421,14 @@ impl FourSectionBridge<'_> {
         let energy = || self.energy_answer(tailwater, q);
         match self.low_flow {
             LowFlowChoice::Energy => energy(),
-            LowFlowChoice::Momentum => self.momentum_answer(tailwater, q),
+            LowFlowChoice::Momentum => {
+                // Faces of different width can give the balance a level with less energy than the
+                // water downstream has.
+                let level = self.momentum_answer(tailwater, q);
+                let gains = self.energy_grade(Section::Two, level, q)
+                    < self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                if gains { energy() } else { level }
+            }
             LowFlowChoice::Yarnell => self.yarnell_answer(tailwater, q).unwrap_or_else(energy),
             LowFlowChoice::Highest { momentum, yarnell } => {
                 let mut best = energy();
