@@ -1,4 +1,5 @@
 pub mod steady;
+pub(crate) mod crossing;
 pub mod culvert;
 pub mod bridge;
 pub mod bridge_abutment;

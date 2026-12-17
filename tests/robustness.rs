@@ -56,10 +56,12 @@ struct Frame {
     metric: bool,
     mirror: bool,
     reverse_order: bool,
+    /// Stations counted the other way, so the same water runs against them.
+    backwards: bool,
 }
 
 const PLAIN: Frame =
-    Frame { dz: 0.0, dx: 0.0, dstation: 0.0, metric: false, mirror: false, reverse_order: false };
+    Frame { dz: 0.0, dx: 0.0, dstation: 0.0, metric: false, mirror: false, reverse_order: false, backwards: false };
 
 impl Frame {
     fn len(&self, v: f64) -> f64 {
@@ -72,9 +74,10 @@ impl Frame {
         self.len(if self.mirror { WIDTH - v } else { v } + self.dx)
     }
     fn sta(&self, v: f64) -> f64 {
-        self.len(v + self.dstation)
+        self.len(if self.backwards { -v } else { v } + self.dstation)
     }
     fn flow(&self, v: f64) -> f64 {
+        let v = if self.backwards { -v } else { v };
         if self.metric { v * FT.powi(3) } else { v }
     }
     fn weir(&self, v: f64) -> f64 {
@@ -251,13 +254,27 @@ fn build(seed: u64, f: Frame) -> Case {
         inputs.downstream_bc_type = Some(2);
         inputs.downstream_bc_slope = Some(slope.max(1e-4));
     }
+    inputs.regime = match r.pick(6) {
+        0 => 1,
+        1 | 2 => 2,
+        _ => 0,
+    };
+    if inputs.regime > 0 {
+        inputs.upstream_bc_type = Some(2);
+        inputs.upstream_bc_slope = Some(slope.max(1e-4));
+    }
+    if f.backwards {
+        std::mem::swap(&mut inputs.downstream_wsel, &mut inputs.upstream_wsel);
+        std::mem::swap(&mut inputs.downstream_bc_type, &mut inputs.upstream_bc_type);
+        std::mem::swap(&mut inputs.downstream_bc_slope, &mut inputs.upstream_bc_slope);
+    }
     if levees && overbank {
         inputs.levee_left_stations = Some(lev_ls);
         inputs.levee_left_elevations = Some(lev_le);
         inputs.levee_right_stations = Some(lev_rs);
         inputs.levee_right_elevations = Some(lev_re);
     }
-    if lengths {
+    if lengths && !f.backwards {
         inputs.reach_lengths_left = Some(len_l);
         inputs.reach_lengths_right = Some(len_r);
     }
@@ -285,8 +302,15 @@ fn build(seed: u64, f: Frame) -> Case {
             inputs.culvert_lengths = Some(vec![f.len(gap * r.range(0.5, 0.95))]);
             inputs.culvert_entrance_loss_coeffs = Some(vec![r.range(0.2, 0.9)]);
             inputs.culvert_exit_loss_coeffs = Some(vec![1.0]);
-            inputs.culvert_barrels = Some(vec![1 + r.pick(4) as i32]);
-            if r.chance(0.7) {
+            let barrels = 1 + r.pick(4);
+            inputs.culvert_barrels = Some(vec![barrels as i32]);
+            let overtops = r.chance(0.7);
+            if !overtops {
+                // Nowhere else for the water to go, so keep the barrels within reason.
+                let most = barrels as f64 * span * rise * 15.0;
+                inputs.flow_rate = f.flow(flow.min(most));
+            }
+            if overtops {
                 inputs.culvert_crest_elevs = Some(vec![f.z(z_up.max(z_dn) + rise + r.range(1.0, 8.0))]);
                 inputs.culvert_weir_coeffs = Some(vec![f.weir(2.6)]);
                 inputs.culvert_weir_lengths = Some(vec![f.len(r.range(20.0, 300.0))]);
@@ -359,7 +383,7 @@ fn random_reaches_obey_physics() {
         let detail = format!("{:?}", case.features);
         let mut fail = |kind: &str, size: f64, note: String| {
             failures
-                .entry(format!("{kind} [{:?}]", case.structure))
+                .entry(format!("{kind} [{:?}, regime {}]", case.structure, case.inputs.regime))
                 .or_default()
                 .push((seed, size, format!("{note} {detail}")));
         };
@@ -388,6 +412,16 @@ fn random_reaches_obey_physics() {
                 );
             }
         }
+        if report && cases == 1 && case.structure == Structure::Culvert {
+            for metric in [false, true] {
+                let i = build(seed, Frame { metric, ..PLAIN }).inputs;
+                let r = run(&i).unwrap();
+                println!("shape {:?} span {:?} rise {:?} barrels {:?} len {:?} crest {:?} Ke {:?} n {:?} Lw {:?} Q {}", i.culvert_shape_types, i.culvert_spans,
+                    i.culvert_rises, i.culvert_barrels, i.culvert_lengths, i.culvert_crest_elevs, i.culvert_entrance_loss_coeffs, i.culvert_roughness_ns, i.culvert_weir_lengths, i.flow_rate);
+                println!("  {:?} inlet {:?} outlet {:?} barrels {:?} road {:?} depth {:?}", r.culvert_control_types, r.culvert_wsel_inlet,
+                    r.culvert_wsel_outlet, r.culvert_q_barrels, r.culvert_q_weirs, r.culvert_barrel_depths);
+            }
+        }
         let fields = [&base.wsel, &base.critical_wsel, &base.velocity, &base.area, &base.froude,
             &base.top_width, &base.eg_slope];
         if let Some(v) = fields.iter().find_map(|v| v.iter().find(|x| !x.is_finite())) {
@@ -399,7 +433,7 @@ fn random_reaches_obey_physics() {
             if base.wsel[i] <= bed {
                 fail("dry", bed - base.wsel[i], format!("section {i}"));
             }
-            if base.wsel[i] < base.critical_wsel[i] - 0.01 {
+            if case.inputs.regime == 0 && base.wsel[i] < base.critical_wsel[i] - 0.01 {
                 fail("below critical", base.critical_wsel[i] - base.wsel[i], format!("section {i}"));
             }
         }
@@ -421,8 +455,12 @@ fn random_reaches_obey_physics() {
             ("units", Frame { metric: true, ..PLAIN }),
             ("mirror", Frame { mirror: true, ..PLAIN }),
             ("section order", Frame { reverse_order: true, ..PLAIN }),
+            ("flow against stations", Frame { backwards: true, ..PLAIN }),
         ];
         for (name, frame) in frames {
+            if frame.backwards && case.features.contains(&"lengths") {
+                continue;
+            }
             match run(&build(seed, frame).inputs) {
                 Ok(other) => {
                     let gap = level_gap(&base, PLAIN, &other, frame);
@@ -444,7 +482,11 @@ fn random_reaches_obey_physics() {
             }
         }
         if case.inputs.downstream_bc_type == Some(0) {
-            let mut higher = case.inputs.clone();
+            // On a coarse grid the averaged friction slope alone can turn this round.
+            let mut fine = case.inputs.clone();
+            fine.max_spacing = Some(15.0);
+            let Ok(base) = run(&fine) else { continue };
+            let mut higher = fine.clone();
             higher.downstream_wsel = higher.downstream_wsel.map(|w| w + 0.5);
             if let Ok(other) = run(&higher) {
                 let drop = (0..n).map(|i| base.wsel[i] - other.wsel[i]).fold(0.0, f64::max);
