@@ -100,6 +100,71 @@ def read_bridge(g, i):
     return b
 
 
+def read_inline(g, i):
+    """Inline structure with its gate groups; the openings are in the flow file."""
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    w = {"rm": head[1], "gates": [], "x": [], "y": []}
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        if line.startswith("#Inline Weir SE="):
+            v, _ = g.values(i + 1, 2 * int(line.split("=")[1]))
+            w["x"], w["y"] = v[0::2], v[1::2]
+        elif line.startswith("IW Dist"):
+            f = [v.strip() for v in g.lines[i + 1].split(",")]
+            w.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), shape=1 if f[6] == "-1" else 0,
+                     design_head=number(f[8], 0.0))
+        elif line.startswith("IW Gate Name"):
+            f = [v.strip() for v in g.lines[i + 1].split(",")]
+            ogee = f[10] == "-1"
+            w["gates"].append({
+                "name": f[0], "width": float(f[1]), "height": float(f[2]), "invert": float(f[3]),
+                "discharge_coeff": float(f[4]), "trunnion_exponent": number(f[5], 0.0),
+                "opening_exponent": number(f[6], 1.0), "head_exponent": number(f[7], 0.5),
+                "gate_type": int(f[8]), "weir_coeff": number(f[9], 2.6), "weir_shape": 1 if ogee else 0,
+                "design_head": number(f[12], 0.0), "trunnion_height": number(f[14], 0.0),
+                "orifice_coeff": number(f[15], 0.8),
+            })
+    return w
+
+
+def read_gate_openings(path):
+    """`{(river station, gate group): [(height, gates open) per profile]}` from a steady flow file."""
+    g, out = Lines(path), {}
+    for i, line in enumerate(g.lines):
+        if line.startswith("Gate Openings="):
+            f = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            at, values = i + 1, []
+            while g.lines[at][:1] == " ":
+                values += [number(v, 0.0) for v in columns(g.lines[at])]
+                at += 1
+            out[f[2], f[3]] = list(zip(values[0::2], values[1::2]))
+    return out
+
+
+def inline_fields(structures, station, openings, profile):
+    b = [w for _, w in structures]
+    gates = []
+    for w in b:
+        group = []
+        for g in w["gates"]:
+            height, count = openings[w["rm"], g["name"]][profile]
+            group.append({k: v for k, v in g.items() if k not in ("name", "height")}
+                         | {"count": int(count), "opening": height})
+        gates.append(group)
+    return {
+        "inline_structure_stations": [station(k, w) for k, w in structures],
+        "inline_structure_lengths": [w["width"] for w in b],
+        "inline_structure_weir_coeffs": [w["weir"] for w in b],
+        "inline_structure_weir_shapes": [w["shape"] for w in b],
+        "inline_structure_design_heads": [w["design_head"] for w in b],
+        "inline_structure_roadway_stations": [w["x"] for w in b],
+        "inline_structure_roadway_elevations": [w["y"] for w in b],
+        "inline_structure_crest_on_section": [True] * len(b),
+        "inline_structure_gates": gates,
+    }
+
+
 def read_geometry(path):
     """Reaches as `{(river, reach): {"sections": [...], "bridges": [(index of section above, bridge)]}}`."""
     g = Lines(path)
@@ -107,13 +172,15 @@ def read_geometry(path):
     for i, line in enumerate(g.lines):
         if line.startswith("River Reach="):
             key = tuple(v.strip() for v in line.split("=", 1)[1].split(",")[:2])
-            now = reaches[key] = {"sections": [], "bridges": [], "skipped": []}
+            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "skipped": []}
         elif line.startswith("Type RM Length L Ch R"):
             kind = int(line.split("=", 1)[1].split(",")[0])
             if kind == 1:
                 now["sections"].append(read_section(g, i))
             elif kind == 3:
                 now["bridges"].append((len(now["sections"]) - 1, read_bridge(g, i)))
+            elif kind == 5:
+                now["inline"].append((len(now["sections"]) - 1, read_inline(g, i)))
             else:
                 now["skipped"].append((kind, line.split(",")[1].strip()))
     return reaches
@@ -148,7 +215,7 @@ def bridge_fields(bridges, station):
     return out
 
 
-def payload(reach, flows, level, units="USCustomary"):
+def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     """Engine inputs for one reach."""
     sections = reach["sections"]
     station, at = 0.0, []
@@ -182,6 +249,8 @@ def payload(reach, flows, level, units="USCustomary"):
     }
     if reach["bridges"]:
         p.update(bridge_fields(reach["bridges"], lambda k, b: 0.5 * (at[k] + at[k + 1])))
+    if reach["inline"] and openings is not None:
+        p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
     return p
 
 
@@ -206,12 +275,14 @@ def main():
     parser.add_argument("geometry")
     parser.add_argument("results")
     parser.add_argument("--dump", help="write the inputs and the HEC-RAS levels as JSON")
+    parser.add_argument("--flow", help="steady flow file, for the gate openings of inline structures")
     parser.add_argument("--list", type=int, default=5, help="sections with the largest difference to show")
     args = parser.parse_args()
     import stream1d
 
     reaches = read_geometry(args.geometry)
     names, ras = hecras_results(args.results)
+    openings = read_gate_openings(args.flow) if args.flow else None
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -221,7 +292,7 @@ def main():
         for profile in range(ras["wsel"].shape[0]):
             get = lambda key: ras[key][profile][rows].astype(float)
             levels = get("wsel")
-            p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]))
+            p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use stream1d::geometry::{BlockedObstruction, CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
+use stream1d::solvers::gates::GateGroup;
 use stream1d::solvers::{solve_steady, SteadyInputs, SteadyResult};
 use stream1d::utils::UnitSystem;
 
@@ -295,6 +296,31 @@ fn build(seed: u64, f: Frame) -> Case {
             inputs.inline_structure_crest_elevs = Some(vec![f.z(z_up.max(z_dn) + depth * r.range(0.1, 0.8))]);
             inputs.inline_structure_weir_coeffs = Some(vec![f.weir(r.range(2.5, 3.3))]);
             inputs.inline_structure_weir_lengths = Some(vec![f.len(bottom * r.range(0.6, 1.4))]);
+            // Gates get their own numbers, so that the other cases stay as they are.
+            let mut g = Rng(seed ^ 0x6A7E);
+            if g.chance(0.5) {
+                inputs.inline_structure_weir_shapes = Some(vec![g.pick(3) as i32]);
+                inputs.inline_structure_design_heads = Some(vec![f.len(depth * g.range(0.1, 0.6))]);
+                let groups = 1 + g.pick(2);
+                inputs.inline_structure_gates = Some(vec![(0..groups)
+                    .map(|_| {
+                        let radial = g.chance(0.4);
+                        GateGroup {
+                            gate_type: if radial { 1 } else if g.chance(0.2) { 2 } else { 0 },
+                            width: f.len(bottom * g.range(0.05, 0.3)),
+                            invert: f.z(z_up.max(z_dn) + depth * g.range(0.0, 0.1)),
+                            opening: f.len(depth * g.range(0.0, 0.6)),
+                            count: g.pick(4) as i32,
+                            discharge_coeff: if radial { 0.8 } else { 0.6 },
+                            trunnion_height: if radial { f.len(depth) } else { 0.0 },
+                            weir_coeff: Some(f.weir(g.range(2.6, 3.9))),
+                            weir_shape: g.pick(3) as i32,
+                            design_head: f.len(depth * 0.4),
+                            ..Default::default()
+                        }
+                    })
+                    .collect()]);
+            }
         }
         Structure::Culvert => {
             let shape = r.pick(7) as i32;

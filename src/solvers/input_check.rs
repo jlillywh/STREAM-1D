@@ -1,5 +1,6 @@
 //! Checks that steady inputs describe something that can be solved, with messages for the user.
 
+use crate::solvers::gates::GateGroup;
 use crate::geometry::CrossSection;
 use crate::solvers::junction::has_tributary_junction;
 use crate::solvers::steady::SteadyInputs;
@@ -385,6 +386,55 @@ impl Errors {
             "Inline weir", at, &inputs.inline_structure_roadway_stations, &inputs.inline_structure_roadway_elevations,
             "crest profile",
         );
+        self.each("Inline weir", at, &inputs.inline_structure_design_heads, "the design head", Rule::NotNegative);
+        for (i, s) in at.iter().enumerate() {
+            let shape = inputs.inline_structure_weir_shapes.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(0);
+            self.require((0..=2).contains(&shape), || {
+                format!("Inline weir at station {s:.2}: crest shape {shape} is not known; use 0 (broad), 1 (ogee) or 2 (sharp).")
+            });
+            let gates = inputs.inline_structure_gates.as_ref().and_then(|g| g.get(i)).map_or(&[][..], |g| &g[..]);
+            for (k, g) in gates.iter().enumerate() {
+                self.gates(g, &format!("Inline weir at station {s:.2}, gate group {}", k + 1));
+            }
+            let open = gates.iter().any(|g| g.count > 0 && (g.opening > 0.0 || g.gate_type == 2));
+            let some = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(i)).is_some_and(|&v| v > 0.0);
+            let crest = some(&inputs.inline_structure_weir_lengths)
+                || inputs.inline_structure_roadway_stations.as_ref().and_then(|v| v.get(i)).is_some_and(|v| v.len() >= 2);
+            self.require(gates.is_empty() || open || crest, || {
+                format!("Inline weir at station {s:.2}: all gates are closed and there is no crest for the water to flow over.")
+            });
+        }
+    }
+
+    fn gates(&mut self, g: &GateGroup, name: &str) {
+        self.require((0..=2).contains(&g.gate_type), || {
+            format!("{name}: gate type {} is not known; use 0 (sluice), 1 (radial) or 2 (overflow).", g.gate_type)
+        });
+        self.require((0..=2).contains(&g.weir_shape), || {
+            format!("{name}: sill shape {} is not known; use 0 (broad), 1 (ogee) or 2 (sharp).", g.weir_shape)
+        });
+        self.require((0..=MAX_COUNT).contains(&g.count), || {
+            format!("{name}: the number of open gates must be 0 to {MAX_COUNT}, not {}.", g.count)
+        });
+        self.require(g.invert.is_finite(), || format!("{name}: the sill elevation is not a number."));
+        for (what, value) in [
+            ("the width", g.width),
+            ("the discharge coefficient", g.discharge_coeff),
+            ("the submerged coefficient", g.orifice_coeff),
+            ("the weir coefficient", g.weir_coeff.unwrap_or(1.0)),
+            ("the head exponent", g.head_exponent),
+            ("the opening exponent", g.opening_exponent),
+        ] {
+            self.require(value.is_finite() && value > 0.0, || format!("{name}: {what} must be more than 0, not {value}."));
+        }
+        for (what, value) in [
+            ("the opening", g.opening),
+            ("the trunnion height", g.trunnion_height),
+            ("the trunnion exponent", g.trunnion_exponent),
+            ("the design head", g.design_head),
+        ] {
+            self.require(value.is_finite() && value >= 0.0, || format!("{name}: {what} cannot be {value}."));
+        }
     }
 
     fn bridges(&mut self, inputs: &SteadyInputs) {

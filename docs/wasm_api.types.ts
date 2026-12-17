@@ -374,6 +374,45 @@ export interface BridgeRoadwayEmbankment {
   derive_ineffective?: boolean;
 }
 
+/** Equal gates in an inline structure, all open by the same height. */
+export interface GateGroup {
+  /** 0 = sluice (default), 1 = radial, 2 = overflow gate, open at the top. */
+  gate_type?: number;
+  width: number;
+  /** Sill elevation; for an overflow gate, its top as it is set. */
+  invert: number;
+  /** Opening height; 0 is closed. */
+  opening?: number;
+  /** Number of open gates, default 1. */
+  count?: number;
+  /** Free flow, default 0.6. */
+  discharge_coeff?: number;
+  /** Submerged flow, default 0.8. */
+  orifice_coeff?: number;
+  /** Radial gates: trunnion height above the sill, and the exponents (defaults 0, 1 and 0.5). */
+  trunnion_height?: number;
+  trunnion_exponent?: number;
+  opening_exponent?: number;
+  head_exponent?: number;
+  /** Sill while the water does not touch the gate; default 2.6 (US) or 1.44 (metric). */
+  weir_coeff?: number;
+  /** 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  weir_shape?: number;
+  design_head?: number;
+}
+
+/** A reach that joins another one. Its level at the mouth comes from the junction. */
+export interface Tributary {
+  reach: SteadyInputs;
+  /** Station of the cross section it joins, the first one below the junction. */
+  junction_station: number;
+  /** 0 = same water level (default), 1 = energy, 2 = momentum. */
+  junction_method?: number;
+  junction_length?: number;
+  angle?: number;
+  main_angle?: number;
+}
+
 export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   cross_sections: CrossSection[];
   flow_rate: number;
@@ -403,10 +442,15 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   tributary_cross_sections?: CrossSection[];
   tributary_flow_rate?: number;
   junction_main_station?: number;
-  /** 0 = same water level in all reaches at the junction (default), 1 = HEC-RAS energy method. */
+  /** 0 = same water level in all reaches at the junction (default), 1 = HEC-RAS energy method, 2 = HEC-RAS momentum method. */
   junction_method?: number;
-  /** Energy method: distance from the last tributary section to the junction section. */
+  /** Energy and momentum methods: distance from the last tributary section to the junction section. */
   junction_tributary_length?: number;
+  /** Momentum method: angles (degrees) of the tributary and of the main river to the flow below the junction. */
+  junction_tributary_angle?: number;
+  junction_main_angle?: number;
+  /** Any number of reaches that join this one; use these or the single `tributary_*` reach above. */
+  tributaries?: Tributary[];
   /** Roadway profile stations per culvert (optional). */
   culvert_roadway_stations?: number[][];
   /** Roadway profile elevations per culvert (optional). */
@@ -453,6 +497,14 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   inline_structure_roadway_stations?: number[][];
   /** Roadway profile elevations per inline structure (optional). */
   inline_structure_roadway_elevations?: number[][];
+  /** Gate groups `[structure][group]`. A structure with gates and a weir length of 0 has no weir. */
+  inline_structure_gates?: GateGroup[][];
+  /** Crest shape: 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  inline_structure_weir_shapes?: number[];
+  /** Ogee crests: the head for which the weir coefficient holds. */
+  inline_structure_design_heads?: number[];
+  /** True when the crest profile uses the horizontal positions of the section upstream; ground above it then closes it. */
+  inline_structure_crest_on_section?: boolean[];
   /** Deck vent left station per bridge `[bridge][vent]` (opening `s` frame). */
   bridge_deck_vent_left_stations?: number[][];
   bridge_deck_vent_right_stations?: number[][];
@@ -495,6 +547,8 @@ export interface SteadyResult {
   tributary_wsel?: number[];
   tributary_velocity?: number[];
   tributary_froude?: number[];
+  /** Results of every reach in `tributaries`, in the same order. */
+  tributaries?: SteadyResult[];
   /** Four-section bridges only, aligned with `bridge_stations`: flow type and flow over the road. */
   bridge_flow_types?: string[];
   bridge_q_weirs?: number[];
@@ -516,6 +570,8 @@ export interface SteadyResult {
   inline_structure_wsel_outlet?: number[];
   /** Solved weir discharge per inline structure (user units). */
   inline_structure_q_weirs?: number[];
+  /** Flow through the gates (only with `inline_structure_gates`). */
+  inline_structure_q_gates?: number[];
 }
 
 /** Inputs for `computeCulvertRatingCurve` — `q` in culvert fields is ignored. */

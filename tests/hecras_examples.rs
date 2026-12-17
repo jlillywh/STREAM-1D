@@ -14,6 +14,8 @@ struct Case {
     bridge_flow_type: Option<String>,
     /// Flow over the road above a culvert, in the units of the example.
     culvert_road_flow: Option<f64>,
+    /// Flow through all gates of an inline structure.
+    gate_flow: Option<f64>,
     max_mean: f64,
     max_difference: f64,
 }
@@ -53,6 +55,10 @@ fn hecras_example_projects() {
         if let Some(expected) = case.culvert_road_flow {
             let road = result.culvert_q_weirs.unwrap_or_default().iter().sum::<f64>();
             assert!((road - expected).abs() <= 1.5, "{}: {road} over the road, HEC-RAS {expected}", case.name);
+        }
+        if let Some(expected) = case.gate_flow {
+            let gates = result.inline_structure_q_gates.unwrap_or_default().iter().sum::<f64>();
+            assert!((gates / expected - 1.0).abs() <= 0.012, "{}: {gates} through the gates, HEC-RAS {expected}", case.name);
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");

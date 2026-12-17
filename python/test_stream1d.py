@@ -445,3 +445,25 @@ def test_low_tailwater_warns():
         cross_sections=[_rect(100.0), _rect(0.0)], flow_rate=60.0, downstream_wsel=0.1,
     ))
     assert any("below critical depth" in w for w in result["warnings"])
+
+
+def _box(station, bed):
+    return st.CrossSection(station, [0.0, 0.0, 30.0, 30.0], [bed + 20.0, bed, bed, bed + 20.0], [0.0], [0.03], "USCustomary")
+
+
+def test_tributaries_and_gates():
+    tributary = st.SteadyInputs([_box(600.0, 1.0), _box(300.0, 0.5), _box(0.0, 0.1)], 100.0)
+    res = st.solve_steady(st.SteadyInputs(
+        cross_sections=[_box(1000.0, 1.0), _box(500.0, 0.5), _box(0.0, 0.0)],
+        flow_rate=300.0,
+        downstream_wsel=4.0,
+        tributaries=[{"reach": tributary, "junction_station": 500.0}],
+        inline_structure_stations=[750.0],
+        inline_structure_lengths=[20.0],
+        inline_structure_crest_elevs=[12.0],
+        inline_structure_weir_lengths=[30.0],
+        inline_structure_gates=[[{"width": 10.0, "invert": 1.0, "opening": 2.0, "count": 2}]],
+    ))
+    assert len(res["tributaries"][0]["wsel"]) == 3
+    assert res["wsel"][0] > res["wsel"][1]
+    assert res["inline_structure_q_gates"][0] + res["inline_structure_q_weirs"][0] == pytest.approx(300.0)

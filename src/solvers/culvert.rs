@@ -2161,6 +2161,20 @@ pub(crate) fn roadway_profile_weir_flow(
     elevations_ft: &[f64],
     skew_deg: f64,
 ) -> f64 {
+    let road = crate::solvers::gates::Crest::default();
+    profile_weir_flow(cw_us, wsel_ft, tw_ft, stations_ft, elevations_ft, skew_deg, road)
+}
+
+/// Flow over a crest that follows a line of points.
+pub(crate) fn profile_weir_flow(
+    cw_us: f64,
+    wsel_ft: f64,
+    tw_ft: f64,
+    stations_ft: &[f64],
+    elevations_ft: &[f64],
+    skew_deg: f64,
+    crest: crate::solvers::gates::Crest,
+) -> f64 {
     if stations_ft.len() < 2 || elevations_ft.len() != stations_ft.len() {
         return 0.0;
     }
@@ -2187,7 +2201,7 @@ pub(crate) fn roadway_profile_weir_flow(
         let head = 0.5 * (low + high);
         let tail_above = (tw_ft - (wsel_ft - head)).max(0.0);
         let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
-        let factor = crate::solvers::bridge::bradley_weir_submergence_factor(submergence_ratio);
+        let factor = crest.factor(head, submergence_ratio);
         total_q += cw_us * wet * mean_head_power * factor;
     }
     total_q

@@ -6,8 +6,9 @@
 use crate::geometry::{CrossSection, GeometryTable};
 use crate::solvers::culvert::{
     culvert_energy_level, culvert_group_energy_level, free_outflow, normalize_culvert_params,
-    roadway_profile_weir_flow, weir_flow_us, CulvertSolveParams, CulvertSolveResult,
+    profile_weir_flow, CulvertSolveParams, CulvertSolveResult,
 };
+use crate::solvers::gates::{Crest, GateGroup};
 use crate::solvers::steady::{culvert_face_row, SteadyInputs};
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
@@ -251,6 +252,41 @@ impl<'a> CulvertCrossing<'a> {
     }
 }
 
+/// The higher of a crest and the ground, both in feet along the same line, within the section.
+fn crest_above_ground(stations: &[f64], crest: &[f64], xs: &CrossSection) -> (Vec<f64>, Vec<f64>) {
+    let ground: Vec<(f64, f64)> =
+        xs.x.iter().zip(&xs.y).map(|(x, y)| (x / FT_TO_M, y / FT_TO_M)).collect();
+    let crest: Vec<(f64, f64)> = stations.iter().copied().zip(crest.iter().copied()).collect();
+    let (left, right) = (ground[0].0.max(crest[0].0), ground[ground.len() - 1].0.min(crest[crest.len() - 1].0));
+    let at = |line: &[(f64, f64)], a: f64, b: f64, x: f64| {
+        // The piece that spans a to b, so that a step in the line is not smoothed.
+        let w = line.windows(2).find(|w| w[0].0 <= a + 1e-9 && w[1].0 >= b - 1e-9 && w[1].0 > w[0].0);
+        w.map_or(f64::INFINITY, |w| w[0].1 + (x - w[0].0) / (w[1].0 - w[0].0) * (w[1].1 - w[0].1))
+    };
+    let mut breaks: Vec<f64> = ground.iter().chain(&crest).map(|p| p.0).collect();
+    breaks.extend([left, right]);
+    breaks.retain(|x| (left..=right).contains(x));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|b, a| *b - *a < 1e-9);
+    let (mut s, mut e) = (Vec::new(), Vec::new());
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (ca, cb) = (at(&crest, a, b, a), at(&crest, a, b, b));
+        let (ga, gb) = (at(&ground, a, b, a), at(&ground, a, b, b));
+        s.push(a);
+        e.push(ca.max(ga));
+        let (da, db) = (ca - ga, cb - gb);
+        if da * db < 0.0 {
+            let t = da / (da - db);
+            s.push(a + t * (b - a));
+            e.push(ca + t * (cb - ca));
+        }
+        s.push(b);
+        e.push(cb.max(gb));
+    }
+    (s, e)
+}
+
 /// Inline weir between two sections, with the side the water comes from as `inlet`.
 pub(crate) struct WeirCrossing<'a> {
     inlet: Face<'a>,
@@ -262,6 +298,8 @@ pub(crate) struct WeirCrossing<'a> {
     length: f64,
     crest: f64,
     profile: Option<(Vec<f64>, Vec<f64>)>,
+    shape: Crest,
+    gates: Vec<GateGroup>,
 }
 
 /// Levels in user units and flow over one inline weir.
@@ -269,7 +307,9 @@ pub(crate) struct WeirCrossing<'a> {
 pub(crate) struct WeirResult {
     pub inlet: f64,
     pub outlet: f64,
+    /// Flow over the crest, without the gates.
     pub q: f64,
+    pub q_gates: f64,
     /// Upstream water level the weir needs to pass the flow.
     pub needed: f64,
 }
@@ -291,34 +331,81 @@ impl<'a> WeirCrossing<'a> {
         };
         let length = feet(pick(&inputs.inline_structure_weir_lengths, i).unwrap_or(0.0));
         let in_feet = |v: Vec<f64>| v.into_iter().map(feet).collect::<Vec<f64>>();
-        let profile = pick(&inputs.inline_structure_roadway_stations, i)
+        let mut profile = pick(&inputs.inline_structure_roadway_stations, i)
             .zip(pick(&inputs.inline_structure_roadway_elevations, i))
             .filter(|(s, e)| s.len() >= 2 && s.len() == e.len())
             .map(|(s, e)| (in_feet(s), in_feet(e)));
+        if pick(&inputs.inline_structure_crest_on_section, i) == Some(true) {
+            if let (Some((s, e)), Some(xs)) = (&profile, inlet.xs) {
+                profile = Some(crest_above_ground(s, e, xs));
+            }
+        }
+        let metric = units == UnitSystem::Metric;
+        let gates: Vec<GateGroup> = pick(&inputs.inline_structure_gates, i)
+            .unwrap_or_default()
+            .iter()
+            .map(|g| g.in_feet(metric))
+            .collect();
+        let shape = Crest {
+            shape: pick(&inputs.inline_structure_weir_shapes, i).unwrap_or(0),
+            design_head: feet(pick(&inputs.inline_structure_design_heads, i).unwrap_or(0.0)),
+        };
         let crest = match &profile {
             Some((_, e)) => e.iter().copied().fold(f64::INFINITY, f64::min),
             None => feet(pick(&inputs.inline_structure_crest_elevs, i).unwrap_or(0.0)),
         };
-        Self { inlet, outlet, q, coeff, length: if length < 1e-9 { 10.0 } else { length }, crest, profile }
+        let length = if length < 1e-9 && gates.is_empty() { 10.0 } else { length };
+        Self { inlet, outlet, q, coeff, length, crest, profile, shape, gates }
     }
 
-    /// Flow (cfs) for an energy level and a tailwater in feet.
-    fn flow(&self, energy: f64, tailwater: f64) -> f64 {
+    /// Flow (cfs) over the crest for an energy level and a tailwater in feet.
+    fn weir_flow(&self, energy: f64, tailwater: f64) -> f64 {
         match &self.profile {
-            Some((s, e)) => roadway_profile_weir_flow(self.coeff, energy, tailwater, s, e, 0.0),
-            None => weir_flow_us(self.coeff, self.length, energy, self.crest, tailwater),
+            Some((s, e)) => profile_weir_flow(self.coeff, energy, tailwater, s, e, 0.0, self.shape),
+            None => {
+                let head = energy - self.crest;
+                if head < 1e-9 {
+                    return 0.0;
+                }
+                let submergence = (tailwater - self.crest) / head;
+                self.coeff * self.length * head.powf(1.5) * self.shape.factor(head, submergence)
+            }
         }
     }
 
-    fn result(&self, units: UnitSystem, inlet: f64, outlet: f64, needed: f64) -> WeirResult {
+    fn gate_flow(&self, energy: f64, tailwater: f64) -> f64 {
+        if self.gates.is_empty() {
+            return 0.0;
+        }
+        let level = self.inlet.level_for_energy(energy * FT_TO_M, self.q) / FT_TO_M;
+        self.gates.iter().map(|g| g.flow(energy, level, tailwater)).sum()
+    }
+
+    /// Flow (cfs) over the crest and through the gates.
+    fn flow(&self, energy: f64, tailwater: f64) -> f64 {
+        self.weir_flow(energy, tailwater) + self.gate_flow(energy, tailwater)
+    }
+
+    /// `energy` is the level for which the gates are evaluated. All are metric.
+    fn result(&self, units: UnitSystem, inlet: f64, outlet: f64, needed: f64, energy: f64) -> WeirResult {
         let u = Units(units);
-        WeirResult { inlet: u.length(inlet), outlet: u.length(outlet), q: u.flow(self.q), needed: u.length(needed) }
+        let (energy, tail) = (energy / FT_TO_M, outlet / FT_TO_M);
+        let (gates, weir) = (self.gate_flow(energy, tail), self.weir_flow(energy, tail));
+        let share = if gates <= 0.0 { 0.0 } else { gates / (gates + weir) };
+        WeirResult {
+            inlet: u.length(inlet),
+            outlet: u.length(outlet),
+            q: u.flow(self.q * (1.0 - share)),
+            q_gates: u.flow(self.q * share),
+            needed: u.length(needed),
+        }
     }
 
     /// Energy level (metric) that passes the flow for a tailwater (metric).
     fn energy_needed(&self, tailwater: f64) -> f64 {
         let (q, tail) = (self.q / CFS_TO_CMS, tailwater / FT_TO_M);
-        let mut low = self.crest.max(tail);
+        let sill = self.gates.iter().map(|g| g.invert).fold(self.crest, f64::min);
+        let mut low = sill.max(tail);
         let mut rise = 1.0;
         while self.flow(low + rise, tail) < q && rise < 1e4 {
             rise *= 2.0;
@@ -335,7 +422,7 @@ impl<'a> WeirCrossing<'a> {
     pub fn solve_inlet(&self, tailwater: f64, units: UnitSystem) -> (f64, WeirResult) {
         let energy = self.energy_needed(tailwater).max(self.outlet.energy(tailwater, self.q));
         let level = self.inlet.level_for_energy(energy, self.q);
-        (level, self.result(units, level, tailwater, level))
+        (level, self.result(units, level, tailwater, level, energy))
     }
 
     /// Fast, shallow water level below the weir (metric): water that falls from the energy level
@@ -343,6 +430,6 @@ impl<'a> WeirCrossing<'a> {
     pub fn solve_outlet(&self, headwater: f64, units: UnitSystem) -> (f64, WeirResult) {
         let needed = self.energy_needed(self.outlet.critical);
         let level = self.outlet.fast_level_for_energy(needed, self.q);
-        (level, self.result(units, headwater, level, self.inlet.level_for_energy(needed, self.q)))
+        (level, self.result(units, headwater, level, self.inlet.level_for_energy(needed, self.q), needed))
     }
 }

@@ -425,6 +425,7 @@ fn merge(
     pick(&mut out.inline_structure_wsel_inlet, up.inline_structure_wsel_inlet, weirs, at);
     pick(&mut out.inline_structure_wsel_outlet, up.inline_structure_wsel_outlet, weirs, at);
     pick(&mut out.inline_structure_q_weirs, up.inline_structure_q_weirs, weirs, at);
+    pick(&mut out.inline_structure_q_gates, up.inline_structure_q_gates, weirs, at);
     out
 }
 

@@ -15,7 +15,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
 | Steady junctions | Any number of tributaries, which can have their own structures and tributaries (`tributaries`); subcritical; equal water level, energy or momentum method |
 | Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
-| Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), flow in either direction; no gates |
+| Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), broad, ogee or sharp; sluice, radial and overflow gates (`inline_structure_gates`); flow in either direction |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage, flow in either direction |
 | Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell or the highest; pressure/weir or energy for high flow |
 | Bridges, opening method | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
@@ -26,7 +26,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 |---------|-----------|
 | 2D / coupled 1D–2D | **1D only** |
 | Multi-reach networks | Reaches that join; no split flow or loops |
-| Storage, pumps, gates, lateral structures | Not modeled |
+| Storage, pumps, lateral structures | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
 | Native `.prj` workflow | Host/oracle mappers only |
@@ -69,12 +69,14 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 10, stream junction, momentum method | within 0.04 ft |
+| Example 12, dam with 15 radial gates and an ogee spillway, seven flows | within 0.03 ft; gate flow within 1.2% |
 | Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
 
 Known differences:
 
 - At a section with two critical depths, the two programs can choose different ones.
 - Weir flow over a submerged road comes out 2 to 5% higher than in HEC-RAS (0.03 to 0.06 ft lower upstream at Baxter River).
+- HEC-RAS reads the submergence of an ogee crest from a chart (EM 1110-2-1603, plate 3-5). The engine uses a formula that was fitted to Example 12.
 - In the Baxter River flood, the levels that HEC-RAS stores at 25928 miss its own energy balance by 0.07 ft; most of the 0.09 ft maximum comes from there.
 
 To compare any solved steady HEC-RAS project: `python verification/oracle/compare_steady_project.py project.g01 project.p01.hdf`.

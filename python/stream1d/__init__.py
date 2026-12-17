@@ -81,9 +81,11 @@ def _cross_sections_to_dict(items: list) -> list:
 
 
 def _to_plain(value: Any) -> Any:
-    """Convert any `CrossSection` inside nested lists to its dict form."""
+    """Convert any `CrossSection` or `SteadyInputs` inside lists and dicts to its dict form."""
     if isinstance(value, (list, tuple)):
         return [_to_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _to_plain(v) for k, v in value.items()}
     return value.to_dict() if hasattr(value, "to_dict") else value
 
 
@@ -118,6 +120,10 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'inline_structure_departure_reach_stations',
     'inline_structure_roadway_stations',
     'inline_structure_roadway_elevations',
+    'inline_structure_gates',
+    'inline_structure_weir_shapes',
+    'inline_structure_design_heads',
+    'inline_structure_crest_on_section',
     'bridge_opening_blockage_factors',
     'bridge_pier_debris_widths',
     'bridge_pier_debris_heights',
@@ -155,6 +161,9 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'bridge_min_weir_elevations',
     'junction_method',
     'junction_tributary_length',
+    'junction_tributary_angle',
+    'junction_main_angle',
+    'tributaries',
 )
 
 

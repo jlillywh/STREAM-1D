@@ -411,6 +411,21 @@ Total pier obstruction: $A_{pier} = A_{shaft} + A_{nosing}$ (plan polygons §C n
 
 ---
 
+### 6b. Structure Hydraulics: Gates and Spillway Crests
+
+`src/solvers/gates.rs`, with the HEC-RAS equations. $H$ is the upstream energy level above the sill, $B$ the opening, $W$ the width, $T$ the trunnion height.
+
+| Condition | Flow through one gate |
+|---|---|
+| $H \le B$ | weir: $Q = C W H^{1.5}$, with the submergence of the sill shape |
+| $B < H < 1.25 B$ | linear change from the weir to the gate equation |
+| $H \ge 1.25 B$, sluice | $Q = C_u W B \sqrt{2gH}$ |
+| $H \ge 1.25 B$, radial | $Q = C_u \sqrt{2g}\, W T^{TE} B^{BE} H^{HE}$ |
+| tailwater depth over $H$ from 0.67 to 0.80 | linear change from the free equation with $3 \Delta Z$ for $H$ to the submerged one |
+| above 0.80 | $Q = C_s W B \sqrt{2g \Delta Z}$ |
+
+$\Delta Z$ is the difference between the water levels on both sides. Overflow gates are weirs. An ogee crest changes its coefficient with $H$ over the design head (Bureau of Reclamation, 1977); a sharp crest uses the Villemonte submergence. The water level upstream is the one at which the crest and all gates together pass the flow.
+
 ### 7. Core Solver Assumptions & Corrections
 
 #### A. Channel vs. Overbank Flow at Structures

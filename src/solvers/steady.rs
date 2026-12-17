@@ -187,6 +187,20 @@ pub struct SteadyInputs {
     /// Roadway profile elevations per inline structure (optional).
     #[serde(default)]
     pub inline_structure_roadway_elevations: Option<Vec<Vec<f64>>>,
+    /// Gate groups per inline structure (optional). A structure with gates and a weir length of 0
+    /// has no weir.
+    #[serde(default)]
+    pub inline_structure_gates: Option<Vec<Vec<crate::solvers::gates::GateGroup>>>,
+    /// Crest shape per inline structure: 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested.
+    #[serde(default)]
+    pub inline_structure_weir_shapes: Option<Vec<i32>>,
+    /// Ogee crests: the head for which the weir coefficient holds.
+    #[serde(default)]
+    pub inline_structure_design_heads: Option<Vec<f64>>,
+    /// True when the crest profile uses the horizontal positions of the cross section upstream.
+    /// Ground above the crest then closes it, as in HEC-RAS.
+    #[serde(default)]
+    pub inline_structure_crest_on_section: Option<Vec<bool>>,
 
     /// Stations where bridges are located (in user units, e.g. feet or meters)
     #[serde(default)]
@@ -668,6 +682,9 @@ pub struct SteadyResult {
     /// Solved weir discharge per inline structure (user units).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_structure_q_weirs: Option<Vec<f64>>,
+    /// Flow through the gates per inline structure (user units).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_structure_q_gates: Option<Vec<f64>>,
 }
 
 impl GeometryTable {
@@ -3081,6 +3098,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         inline_structure_wsel_inlet: per_weir(|r| r.inlet),
         inline_structure_wsel_outlet: per_weir(|r| r.outlet),
         inline_structure_q_weirs: per_weir(|r| r.q),
+        inline_structure_q_gates: inputs.inline_structure_gates.as_ref().and_then(|_| per_weir(|r| r.q_gates)),
     }
 }
 
