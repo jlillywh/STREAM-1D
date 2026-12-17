@@ -12,6 +12,8 @@ const SQRT_2G: f64 = 8.0222;
 pub struct GateGroup {
     /// 0 = sluice (vertical lift), 1 = radial (tainter), 2 = overflow gate, open at the top.
     pub gate_type: i32,
+    /// Lateral structures: position along the crest.
+    pub station: f64,
     /// Width of one gate.
     pub width: f64,
     /// Sill elevation. For an overflow gate, the top of the gate as it is set.
@@ -42,6 +44,7 @@ impl Default for GateGroup {
     fn default() -> Self {
         Self {
             gate_type: 0,
+            station: 0.0,
             width: 0.0,
             invert: 0.0,
             opening: 0.0,
@@ -119,6 +122,7 @@ impl GateGroup {
         let free = if metric && self.gate_type == 1 { length.powf(1.5 - sum) } else { 1.0 };
         let weir = self.weir_coeff.unwrap_or(if metric { 1.44 } else { 2.6 });
         Self {
+            station: self.station * length,
             width: self.width * length,
             invert: self.invert * length,
             opening: self.opening * length,

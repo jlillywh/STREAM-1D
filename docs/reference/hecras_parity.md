@@ -16,6 +16,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Steady junctions | Any number of tributaries, which can have their own structures and tributaries (`tributaries`); subcritical; equal water level, energy or momentum method |
 | Cross-sections | Polylines, composite *n*, overbank subdivision, blocked obstructions, ineffective flow (normal and permanent), levees, guide banks |
 | Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), broad, ogee or sharp; sluice, radial and overflow gates (`inline_structure_gates`); flow in either direction |
+| Lateral structures | Weirs and gates along a river (`lateral_structures`), with a known level on the other side (a storage area) or free fall; the flow is taken out of the river until flow and levels agree |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage, flow in either direction |
 | Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell or the highest; pressure/weir or energy for high flow |
 | Bridges, opening method | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
@@ -26,7 +27,8 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 |---------|-----------|
 | 2D / coupled 1D–2D | **1D only** |
 | Multi-reach networks | Reaches that join; no split flow or loops |
-| Storage, pumps, lateral structures | Not modeled |
+| Storage, pumps | Not modeled; a storage area is a known level beside a lateral structure |
+| Lateral flow that returns to another reach, lateral culverts, Hager's equation | Not modeled |
 | Dynamic ice jam / reach ice transport | Bridge-local constant ice only (v32) |
 | Full culvert shape catalog | 7 implemented families |
 | Native `.prj` workflow | Host/oracle mappers only |
@@ -70,6 +72,8 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 10, stream junction, momentum method | within 0.04 ft |
 | Example 12, dam with 15 radial gates and an ogee spillway, seven flows | within 0.03 ft; gate flow within 1.2% |
+| Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
+| Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |
 | Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
 
 Known differences:

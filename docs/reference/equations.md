@@ -426,6 +426,16 @@ Total pier obstruction: $A_{pier} = A_{shaft} + A_{nosing}$ (plan polygons §C n
 
 $\Delta Z$ is the difference between the water levels on both sides. Overflow gates are weirs. An ogee crest changes its coefficient with $H$ over the design head (Bureau of Reclamation, 1977); a sharp crest uses the Villemonte submergence. The water level upstream is the one at which the crest and all gates together pass the flow.
 
+### 6c. Structure Hydraulics: Lateral Structures
+
+`src/solvers/lateral.rs`. The water level (or energy level) runs linearly between the cross sections along the chosen side. Over each straight piece of crest the weir equation is integrated exactly:
+
+$$Q = \frac{2C}{5 a} \left[(a x_2 + c)^{5/2} - (a x_1 + c)^{5/2}\right]$$
+
+where $a x + c$ is the head at position $x$. Submerged pieces are divided in eight parts, each with its own submergence. Water flows into the river where the other side is higher. Gates use the level at their own position.
+
+The flow over each piece is missing at all sections below it. The profile is solved again with these flows until they change less than 0.001% (Aitken relaxation). A warning says when they do not settle.
+
 ### 7. Core Solver Assumptions & Corrections
 
 #### A. Channel vs. Overbank Flow at Structures

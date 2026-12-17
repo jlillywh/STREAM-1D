@@ -164,6 +164,8 @@ _PASSTHROUGH_FIELDS = _PER_SECTION_FIELDS[1:] + (
     'junction_tributary_angle',
     'junction_main_angle',
     'tributaries',
+    'lateral_structures',
+    'lateral_flow_removed',
 )
 
 

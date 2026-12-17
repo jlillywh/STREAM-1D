@@ -16,6 +16,8 @@ struct Case {
     culvert_road_flow: Option<f64>,
     /// Flow through all gates of an inline structure.
     gate_flow: Option<f64>,
+    /// Flow that leaves through a lateral structure.
+    lateral_flow: Option<f64>,
     max_mean: f64,
     max_difference: f64,
 }
@@ -60,6 +62,12 @@ fn hecras_example_projects() {
             let gates = result.inline_structure_q_gates.unwrap_or_default().iter().sum::<f64>();
             assert!((gates / expected - 1.0).abs() <= 0.012, "{}: {gates} through the gates, HEC-RAS {expected}", case.name);
         }
+        if let Some(expected) = case.lateral_flow {
+            let out = result.lateral_structures.iter().flatten().map(|s| s.q_weir + s.q_gates).sum::<f64>();
+            assert!((out - expected).abs() <= 0.002 * expected, "{}: {out} over the side, HEC-RAS {expected}", case.name);
+            let left = result.section_flow_rates.as_ref().and_then(|q| q.last()).expect("flows");
+            assert!((left + out - case.payload.flow_rate).abs() < 1e-3 * case.payload.flow_rate, "{}", case.name);
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -70,6 +78,9 @@ struct Profile {
     inputs: serde_json::Map<String, serde_json::Value>,
     hecras_wsel: Vec<f64>,
     bridge_flow_types: Vec<String>,
+    /// Flow over the lateral weirs, which HEC-RAS reports but leaves in the river.
+    #[serde(default)]
+    lateral_flows: Vec<f64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -105,6 +116,12 @@ fn hecras_baxter_river() {
             let (mean_limit, max_limit) = if i < 2 { (0.005, 0.01) } else { (0.03, 0.1) };
             assert!(mean <= mean_limit && max <= max_limit, "{name}: mean {mean:.3}, max {max:.3}");
             assert_eq!(result.bridge_flow_types, Some(profile.bridge_flow_types), "{name}");
+            let lateral: Vec<f64> = result.lateral_structures.iter().flatten().map(|s| s.q_weir).collect();
+            assert_eq!(lateral.len(), profile.lateral_flows.len(), "{name}");
+            for (q, expected) in lateral.iter().zip(&profile.lateral_flows) {
+                // In the flood, levels that are 0.02 ft lower take 3 to 6% off 1 ft of head.
+                assert!((q - expected).abs() <= 0.065 * expected.abs(), "{name}: {q} over a weir, HEC-RAS {expected}");
+            }
         }
     }
 }

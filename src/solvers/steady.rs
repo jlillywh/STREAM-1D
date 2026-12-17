@@ -585,6 +585,14 @@ pub struct SteadyInputs {
     /// Any number of reaches that join this one. Use these or the single `tributary_*` reach above.
     #[serde(default)]
     pub tributaries: Option<Vec<Tributary>>,
+
+    /// Weirs and gates along the side of the river.
+    #[serde(default)]
+    pub lateral_structures: Option<Vec<crate::solvers::lateral::LateralStructure>>,
+    /// Whether the flow through lateral structures leaves the river (default true). When false it
+    /// is only reported.
+    #[serde(default)]
+    pub lateral_flow_removed: Option<bool>,
 }
 
 /// A reach that joins another one at a cross section of that reach.
@@ -649,6 +657,12 @@ pub struct SteadyResult {
     /// Results of every reach in `tributaries`, in the same order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tributaries: Option<Vec<SteadyResult>>,
+    /// Flow through every one of `lateral_structures`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lateral_structures: Option<Vec<crate::solvers::lateral::LateralFlow>>,
+    /// Flow at each cross section after the lateral structures (only with `lateral_structures`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_flow_rates: Option<Vec<f64>>,
     /// Controlling mechanism per culvert: `"inlet"`, `"outlet"`, or `"overtopping"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub culvert_control_types: Option<Vec<String>>,
@@ -1629,7 +1643,9 @@ pub fn try_solve_steady(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
 /// meaningless levels. Use [`try_solve_steady`] for data from outside.
 pub fn solve_steady(inputs: &SteadyInputs) -> SteadyResult {
     let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
-    let mut result = if crate::solvers::junction::has_junction(&inputs) {
+    let mut result = if crate::solvers::lateral::has_lateral(&inputs) {
+        crate::solvers::lateral::solve_with_lateral_structures(&inputs)
+    } else if crate::solvers::junction::has_junction(&inputs) {
         crate::solvers::junction::solve_steady_junction(&inputs)
     } else {
         solve_steady_single_reach(&inputs)
@@ -3082,6 +3098,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         tributary_velocity: None,
         tributary_froude: None,
         tributaries: None,
+        lateral_structures: None,
+        section_flow_rates: None,
         culvert_control_types: culvert_count.map(|_| {
             sub_culverts
                 .iter()

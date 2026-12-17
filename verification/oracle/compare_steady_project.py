@@ -115,17 +115,63 @@ def read_inline(g, i):
             w.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), shape=1 if f[6] == "-1" else 0,
                      design_head=number(f[8], 0.0))
         elif line.startswith("IW Gate Name"):
-            f = [v.strip() for v in g.lines[i + 1].split(",")]
-            ogee = f[10] == "-1"
-            w["gates"].append({
-                "name": f[0], "width": float(f[1]), "height": float(f[2]), "invert": float(f[3]),
-                "discharge_coeff": float(f[4]), "trunnion_exponent": number(f[5], 0.0),
-                "opening_exponent": number(f[6], 1.0), "head_exponent": number(f[7], 0.5),
-                "gate_type": int(f[8]), "weir_coeff": number(f[9], 2.6), "weir_shape": 1 if ogee else 0,
-                "design_head": number(f[12], 0.0), "trunnion_height": number(f[14], 0.0),
-                "orifice_coeff": number(f[15], 0.8),
-            })
+            w["gates"].append(gate_group(g.lines[i + 1]))
     return w
+
+
+def read_lateral(g, i, above):
+    """Lateral structure below the section `above`; `side` as in the engine."""
+    head = [v.strip() for v in g.lines[i].split("=", 1)[1].split(",")]
+    s = {"rm": head[1], "above": above, "gates": []}
+    while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
+        i += 1
+        line = g.lines[i]
+        key, _, rest = line.partition("=")
+        if key == "Lateral Weir Pos":
+            s["side"] = {0: 0, 3: 2}.get(int(rest), 1)
+        elif key == "Lateral Weir Distance":
+            s["distance"] = number(rest, 0.0)
+        elif key == "Lateral Weir Coef":
+            s["weir_coeff"] = number(rest, 2.0)
+        elif key == "Lateral Weir WSCriteria":
+            s["use_energy"] = int(rest) != -1
+        elif key == "Lateral Weir Type":
+            s["weir_shape"] = int(rest)
+        elif key == "Lateral Weir SE":
+            v, _ = g.values(i + 1, 2 * int(rest))
+            s["weir_stations"], s["weir_elevations"] = v[0::2], v[1::2]
+        elif line.startswith("LW Gate Name"):
+            gate = gate_group(g.lines[i + 1])
+            at, _ = g.values(i + 2, int(g.lines[i + 1].split(",")[13]))
+            s["gates"].append(gate | {"station": sum(at) / len(at)})
+    return s
+
+
+def gate_group(line):
+    f = [v.strip() for v in line.split(",")]
+    ogee = f[10] == "-1"
+    return {
+        "name": f[0], "width": float(f[1]), "height": float(f[2]), "invert": float(f[3]),
+        "discharge_coeff": float(f[4]), "trunnion_exponent": number(f[5], 0.0),
+        "opening_exponent": number(f[6], 1.0), "head_exponent": number(f[7], 0.5),
+        "gate_type": int(f[8]), "weir_coeff": number(f[9], 2.6), "weir_shape": 1 if ogee else 0,
+        "design_head": number(f[12], 0.0), "trunnion_height": number(f[14], 0.0),
+        "orifice_coeff": number(f[15], 0.8),
+    }
+
+
+def lateral_fields(structures, at, openings, profile, tailwater):
+    """Engine inputs; `at` holds the stations of the sections, `tailwater` a level per structure."""
+    out = []
+    for s in structures:
+        gates = []
+        for g in s["gates"]:
+            height, count = openings[s["rm"], g["name"]][profile]
+            gates.append({k: v for k, v in g.items() if k not in ("name", "height")}
+                         | {"count": int(count), "opening": height})
+        out.append({k: v for k, v in s.items() if k not in ("rm", "above")}
+                   | {"upstream_station": at[s["above"]], "gates": gates, "tailwater": tailwater.get(s["rm"])})
+    return {"lateral_structures": out}
 
 
 def read_gate_openings(path):
@@ -172,7 +218,7 @@ def read_geometry(path):
     for i, line in enumerate(g.lines):
         if line.startswith("River Reach="):
             key = tuple(v.strip() for v in line.split("=", 1)[1].split(",")[:2])
-            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "skipped": []}
+            now = reaches[key] = {"sections": [], "bridges": [], "inline": [], "lateral": [], "skipped": []}
         elif line.startswith("Type RM Length L Ch R"):
             kind = int(line.split("=", 1)[1].split(",")[0])
             if kind == 1:
@@ -181,6 +227,8 @@ def read_geometry(path):
                 now["bridges"].append((len(now["sections"]) - 1, read_bridge(g, i)))
             elif kind == 5:
                 now["inline"].append((len(now["sections"]) - 1, read_inline(g, i)))
+            elif kind == 6:
+                now["lateral"].append(read_lateral(g, i, len(now["sections"]) - 1))
             else:
                 now["skipped"].append((kind, line.split(",")[1].strip()))
     return reaches

@@ -12,6 +12,7 @@ pub mod pier_geometry;
 pub mod deck_vent_geometry;
 pub mod gates;
 pub mod junction;
+pub mod lateral;
 pub mod inline_structure_reach_layout;
 
 pub use bridge::{
@@ -24,4 +25,6 @@ pub use culvert::{
 };
 pub use bridge_validation::{validate_steady_inputs, SteadyValidationResult};
 pub use input_check::check_steady_inputs;
-pub use steady::{solve_steady, try_solve_steady, SteadyInputs, SteadyResult};
+pub use steady::{solve_steady, try_solve_steady, SteadyInputs, SteadyResult, Tributary};
+pub use gates::GateGroup;
+pub use lateral::{LateralFlow, LateralStructure};

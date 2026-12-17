@@ -32,6 +32,7 @@ fn check_reach(inputs: &SteadyInputs, depth: usize) -> Result<(), Vec<String>> {
     errors.bridges(inputs);
     errors.junction(inputs);
     errors.tributaries(inputs, depth);
+    errors.laterals(inputs);
     if errors.0.is_empty() { Ok(()) } else { Err(errors.0) }
 }
 
@@ -432,6 +433,7 @@ impl Errors {
             ("the trunnion height", g.trunnion_height),
             ("the trunnion exponent", g.trunnion_exponent),
             ("the design head", g.design_head),
+            ("the station", g.station.abs()),
         ] {
             self.require(value.is_finite() && value >= 0.0, || format!("{name}: {what} cannot be {value}."));
         }
@@ -485,6 +487,58 @@ impl Errors {
         }
         for xs in inputs.bridge_internal_cross_sections.iter().flatten().flatten() {
             self.section(xs, &format!("Bridge section at station {:.2}", xs.station));
+        }
+    }
+
+    fn laterals(&mut self, inputs: &SteadyInputs) {
+        let Some(structures) = inputs.lateral_structures.as_ref().filter(|s| !s.is_empty()) else { return };
+        let down = |q: f64| q >= 0.0;
+        self.require(down(inputs.flow_rate) && inputs.flow_rates.iter().flatten().all(|&q| down(q)), || {
+            "Flow in a river with lateral structures must run downstream.".to_string()
+        });
+        self.require(inputs.cross_sections.len() >= 2, || "A lateral structure needs at least two cross sections.".to_string());
+        for (i, s) in structures.iter().enumerate() {
+            let name = format!("Lateral structure {}", i + 1);
+            let numbers = [
+                s.upstream_station, s.distance, s.design_head, s.weir_coeff.unwrap_or(1.0), s.tailwater.unwrap_or(0.0),
+            ];
+            let points = s.weir_stations.iter().chain(&s.weir_elevations);
+            if !self.require(numbers.iter().chain(points).all(|v| v.is_finite()), || format!("{name} has a value that is not a number.")) {
+                continue;
+            }
+            self.require(s.distance >= 0.0 && s.design_head >= 0.0 && s.weir_coeff.unwrap_or(1.0) > 0.0, || {
+                format!("{name}: the distance and the design head cannot be below zero, and the weir coefficient must be above zero.")
+            });
+            self.require((0..=2).contains(&s.side), || {
+                format!("{name}: side {} is not known; use 0 (left), 1 (channel) or 2 (right).", s.side)
+            });
+            self.require((0..=2).contains(&s.weir_shape), || {
+                format!("{name}: crest shape {} is not known; use 0 (broad), 1 (ogee) or 2 (sharp).", s.weir_shape)
+            });
+            let (x, z) = (&s.weir_stations, &s.weir_elevations);
+            let line = x.len() == z.len() && x.len() != 1 && x.windows(2).all(|w| w[1] >= w[0]);
+            self.require(line && (x.len() >= 2 || !s.gates.is_empty()), || {
+                format!("{name} needs a crest of two or more points from upstream to downstream, or gates.")
+            });
+            for (k, g) in s.gates.iter().enumerate() {
+                self.gates(g, &format!("{name}, gate group {}", k + 1));
+                let (first, last) = (x.first().copied().unwrap_or(0.0), x.last().copied().unwrap_or(f64::INFINITY));
+                self.require(g.station >= first && g.station <= last, || {
+                    format!("{name}, gate group {}: its station is not along the structure.", k + 1)
+                });
+            }
+            let at = inputs.cross_sections.iter().position(|xs| (xs.station - s.upstream_station).abs() < 1e-4);
+            let Some(at) = at else {
+                self.add(format!("{name}: there is no cross section at station {:.2}.", s.upstream_station));
+                continue;
+            };
+            let line = crate::solvers::lateral::distances(inputs, s.side);
+            let start = line.iter().find(|(i, _)| *i == at).map_or(0.0, |l| l.1);
+            let room = line.last().map_or(0.0, |l| l.1) - start;
+            let needed = s.distance + s.length();
+            self.require(needed <= room * 1.001 + 1e-6, || {
+                format!("{name} ends {needed:.2} below station {:.2}, but the river has sections only for {room:.2}.", s.upstream_station)
+            });
         }
     }
 

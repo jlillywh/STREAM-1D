@@ -378,6 +378,8 @@ export interface BridgeRoadwayEmbankment {
 export interface GateGroup {
   /** 0 = sluice (default), 1 = radial, 2 = overflow gate, open at the top. */
   gate_type?: number;
+  /** Lateral structures: position along the crest. */
+  station?: number;
   width: number;
   /** Sill elevation; for an overflow gate, its top as it is set. */
   invert: number;
@@ -399,6 +401,38 @@ export interface GateGroup {
   /** 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
   weir_shape?: number;
   design_head?: number;
+}
+
+/** A weir, gates or both along the side of a river. */
+export interface LateralStructure {
+  /** Station of the cross section just upstream of the structure. */
+  upstream_station: number;
+  /** Distance from that section to the start of the structure. */
+  distance?: number;
+  /** Reach lengths along which it lies: 0 = left overbank, 1 = channel (default), 2 = right overbank. */
+  side?: number;
+  /** Crest positions from upstream to downstream (any origin) and elevations; optional with gates. */
+  weir_stations?: number[];
+  weir_elevations?: number[];
+  /** Default 2.0 (US) or 1.1 (metric). */
+  weir_coeff?: number;
+  /** 0 = broad-crested (default), 1 = ogee, 2 = sharp-crested. */
+  weir_shape?: number;
+  design_head?: number;
+  /** Use the energy level of the river instead of its water level. */
+  use_energy?: boolean;
+  gates?: GateGroup[];
+  /** Water level on the other side, such as that of a storage area. None: it falls freely. */
+  tailwater?: number | null;
+}
+
+export interface LateralFlow {
+  q_weir: number;
+  q_gates: number;
+  /** Flow between every two sections that the structure passes, from upstream to downstream. */
+  q_segments: number[];
+  wsel_upstream: number;
+  wsel_downstream: number;
 }
 
 /** A reach that joins another one. Its level at the mouth comes from the junction. */
@@ -451,6 +485,10 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   junction_main_angle?: number;
   /** Any number of reaches that join this one; use these or the single `tributary_*` reach above. */
   tributaries?: Tributary[];
+  /** Weirs and gates along the side of the river. */
+  lateral_structures?: LateralStructure[];
+  /** Whether the flow through lateral structures leaves the river (default true); when false it is only reported. */
+  lateral_flow_removed?: boolean;
   /** Roadway profile stations per culvert (optional). */
   culvert_roadway_stations?: number[][];
   /** Roadway profile elevations per culvert (optional). */
@@ -549,6 +587,10 @@ export interface SteadyResult {
   tributary_froude?: number[];
   /** Results of every reach in `tributaries`, in the same order. */
   tributaries?: SteadyResult[];
+  /** Flow out of the river through every lateral structure; negative where water enters. */
+  lateral_structures?: LateralFlow[];
+  /** Flow at each cross section after the lateral structures (only with `lateral_structures`). */
+  section_flow_rates?: number[];
   /** Four-section bridges only, aligned with `bridge_stations`: flow type and flow over the road. */
   bridge_flow_types?: string[];
   bridge_q_weirs?: number[];

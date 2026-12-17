@@ -1,5 +1,6 @@
 //! Rivers with tributaries: steady, subcritical reaches that meet at junctions.
 
+use crate::geometry::processor::flow_area_for_row;
 use crate::geometry::{CrossSection, GeometryTable};
 use crate::solvers::bridge::four_section::{section_force, ReachSection};
 use crate::solvers::steady::{
@@ -67,7 +68,7 @@ fn single_tributary(inputs: &SteadyInputs) -> Tributary {
     }
 }
 
-fn own_flow(inputs: &SteadyInputs, i: usize) -> f64 {
+pub(crate) fn own_flow(inputs: &SteadyInputs, i: usize) -> f64 {
     inputs.flow_rates.as_ref().and_then(|q| q.get(i)).copied().unwrap_or(inputs.flow_rate)
 }
 
@@ -76,7 +77,7 @@ fn lowest_section(sections: &[CrossSection]) -> usize {
 }
 
 /// Flow that leaves a reach at its mouth, with everything that joins it.
-fn outflow(reach: &SteadyInputs) -> f64 {
+pub(crate) fn outflow(reach: &SteadyInputs) -> f64 {
     let own = own_flow(reach, lowest_section(&reach.cross_sections));
     let joined: f64 = reach.tributaries.iter().flatten().map(|t| outflow(&t.reach)).sum();
     let single = if has_tributary_junction(reach) { reach.tributary_flow_rate.unwrap_or(0.0) } else { 0.0 };
@@ -110,7 +111,7 @@ fn set_mouth_level(reach: &mut SteadyInputs, level: f64) {
 }
 
 /// Section `i` of a reach in metric units, with its levees and flow.
-struct Node {
+pub(crate) struct Node {
     xs: CrossSection,
     table: GeometryTable,
     bed: f64,
@@ -119,7 +120,7 @@ struct Node {
 }
 
 impl Node {
-    fn new(inputs: &SteadyInputs, i: usize, flow: f64) -> Self {
+    pub(crate) fn new(inputs: &SteadyInputs, i: usize, flow: f64) -> Self {
         let us = inputs.cross_sections[i].unit_system == UnitSystem::USCustomary;
         let (length, rate) = if us { (FT_TO_M, CFS_TO_CMS) } else { (1.0, 1.0) };
         let levee = |stations: &Option<Vec<f64>>, tops: &Option<Vec<f64>>| {
@@ -158,6 +159,13 @@ impl Node {
             area += w * 0.5 * (a.max(0.0) + b.max(0.0));
         }
         if width > 0.0 { level - area / width } else { self.bed }
+    }
+
+    /// Energy level at a water level, both metric.
+    pub(crate) fn energy(&self, level: f64) -> f64 {
+        let row = self.table.interpolate(level - self.bed);
+        let area = flow_area_for_row(&row);
+        if area < 1e-6 { level } else { level + row.alpha * (self.q / area).powi(2) / (2.0 * G_METRIC) }
     }
 
     fn section(&self) -> ReachSection<'_> {
