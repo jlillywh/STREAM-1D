@@ -172,7 +172,7 @@ pub(crate) struct SectionForce {
 pub(crate) fn section_force(section: &ReachSection<'_>, wsel: f64) -> Option<SectionForce> {
     let row = geometry_row_at_elevation(section.table, Some(section.xs), wsel, None, None);
     let (area, conveyance) = (flow_area_for_row(&row), row.conveyance);
-    let p = integrate(section.xs, &FaceDeck::default(), &[], &[], wsel);
+    let p = integrate(section.xs, &FaceDeck::default(), &[], &[], wsel, false);
     (area > 1e-5 && conveyance > 1e-9).then_some(SectionForce { area, conveyance, moment: p.moment, beta: p.beta })
 }
 
@@ -206,6 +206,10 @@ pub(crate) enum Section {
     Two,
     Bu,
     Bd,
+    /// Bridge faces with over-road and off-deck spans blocked (opening under the deck only),
+    /// used in low-flow + weir combination flow.
+    BuOpen,
+    BdOpen,
     Three,
 }
 
@@ -242,15 +246,15 @@ impl FourSectionBridge<'_> {
 
     fn face_piers(&self, section: Section) -> &[FacePier] {
         match (section, &self.piers_down) {
-            (Section::Two | Section::Bd, Some(piers)) => piers,
+            (Section::Two | Section::Bd | Section::BdOpen, Some(piers)) => piers,
             _ => &self.piers,
         }
     }
 
     fn face(&self, section: Section) -> (&ReachSection<'_>, &FaceDeck) {
         match section {
-            Section::Two | Section::Bu => (&self.upstream, &self.deck_up),
-            Section::Bd | Section::Three => (&self.downstream, &self.deck_down),
+            Section::Two | Section::Bu | Section::BuOpen => (&self.upstream, &self.deck_up),
+            Section::Bd | Section::BdOpen | Section::Three => (&self.downstream, &self.deck_down),
         }
     }
 
@@ -283,7 +287,12 @@ impl FourSectionBridge<'_> {
             }
             Section::Bu | Section::Bd => {
                 let (reach, deck) = self.face(section);
-                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w);
+                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, false);
+                self.recall(section, false, wsel, exact)
+            }
+            Section::BuOpen | Section::BdOpen => {
+                let (reach, deck) = self.face(section);
+                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, true);
                 self.recall(section, false, wsel, exact)
             }
         };
@@ -295,7 +304,7 @@ impl FourSectionBridge<'_> {
         let mut p = self.props(section, wsel)?;
         if matches!(section, Section::Two | Section::Three) {
             let xs = self.face(section).0.xs;
-            let exact = |w: f64| integrate(xs, &FaceDeck::default(), &[], &[], w);
+            let exact = |w: f64| integrate(xs, &FaceDeck::default(), &[], &[], w, false);
             p.moment = self.recall(section, true, wsel, exact).moment;
         }
         Some(p)
@@ -318,7 +327,7 @@ impl FourSectionBridge<'_> {
         let bed = self.bed(section);
         let ground_top = self.face(section).0.xs.y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let top = match section {
-            Section::Bu | Section::Bd => self.low_chord_max(section),
+            Section::Bu | Section::Bd | Section::BuOpen | Section::BdOpen => self.low_chord_max(section),
             _ => ground_top.max(self.low_chord_max(Section::Bu)),
         };
         let energy = |w: f64| {
@@ -375,15 +384,30 @@ impl FourSectionBridge<'_> {
     /// Energy step from a known section to its neighbour. `subcritical` steps go upstream.
     /// Falls back to critical depth when the energy equation has no answer in that regime.
     fn energy_step(&self, from: Section, w1: f64, to: Section, q: f64, subcritical: bool) -> f64 {
-        let critical = self.critical(to, q);
+        self.energy_step_flow(from, w1, q, to, q, subcritical)
+    }
+
+    /// Energy step with distinct discharges `q1` at `from` and `q2` at `to` (used when flow
+    /// splits between the bridge opening `q_open` and the roadway weir `q_weir`, while bounding
+    /// sections `Section::Two` and `Section::Three` carry total flow `q_total`).
+    fn energy_step_flow(
+        &self,
+        from: Section,
+        w1: f64,
+        q1: f64,
+        to: Section,
+        q2: f64,
+        subcritical: bool,
+    ) -> f64 {
+        let critical = self.critical(to, q2);
         let Some(p1) = self.props(from, w1) else {
             return critical;
         };
-        let (h1, length) = (p1.velocity_head(q), self.length_between(from, to));
+        let (h1, length) = (p1.velocity_head(q1), self.length_between(from, to));
         let residual = |w2: f64| {
             let p2 = self.props(to, w2)?;
-            let h2 = p2.velocity_head(q);
-            let sf = self.friction.slope(q, p1.conveyance, q, p2.conveyance)?;
+            let h2 = p2.velocity_head(q2);
+            let sf = self.friction.slope(q1, p1.conveyance, q2, p2.conveyance)?;
             let (upstream, downstream) = if subcritical { (h2, h1) } else { (h1, h2) };
             let c = if downstream > upstream { self.contraction } else { self.expansion };
             let loss = length * sf + c * (h2 - h1).abs();
@@ -453,6 +477,34 @@ impl FourSectionBridge<'_> {
         self.energy_step(Section::Bu, bu, Section::Two, q, true)
     }
 
+    /// Four-section energy answer when `q_open` passes through the bridge opening (`BdOpen` ->
+    /// `BuOpen`, with over-road spans blocked) and total flow `q_total` passes at the bounding
+    /// sections (`Section::Three` downstream, `Section::Two` upstream).
+    pub(crate) fn energy_opening_answer(&self, tailwater: f64, q_total: f64, q_open: f64) -> f64 {
+        let bd = self.energy_step_flow(Section::Three, tailwater, q_total, Section::BdOpen, q_open, true);
+        let bu = self.energy_step_flow(Section::BdOpen, bd, q_open, Section::BuOpen, q_open, true);
+        self.energy_step_flow(Section::BuOpen, bu, q_open, Section::Two, q_total, true)
+    }
+
+    /// Yarnell pier loss through the bridge opening (`BdOpen`/`BuOpen`) for opening flow `q_open`.
+    fn yarnell_opening_answer(&self, tailwater: f64, q_open: f64) -> Option<f64> {
+        let opening = self.props(Section::BdOpen, tailwater)?;
+        let critical = self.critical(Section::BdOpen, q_open).max(self.critical(Section::BuOpen, q_open));
+        if opening.pier_area <= 0.0 || tailwater <= critical {
+            return None;
+        }
+        let three = self.props(Section::Three, tailwater)?;
+        let ratio = opening.pier_area / (opening.area + opening.pier_area);
+        let velocity_head = (q_open / three.area).powi(2) / (2.0 * G_METRIC);
+        let omega = velocity_head / (tailwater - self.bed(Section::Three));
+        let k = self.yarnell_k;
+        Some(
+            tailwater
+                + 2.0 * k * (k + 10.0 * omega - 0.6) * (ratio + 15.0 * ratio.powi(4))
+                    * velocity_head,
+        )
+    }
+
     pub(crate) fn momentum_answer(&self, tailwater: f64, q: f64) -> f64 {
         let bd = self.momentum_step(Section::Three, tailwater, Section::Bd, q);
         let bu = self.momentum_step(Section::Bd, bd, Section::Bu, q);
@@ -508,17 +560,11 @@ impl FourSectionBridge<'_> {
     /// road and past the ends of the deck is not part of it.
     fn full_opening(&self, face: Section) -> Option<Props> {
         let (reach, deck) = self.face(face);
-        let (first, last) = (*deck.stations.first()?, *deck.stations.last()?);
-        let padded = |ends: [f64; 2], inner: &[f64], outer: [f64; 2]| {
-            [&ends[..], inner, &outer[..]].concat()
-        };
-        let closed = FaceDeck {
-            stations: padded([reach.xs.x[0].min(first), first], &deck.stations, [last, reach.xs.x.last()?.max(last)]),
-            low: padded([-1e6; 2], &deck.low, [-1e6; 2]),
-            high: vec![1e6; deck.stations.len() + 4],
-        };
+        if deck.stations.is_empty() {
+            return None;
+        }
         let wsel = self.low_chord_max(face) - 1e-6;
-        let p = integrate(reach.xs, &closed, self.face_piers(face), &self.abutments, wsel);
+        let p = integrate(reach.xs, deck, self.face_piers(face), &self.abutments, wsel, true);
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
@@ -584,8 +630,14 @@ impl FourSectionBridge<'_> {
     fn face_weir_flow(&self, face: Section, energy: f64, tailwater: f64, eg_down: f64) -> (f64, f64) {
         let (reach, deck) = self.face(face);
         let xs = reach.xs;
+        let us_ineff = (face == Section::Bu)
+            .then(|| xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()))
+            .flatten();
         let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
         let mut breaks: Vec<f64> = deck.stations.iter().chain(&xs.x).copied().collect();
+        if let Some(ineff) = us_ineff {
+            breaks.extend(ineff.edges());
+        }
         breaks.retain(|x| (x_min..=x_max).contains(x));
         breaks.sort_by(|a, b| a.total_cmp(b));
 
@@ -605,6 +657,9 @@ impl FourSectionBridge<'_> {
             };
             let len = wx1 - wx0;
             if len <= 1e-9 {
+                return;
+            }
+            if us_ineff.is_some_and(|i| i.is_ineffective_at(0.5 * (wx0 + wx1), energy)) {
                 return;
             }
             any_wet = true;
@@ -677,6 +732,166 @@ impl FourSectionBridge<'_> {
         0.5 * (low + high)
     }
 
+    /// Low-flow + weir combination flow balance (HEC-RAS "Combination Flow"):
+    ///
+    /// > "Sometimes combinations of low flow or pressure flow occur with weir flow. In these cases,
+    /// > an iterative procedure is used to determine the amount of each type of flow. The program
+    /// > continues to iterate until both the low flow method (or pressure flow) and the weir flow
+    /// > method have the same energy (within a specified tolerance) upstream of the bridge
+    /// > (section 3). The combination of low flow and weir flow can only be computed with the
+    /// > energy and Yarnell low flow method."
+    /// > — HEC-RAS Hydraulic Reference Manual, Chapter 5, *Combination Flow*
+    /// > (`https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/latest/modeling-bridges/hydraulic-computations-through-the-bridge/combination-flow`)
+    ///
+    /// > "Min Weir Flow El - This field is used to set the minimum elevation for which weir flow
+    /// > will begin to be evaluated. Once the computed upstream energy becomes higher than this
+    /// > elevation, the program begins to calculate weir flow. ... If this field is left blank, the
+    /// > elevation that triggers weir flow is based on the lowest high chord elevation on the
+    /// > upstream side of the bridge deck. Also, weir flow is based on the elevation of the energy
+    /// > grade line and not the water surface."
+    /// > — HEC-RAS User's Manual, *Entering and Editing Bridge Data* (`Bridge Deck/Roadway`)
+    /// > (`https://www.hec.usace.army.mil/confluence/rasdocs/rasum/latest/entering-and-editing-geometric-data/bridges-and-culverts/entering-and-editing-bridge-data`)
+    ///
+    /// Iterates on weir discharge `q_weir` in `[0, q]` with opening flow `q_open = q - q_weir`.
+    /// Because upstream energy `E_open(q_open)` decreases as `q_weir` rises while
+    /// `weir_flow(E_open)` decreases with it, `f(q_weir) = weir_flow(E_open(q - q_weir)) - q_weir`
+    /// is strictly decreasing on `[0, q]` and converges without nested root-finding to flow
+    /// tolerance `1e-5 * q` (tighter than HEC-RAS's default `0.001 * q`).
+    ///
+    /// Returns `(ws_up, energy_up, q_weir, submergence)` when positive weir flow balances.
+    fn low_flow_weir_balance(
+        &self,
+        tailwater: f64,
+        q: f64,
+        eg_down: f64,
+        opening_ws: impl Fn(f64) -> f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let eval = |q_weir_trial: f64| {
+            let q_open = (q - q_weir_trial).max(0.0);
+            let ws_up = opening_ws(q_open);
+            let energy = self.energy_grade(Section::Two, ws_up, q);
+            let (q_weir_calc, sub) = self.weir_flow(energy, tailwater, eg_down);
+            (ws_up, energy, q_weir_calc, sub, q_weir_calc - q_weir_trial)
+        };
+
+        let (_, _, qw0, _, res0) = eval(0.0);
+        if res0 <= 0.0 || qw0 <= 0.0 {
+            return None;
+        }
+
+        let mut lo = 0.0;
+        let mut hi = qw0.min(q);
+        let (mut ws_best, mut e_best, mut qw_best, mut sub_best, mut res_hi) = eval(hi);
+        if res_hi > 0.0 && hi < q {
+            hi = q;
+            (ws_best, e_best, qw_best, sub_best, res_hi) = eval(hi);
+        }
+        if res_hi >= 0.0 {
+            return (qw_best > 0.0).then_some((ws_best, e_best, qw_best.min(q), sub_best));
+        }
+
+        let flow_tol = 1e-5 * q.max(1e-9);
+        let (mut wa, mut wb) = (res0, res_hi);
+        for k in 0..60 {
+            let guess = lo + wa / (wa - wb) * (hi - lo);
+            let mid = if k % 3 == 2 || !guess.is_finite() || guess <= lo || guess >= hi {
+                0.5 * (lo + hi)
+            } else {
+                guess
+            };
+            let (ws, energy, qw_calc, sub, res) = eval(mid);
+            (ws_best, e_best, qw_best, sub_best) = (ws, energy, 0.5 * (mid + qw_calc), sub);
+            if res.abs() <= flow_tol || (hi - lo) <= flow_tol {
+                break;
+            }
+            if res > 0.0 {
+                lo = mid;
+                wa = res;
+                wb *= 0.5;
+            } else {
+                hi = mid;
+                wb = res;
+                wa *= 0.5;
+            }
+        }
+        (qw_best > 0.0).then_some((ws_best, e_best, qw_best, sub_best))
+    }
+
+    /// Low-flow + weir combination solution for the bridge's configured low-flow method(s).
+    fn solve_low_flow_weir(
+        &self,
+        tailwater: f64,
+        q: f64,
+        low_result: FourSectionResult,
+        low_energy: f64,
+    ) -> Option<FourSectionResult> {
+        if self.high_flow_energy
+            || q <= 0.0
+            || low_energy <= self.min_weir_elevation()
+            || matches!(self.low_flow, LowFlowChoice::Momentum)
+        {
+            return None;
+        }
+        let eg_down = self.energy_grade(Section::Three, tailwater, q);
+        if self.weir_flow(low_energy, tailwater, eg_down).0 <= 0.0 {
+            return None;
+        }
+
+        let energy_comb = || {
+            self.low_flow_weir_balance(tailwater, q, eg_down, |q_open| {
+                self.energy_opening_answer(tailwater, q, q_open)
+            })
+        };
+        let yarnell_comb = || {
+            // Only combine Yarnell when Yarnell applies to the opening (has piers & subcritical).
+            self.yarnell_opening_answer(tailwater, q)?;
+            self.low_flow_weir_balance(tailwater, q, eg_down, |q_open| {
+                self.yarnell_opening_answer(tailwater, q_open)
+                    .unwrap_or_else(|| self.energy_opening_answer(tailwater, q, q_open))
+            })
+        };
+
+        let candidate = match self.low_flow {
+            LowFlowChoice::Energy => energy_comb(),
+            LowFlowChoice::Yarnell => yarnell_comb().or_else(energy_comb),
+            LowFlowChoice::Momentum => None,
+            LowFlowChoice::Highest { momentum, yarnell } => {
+                let mut best = energy_comb();
+                if yarnell {
+                    if let Some(y) = yarnell_comb() {
+                        if best.is_none_or(|b| y.1 > b.1) {
+                            best = Some(y);
+                        }
+                    }
+                }
+                if momentum {
+                    let m_ws = self.momentum_answer(tailwater, q);
+                    let m_e = self.energy_grade(Section::Two, m_ws, q);
+                    if best.is_some_and(|b| m_e > b.1) {
+                        return Some(FourSectionResult {
+                            wsel: m_ws,
+                            regime: low_result.regime,
+                            q_weir: 0.0,
+                        });
+                    }
+                }
+                best
+            }
+        }?;
+
+        let (ws, energy, q_weir, submergence) = candidate;
+        // If extreme submergence reduces weir capacity below open-channel over-road conveyance
+        // (raising upstream energy above the full-section low-flow energy), keep full-section low flow.
+        if energy > low_energy && submergence > self.max_submergence {
+            return None;
+        }
+        Some(FourSectionResult {
+            wsel: ws,
+            regime: "weir",
+            q_weir,
+        })
+    }
+
     /// Water level at section 2 for a known level at section 3.
     pub fn solve_upstream(&self, tailwater: f64, q: f64) -> FourSectionResult {
         let low = self.low_flow_answer(tailwater, q);
@@ -689,6 +904,9 @@ impl FourSectionBridge<'_> {
             q_weir: 0.0,
         };
         if low_energy <= deck_low {
+            if let Some(comb) = self.solve_low_flow_weir(tailwater, q, low_result, low_energy) {
+                return comb;
+            }
             return low_result;
         }
         let energy_result = || FourSectionResult {
@@ -793,50 +1011,16 @@ impl FourSectionBridge<'_> {
         self.min_weir_elevation()
     }
 
+    /// Read-only diagnostic wrapper: [`Self::energy_opening_answer`] with `q_open` through the
+    /// bridge opening (`BdOpen` -> `BuOpen`) and `q_total` at the bounding sections.
+    pub fn diagnostic_energy_opening_answer(&self, tailwater: f64, q_total: f64, q_open: f64) -> f64 {
+        self.energy_opening_answer(tailwater, q_total, q_open)
+    }
+
     /// Read-only diagnostic wrapper: [`Self::energy_answer`] with over-road flow blocked so only
     /// flow through the bridge opening under the deck is routed.
     pub fn diagnostic_energy_answer_opening_only(&self, tailwater: f64, q: f64) -> f64 {
-        let close_deck = |xs: &CrossSection, deck: &FaceDeck| -> FaceDeck {
-            let first = deck.stations.first().copied().unwrap_or(xs.x[0]);
-            let last = deck.stations.last().copied().unwrap_or(*xs.x.last().unwrap());
-            let x0 = xs.x[0].min(first);
-            let x1 = xs.x.last().copied().unwrap_or(last).max(last);
-            let mut stations = Vec::with_capacity(deck.stations.len() + 4);
-            let mut low = Vec::with_capacity(deck.low.len() + 4);
-            stations.extend_from_slice(&[x0, first]);
-            stations.extend_from_slice(&deck.stations);
-            stations.extend_from_slice(&[last, x1]);
-            low.extend_from_slice(&[-1e6, -1e6]);
-            low.extend_from_slice(&deck.low);
-            low.extend_from_slice(&[-1e6, -1e6]);
-            let high = vec![1e6; stations.len()];
-            FaceDeck { stations, low, high }
-        };
-        let closed = FourSectionBridge {
-            upstream: ReachSection { table: self.upstream.table, xs: self.upstream.xs },
-            downstream: ReachSection { table: self.downstream.table, xs: self.downstream.xs },
-            deck_up: close_deck(self.upstream.xs, &self.deck_up),
-            deck_down: close_deck(self.downstream.xs, &self.deck_down),
-            memory: None,
-            piers: self.piers.clone(),
-            piers_down: self.piers_down.clone(),
-            abutments: self.abutments.clone(),
-            lengths: self.lengths,
-            contraction: self.contraction,
-            expansion: self.expansion,
-            friction: self.friction,
-            low_flow: self.low_flow,
-            high_flow_energy: self.high_flow_energy,
-            drag_coeff: self.drag_coeff,
-            yarnell_k: self.yarnell_k,
-            inlet_coeff: self.inlet_coeff,
-            orifice_coeff: self.orifice_coeff,
-            weir_coeff: self.weir_coeff,
-            max_submergence: self.max_submergence,
-            min_weir_elevation: self.min_weir_elevation,
-            critical_levels: Default::default(),
-        };
-        closed.energy_answer(tailwater, q)
+        self.energy_opening_answer(tailwater, q, q)
     }
 }
 
@@ -921,12 +1105,15 @@ fn exposed_wall(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> f64 {
 }
 
 /// Hydraulic properties of a section with a deck and piers in it, under and over the deck.
+/// When `opening_only` is true, water over the deck and past its ends is excluded (only the
+/// opening beneath the low chord conveys flow).
 fn integrate(
     xs: &CrossSection,
     deck: &FaceDeck,
     piers: &[FacePier],
     abutments: &[BlockedObstruction],
     wsel: f64,
+    opening_only: bool,
 ) -> Props {
     let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
     let ineffective = xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured());
@@ -1000,6 +1187,12 @@ fn integrate(
         let ga = ground_at(w[0], eps);
         let gb = ground_at(w[1], -eps);
         let chords = deck.chords_between(w[0], w[1]);
+        if opening_only && previous[0].is_none() {
+            let Some([(la, _), (lb, _)]) = chords else { continue };
+            if la <= ga && lb <= gb {
+                continue;
+            }
+        }
         // Every line is straight between breaks, so split where any two of them cross.
         let mut lines = vec![(ga, gb), (wsel, wsel)];
         if let Some([(la, ha), (lb, hb)]) = chords {
@@ -1035,12 +1228,14 @@ fn integrate(
                     let top = if wsel > at(low, tm) { low } else { surface };
                     spans[0] = Some((ground, top));
                 }
-                let crest = if at(high, tm) > at(ground, tm) { high } else { ground };
-                let is_open = spans[0].is_some() && at(high, tm) <= at(low, tm);
-                if wsel > at(crest, tm) && !is_open {
-                    spans[1] = Some((crest, surface));
+                if !opening_only {
+                    let crest = if at(high, tm) > at(ground, tm) { high } else { ground };
+                    let is_open = spans[0].is_some() && at(high, tm) <= at(low, tm);
+                    if wsel > at(crest, tm) && !is_open {
+                        spans[1] = Some((crest, surface));
+                    }
                 }
-            } else if wsel > at(ground, tm) {
+            } else if !opening_only && wsel > at(ground, tm) {
                 spans[0] = Some((ground, surface));
             }
             if ineff {
@@ -1160,4 +1355,172 @@ fn integrate(
         out.alpha = (sum * out.area.powi(2) / out.conveyance.powi(3)).max(1.0);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{IneffectiveBlock, IneffectiveFlowAreas};
+    use crate::utils::UnitSystem;
+
+    fn make_sloping_roadway_xs(station: f64, ineff_elev: Option<f64>) -> (CrossSection, GeometryTable) {
+        // Channel x in [10, 30] bed at 0 m, right floodplain x in [30, 80] at 3.5 m, walls to 12 m.
+        let xs = CrossSection {
+            station,
+            x: vec![0.0, 10.0, 10.0, 30.0, 30.0, 80.0, 80.0],
+            y: vec![12.0, 12.0, 0.0, 0.0, 3.5, 3.5, 12.0],
+            n_stations: vec![0.0, 10.0, 30.0],
+            n_values: vec![0.06, 0.03, 0.06],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, true, true, true]),
+            blocked_obstructions: None,
+            coeff_contraction: None,
+            coeff_expansion: None,
+            ineffective_flow_areas: ineff_elev.map(|elev| IneffectiveFlowAreas {
+                left_blocks: vec![],
+                right_blocks: vec![IneffectiveBlock {
+                    station: 30.0,
+                    elevation: elev,
+                    start: None,
+                    permanent: false,
+                }],
+            }),
+            guide_banks: None,
+        };
+        let table = xs.generate_lookup_table(40);
+        (xs, table)
+    }
+
+    fn make_bridge<'a>(
+        up: ReachSection<'a>,
+        dn: ReachSection<'a>,
+        low_flow: LowFlowChoice,
+        high_flow_energy: bool,
+    ) -> FourSectionBridge<'a> {
+        // Opening under deck at x in [10, 30] with low chord = 8.0 m, high chord = 9.0 m;
+        // right approach roadway x in [30, 80] dips to 4.5 m (< low chord 8.0 m).
+        let deck = FaceDeck {
+            stations: vec![0.0, 10.0, 10.0, 30.0, 30.0, 80.0],
+            low: vec![0.0, 0.0, 8.0, 8.0, 0.0, 0.0],
+            high: vec![10.0, 9.0, 9.0, 9.0, 4.5, 4.5],
+        };
+        FourSectionBridge {
+            upstream: up,
+            downstream: dn,
+            deck_up: deck.clone(),
+            deck_down: deck,
+            memory: None,
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [15.0, 10.0, 15.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            low_flow,
+            high_flow_energy,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            max_submergence: 0.98,
+            min_weir_elevation: None,
+            critical_levels: Default::default(),
+        }
+    }
+
+    #[test]
+    fn low_flow_energy_plus_weir_splits_flow_and_balances_energy() {
+        let (xs_up, tbl_up) = make_sloping_roadway_xs(40.0, None);
+        let (xs_dn, tbl_dn) = make_sloping_roadway_xs(0.0, None);
+        let bridge = make_bridge(
+            ReachSection { table: &tbl_up, xs: &xs_up },
+            ReachSection { table: &tbl_dn, xs: &xs_dn },
+            LowFlowChoice::Energy,
+            false,
+        );
+
+        let tw = 5.2; // above road crest 4.5 m, well below low chord 8.0 m
+        let q = 300.0;
+        let res = bridge.solve_upstream(tw, q);
+        assert_eq!(res.regime, "weir");
+        assert!(res.q_weir > 0.0 && res.q_weir < q, "q_weir={}", res.q_weir);
+
+        // Verify energy balance between opening flow and weir flow at the converged upstream EG.
+        let eg_up = bridge.energy_grade(Section::Two, res.wsel, q);
+        let eg_dn = bridge.energy_grade(Section::Three, tw, q);
+        assert!(eg_up > 4.5 && eg_up < 8.0, "eg_up={eg_up}");
+        let (q_weir_check, _) = bridge.weir_flow(eg_up, tw, eg_dn);
+        assert!(
+            (q_weir_check - res.q_weir).abs() < 1e-3 * q,
+            "weir mismatch: {q_weir_check} vs {}",
+            res.q_weir
+        );
+        let ws_open = bridge.energy_opening_answer(tw, q, q - res.q_weir);
+        assert!(
+            (ws_open - res.wsel).abs() < 1e-4,
+            "opening WS mismatch: {ws_open} vs {}",
+            res.wsel
+        );
+
+        // Full-section Manning energy carries less over the road than the weir, so E+W lowers WSEL.
+        let full_energy_ws = bridge.energy_answer(tw, q);
+        assert!(
+            res.wsel < full_energy_ws,
+            "E+W wsel {} should be lower than full-section energy {}",
+            res.wsel,
+            full_energy_ws
+        );
+
+        // Below the roadway crest (4.5 m), stays pure low_a with q_weir = 0.
+        let low = bridge.solve_upstream(3.0, 80.0);
+        assert_eq!(low.regime, "low_a");
+        assert_eq!(low.q_weir, 0.0);
+    }
+
+    #[test]
+    fn low_flow_weir_respects_high_flow_energy_momentum_and_us_ineffective() {
+        let (xs_up, tbl_up) = make_sloping_roadway_xs(40.0, None);
+        let (xs_dn, tbl_dn) = make_sloping_roadway_xs(0.0, None);
+
+        // High-flow Energy Only disables weir combination.
+        let br_en = make_bridge(
+            ReachSection { table: &tbl_up, xs: &xs_up },
+            ReachSection { table: &tbl_dn, xs: &xs_dn },
+            LowFlowChoice::Energy,
+            true,
+        );
+        let r_en = br_en.solve_upstream(5.2, 300.0);
+        assert_eq!(r_en.regime, "low_a");
+        assert_eq!(r_en.q_weir, 0.0);
+
+        // Momentum low-flow method does not combine with weir flow (HEC-RAS Ch. 5).
+        let br_mom = make_bridge(
+            ReachSection { table: &tbl_up, xs: &xs_up },
+            ReachSection { table: &tbl_dn, xs: &xs_dn },
+            LowFlowChoice::Momentum,
+            false,
+        );
+        let r_mom = br_mom.solve_upstream(5.2, 300.0);
+        assert_eq!(r_mom.regime, "low_a");
+        assert_eq!(r_mom.q_weir, 0.0);
+
+        // Active US ineffective flow area over the roadway (trigger 6.0 m > EG) suppresses weir flow;
+        // once EG exceeds 6.0 m, E+W activates.
+        let (xs_up_in, tbl_up_in) = make_sloping_roadway_xs(40.0, Some(6.0));
+        let br_in = make_bridge(
+            ReachSection { table: &tbl_up_in, xs: &xs_up_in },
+            ReachSection { table: &tbl_dn, xs: &xs_dn },
+            LowFlowChoice::Energy,
+            false,
+        );
+        let r_blocked = br_in.solve_upstream(5.2, 300.0);
+        assert_eq!(r_blocked.regime, "low_a");
+        assert_eq!(r_blocked.q_weir, 0.0);
+
+        let r_active = br_in.solve_upstream(6.2, 400.0);
+        assert_eq!(r_active.regime, "weir");
+        assert!(r_active.q_weir > 0.0);
+    }
 }

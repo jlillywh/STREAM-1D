@@ -154,11 +154,8 @@ def main() -> int:
     )
     add(
         "- **Low-Flow Energy + Weir (`E+W`, 8 rows: Upper P2–P9):** `min_weir_elev = 74.0 ft < EG_3 < low_chord_max = 83.0 ft`. "
-        "HEC-RAS splits `Q_total = Q_bridge + Q_weir` (low-flow Energy + Weir), whereas `FourSectionBridge::solve_upstream` "
-        "returns `low_a` (full-section 4-section `energy_answer` with `q_weir = 0`) because `low_energy <= low_chord_max (83.0 ft)`. "
-        "In the table below, `Engine Q_weir` still reports the engine's `weir_flow(EG_3, WS_2)` function directly; for the `E+W` rows, "
-        "`Engine Q_open / Q_tot` reflects the **actual engine regime** (`energy_answer` full section, which carries both opening and over-road flow "
-        "via Manning friction, so `Q_tot_eng = Q_energy_full` and `Q_weir_used = 0`). Section 2 also gives the separate opening-only energy vs weir breakdown."
+        "Both HEC-RAS and `FourSectionBridge::solve_upstream` split `Q_total = Q_bridge + Q_weir` (low-flow Energy + Weir, reported as `weir`): "
+        "opening flow passes through `BdOpen -> BuOpen` (over-road spans blocked) while `Q_total` passes at bounding sections 2 & 3, balanced with `weir_flow(EG_3, WS_2, EG_2)`."
     )
     add("")
     add(
@@ -177,9 +174,8 @@ def main() -> int:
             qo_err = pct(r["q_press_eng_cfs"], r["q_bridge_hec_cfs"])
             qo_cell = f"{r['q_press_eng_cfs']:,.0f} ({qo_err:+.2f}%)"
         else:
-            # Show full-section energy flow (actual engine mode) and mark with †
-            qo_err = pct(r["q_energy_full_cfs"], r["q_bridge_hec_cfs"])
-            qo_cell = f"{r['q_energy_full_cfs']:,.0f}† ({qo_err:+.1f}%)"
+            qo_err = pct(r["q_energy_open_cfs"], r["q_bridge_hec_cfs"])
+            qo_cell = f"{r['q_energy_open_cfs']:,.0f} ({qo_err:+.2f}%)"
         add(
             f"| {tag} | {mode} | {r['eg_us_ft']:.4f} | {r['tw_ds_ft']:.4f} | "
             f"{r['q_weir_hec_cfs']:,.0f} | {r['q_weir_eng_cfs']:,.0f} ({qw_err:+.2f}%) | "
@@ -192,9 +188,7 @@ def main() -> int:
     add(
         "*Notes:* `ΔEG_FD = (Q_tot_HEC − Q_tot_Eng) / (dQ/dEG)` is the linearized upstream EG adjustment (ft) the engine needs "
         "to balance HEC-RAS's total flow (`dQ/dEG` by central finite difference, `ΔEG = ±0.001 ft`). "
-        "`ΔEG_solv = EG_solved − EG_3_HEC` is the exact nonlinear difference from `FourSectionBridge::solve_upstream(WS_2, Q_tot_HEC)`. "
-        "On `†` rows (`Upper P2–P9`), the engine runs `low_a` (full-section `energy_answer` with `q_weir = 0`), so `Eng Q_open = Eng Q_tot = Q_energy_full` "
-        "(carrying both under-deck and over-road flow in one energy step); `Eng Q_weir` in column 6 shows what `weir_flow(EG_3, WS_2)` returns if invoked."
+        "`ΔEG_solv = EG_solved − EG_3_HEC` is the exact nonlinear difference from `FourSectionBridge::solve_upstream(WS_2, Q_tot_HEC)`."
     )
     add("")
 
@@ -245,77 +239,60 @@ def main() -> int:
     add("### 2B. Low-Flow Energy + Weir Rows (8 Rows: Upper P2–P9)")
     add("")
     add(
-        "On Upper P2–P9, `EG_3` (`76.66–82.90 ft`) is above the lowest roadway crest (`74.0 ft`) but below `low_chord_max` (`83.0 ft`). "
-        "Because `FourSectionBridge::solve_upstream` checks `if low_energy <= deck_low { return low_result; }`, the engine never invokes `weir_flow` "
-        "and instead routes both the opening and the overtopped right roadway through a single 4-section Manning energy step (`energy_answer`). "
-        "The table below compares the actual engine (`energy_full`) against HEC-RAS, alongside a diagnostic opening-only energy calculation "
-        "(`energy_open`, blocking over-road spans in `Bu`/`Bd`) and the implied over-road Manning flow (`Q_road_Manning = Q_energy_full − Q_energy_open`):"
+        "On Upper P2–P9, `EG_3` (`76.66–82.90 ft`) is above the lowest roadway crest (`74.0 ft`) and US ineffective trigger (`76.0 ft`) "
+        "but below `low_chord_max` (`83.0 ft`). `FourSectionBridge::solve_upstream` now solves HEC-RAS's low-flow Energy + Weir combination regime "
+        "(opening flow `Q_open` through `BdOpen -> BuOpen` with `Q_total` at sections 2 & 3, balanced with `weir_flow(EG_3, WS_2, EG_2)`):"
     )
     add("")
     add(
-        "| Row | Sub (HEC / Eng) | HEC Q_weir | Eng Q_weir (err %) | Q_road_Manning | "
-        "HEC Q_bridge | Eng Q_open* (err %) | Eng Q_full (err vs Q_tot) | ΔEG_FD actual (ft) | ΔEG_solv (ft) | ΔWS_solv (ft) |"
+        "| Row | Sub (HEC / Eng) | HEC Q_weir | Solv Q_weir (err %) | HEC Q_bridge | "
+        "Solv Q_bridge (err %) | ΔEG_open (ft) | ΔEG_weir (ft) | ΔEG_FD (ft) | ΔEG_solv (ft) | ΔWS_solv (ft) |"
     )
     add("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in ew_rows:
         tag = row_label(r)
-        qw_err = pct(r["q_weir_eng_cfs"], r["q_weir_hec_cfs"])
-        q_road_manning = r["q_energy_full_cfs"] - r["q_energy_open_cfs"]
-        qo_err = pct(r["q_energy_open_cfs"], r["q_bridge_hec_cfs"])
-        qf_err = pct(r["q_energy_full_cfs"], r["q_total_hec_cfs"])
+        solv_qw = r["solved_q_weir_cfs"]
+        solv_qo = r["q_total_hec_cfs"] - solv_qw
+        qw_err = pct(solv_qw, r["q_weir_hec_cfs"])
+        qo_err = pct(solv_qo, r["q_bridge_hec_cfs"])
         deg_solv = r["solved_eg_ft"] - r["eg_us_ft"]
         dws_solv = r["solved_ws_ft"] - r["ws_us_ft"]
         add(
             f"| {tag} | {r['sub_hec']:.4f} / {r['weir_sub_eng']:.4f} | "
-            f"{r['q_weir_hec_cfs']:,.0f} | {r['q_weir_eng_cfs']:,.0f} ({qw_err:+.2f}%) | "
-            f"{q_road_manning:,.0f} | "
-            f"{r['q_bridge_hec_cfs']:,.0f} | {r['q_energy_open_cfs']:,.0f} ({qo_err:+.2f}%) | "
-            f"{r['q_energy_full_cfs']:,.0f} ({qf_err:+.2f}%) | "
-            f"{r['deg_needed_fd_ft']:+.4f} | {deg_solv:+.4f} | {dws_solv:+.4f} |"
+            f"{r['q_weir_hec_cfs']:,.0f} | {solv_qw:,.0f} ({qw_err:+.2f}%) | "
+            f"{r['q_bridge_hec_cfs']:,.0f} | {solv_qo:,.0f} ({qo_err:+.2f}%) | "
+            f"{r['deg_ew_from_open_ft']:+.4f} | {r['deg_ew_from_weir_ft']:+.4f} | "
+            f"{r['deg_ew_split_fd_ft']:+.4f} | {deg_solv:+.4f} | {dws_solv:+.4f} |"
         )
-    add("")
-    add(
-        "*Note on `Eng Q_open*`:* Inverting `energy_answer(WS_2, q)` with over-road spans blocked passes `q_open` (rather than `Q_total`) at bounding sections 2 & 3, "
-        "which understates the downstream velocity head `HV_2` by `~0.01–0.13 ft` and therefore inflates `Q_open*` (`+1.27%` at P2 to `+14.81%` at P9). "
-        "In the actual unmodified engine (`energy_full`), `Q_total` is carried in one Manning energy step; Manning friction over the roadway carries only "
-        "`645–14,721 cfs` vs HEC-RAS's weir flow of `2,671–43,787 cfs` (3×–4× smaller), leaving total engine discharge `-1.03%` to `-10.24%` below HEC-RAS "
-        "and forcing the engine's upstream EG **`+0.0079` to `+0.0952 ft` HIGHER** than HEC-RAS."
-    )
     add("")
 
     # ------------------------------------------------------------------
     # Section 3: Conclusion
     # ------------------------------------------------------------------
+    ew_deg = [r["solved_eg_ft"] - r["eg_us_ft"] for r in ew_rows]
+    ew_dws = [r["solved_ws_ft"] - r["ws_us_ft"] for r in ew_rows]
+    ew_max_eg = max(abs(x) for x in ew_deg)
+    ew_max_ws = max(abs(x) for x in ew_dws)
     add("## 3. Conclusion")
     add("")
     add(
-        "The engine/HEC-RAS upstream level difference splits cleanly into two distinct causes by regime:"
+        "Summary by bridge regime:"
     )
     add("")
     add(
-        "1. **Pressure + Weir regime (9 rows: Upper P10–P12, Lower P7–P12) — Weir flow explains ~100% of the error:**"
+        "1. **Pressure + Weir regime (9 rows: Upper P10–P12, Lower P7–P12):**"
     )
     add(
-        "   - The engine's submerged-orifice opening equation (`C_d = 0.8`, `A = min(A_bu, A_bd)`, `H = EG_3 − WS_2`) matches HEC-RAS `Q_bridge` "
-        "within **`-0.36%` to `+0.22%`** (exact `0.00%` on 4 of 9 rows), shifting upstream EG by at most **`±0.0026 ft`**."
+        "   - Submerged-orifice opening flow matches HEC-RAS `Q_bridge` within `-0.36%` to `+0.22%`, and `face_weir_flow` with HEC-RAS's "
+        "effective tailwater submergence blend keeps Upper P10–P11 within `-0.0011 ft` and Lower P7–P12 within `-0.0207` to `+0.0040 ft` in EG."
     )
     add(
-        "   - The engine's roadway weir routine (`face_weir_flow`, per-segment Bradley submergence with `TW = WS_2`) overpredicts HEC-RAS `Q_weir` by "
-        "**`+3.58%` to `+10.20%`**, which lowers the engine's balanced upstream EG by **`-0.021` to `-0.056 ft`** (`-0.0260, -0.0370, -0.0555 ft` FD on "
-        "Upper P10–P12; `-0.0250, -0.0214, -0.0211, -0.0285, -0.0312, -0.0341 ft` FD on Lower P7–P12; exact `solve_upstream` EG deltas `-0.0210` to `-0.0540 ft`)."
+        "2. **Low-Flow Energy + Weir regime (8 rows: Upper P2–P9):**"
     )
     add(
-        "2. **Low-Flow Energy + Weir regime (8 rows: Upper P2–P9) — Missing E+W combination split explains the `+0.008` to `+0.095 ft` high bias:**"
-    )
-    add(
-        "   - Because Upper Reach 63211 has a sloping roadway (`min_weir = 74.0 ft`) below `low_chord_max = 83.0 ft`, HEC-RAS enters Low-Flow Energy + Weir "
-        "while `FourSectionBridge::solve_upstream` stays in `low_a` (full-section Manning energy, `q_weir = 0`) whenever `low_energy <= 83.0 ft`."
-    )
-    add(
-        "   - Treating over-road flow as Manning open-channel conveyance instead of weir flow underpredicts total discharge by **`-1.03%` to `-10.24%`**, "
-        "raising the engine's upstream EG by **`+0.0078` to `+0.0897 ft`** FD (exact `solve_upstream`: **`+0.0079` to `+0.0952 ft`** across P2–P9). "
-        "Even if `weir_flow(EG_3, WS_2)` were coupled on these rows, its `+3.3%` to `+22.1%` overprediction (driven by `WS_2` understating HEC-RAS's "
-        "effective tailwater at high submergence, as shown in `weir_rule_fit.md`) would then pull EG in the opposite direction."
+        f"   - With HEC-RAS combination flow implemented in `FourSectionBridge::solve_upstream`, all 8 rows enter `weir` with "
+        f"`ΔEG_solv` in `{min(ew_deg):+.4f}..{max(ew_deg):+.4f} ft` (`max |ΔEG| = {ew_max_eg:.4f} ft`) and "
+        f"`ΔWS_solv` in `{min(ew_dws):+.4f}..{max(ew_dws):+.4f} ft` (`max |ΔWS| = {ew_max_ws:.4f} ft`)."
     )
     add("")
 

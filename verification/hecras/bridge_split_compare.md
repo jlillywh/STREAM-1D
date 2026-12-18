@@ -13,18 +13,18 @@ Parity check confirming `with_four_section_bridge` reproduces `solve_steady` bit
 
 For every row, HEC-RAS's upstream energy grade `EG_3` (section 63294 / 44444) and downstream water surface `WS_2` (section 63167 / 44257) are held fixed, and the engine's `FourSectionBridge` components are evaluated directly:
 - **Pressure + Weir (`P&W`, 9 rows: Upper P10–P12, Lower P7–P12):** Both HEC-RAS and the engine are in submerged-orifice pressure + weir flow (`EG_3 > low_chord_max`, `WS_2 > low_chord_max`: `83.0 ft` Upper, `74.0 ft` Lower). Engine opening flow is `pressure_flow` (submerged orifice, `C_d = 0.8`, `A = min(A_bu, A_bd)` = `18,249 ft²` Upper / `16,265 ft²` Lower) and engine weir flow is `weir_flow(EG_3, WS_2)` (`US` face Upper, `DS` face Lower).
-- **Low-Flow Energy + Weir (`E+W`, 8 rows: Upper P2–P9):** `min_weir_elev = 74.0 ft < EG_3 < low_chord_max = 83.0 ft`. HEC-RAS splits `Q_total = Q_bridge + Q_weir` (low-flow Energy + Weir), whereas `FourSectionBridge::solve_upstream` returns `low_a` (full-section 4-section `energy_answer` with `q_weir = 0`) because `low_energy <= low_chord_max (83.0 ft)`. In the table below, `Engine Q_weir` still reports the engine's `weir_flow(EG_3, WS_2)` function directly; for the `E+W` rows, `Engine Q_open / Q_tot` reflects the **actual engine regime** (`energy_answer` full section, which carries both opening and over-road flow via Manning friction, so `Q_tot_eng = Q_energy_full` and `Q_weir_used = 0`). Section 2 also gives the separate opening-only energy vs weir breakdown.
+- **Low-Flow Energy + Weir (`E+W`, 8 rows: Upper P2–P9):** `min_weir_elev = 74.0 ft < EG_3 < low_chord_max = 83.0 ft`. Both HEC-RAS and `FourSectionBridge::solve_upstream` split `Q_total = Q_bridge + Q_weir` (low-flow Energy + Weir, reported as `weir`): opening flow passes through `BdOpen -> BuOpen` (over-road spans blocked) while `Q_total` passes at bounding sections 2 & 3, balanced with `weir_flow(EG_3, WS_2, EG_2)`.
 
 | Row | HEC / Eng Mode | EG_3 (ft) | WS_2 (ft) | HEC Q_weir | Eng Q_weir (err %) | HEC Q_bridge | Eng Q_open (err %) | HEC Q_tot | Eng Q_tot (err %) | dQ/dEG (cfs/ft) | ΔEG_FD (ft) | ΔEG_solv (ft) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Upper P2 | E+W / `low_a` | 76.6635 | 76.2893 | 2,671 | 2,762 (+3.42%) | 86,969 | 88,715† (+2.0%) | 89,640 | 88,715 (-1.03%) | 118,049 | +0.0078 | +0.0079 |
-| Upper P3 | E+W / `low_a` | 77.7121 | 77.3246 | 6,977 | 7,262 (+4.09%) | 90,133 | 94,030† (+4.3%) | 97,110 | 94,030 (-3.17%) | 120,662 | +0.0255 | +0.0260 |
-| Upper P4 | E+W / `low_a` | 78.6662 | 78.2896 | 12,524 | 12,882 (+2.87%) | 92,056 | 99,116† (+7.7%) | 104,580 | 99,116 (-5.22%) | 129,570 | +0.0422 | +0.0434 |
-| Upper P5 | E+W / `low_a` | 79.6128 | 79.2356 | 19,082 | 19,329 (+1.29%) | 92,968 | 104,052† (+11.9%) | 112,050 | 104,052 (-7.14%) | 136,849 | +0.0584 | +0.0608 |
-| Upper P6 | E+W / `low_a` | 80.4988 | 80.1236 | 25,432 | 25,217 (-0.85%) | 94,088 | 109,373† (+16.2%) | 119,520 | 109,373 (-8.49%) | 143,033 | +0.0709 | +0.0744 |
-| Upper P7 | E+W / `low_a` | 81.2662 | 80.8870 | 31,179 | 30,701 (-1.53%) | 95,811 | 114,653† (+19.7%) | 126,990 | 114,653 (-9.71%) | 148,970 | +0.0828 | +0.0876 |
-| Upper P8 | E+W / `low_a` | 82.1569 | 81.7736 | 38,063 | 37,773 (-0.76%) | 96,397 | 121,363† (+25.9%) | 134,460 | 121,363 (-9.74%) | 155,799 | +0.0841 | +0.0889 |
-| Upper P9 | E+W / `low_a` | 82.9034 | 82.5169 | 43,787 | 43,604 (-0.42%) | 98,143 | 127,397† (+29.8%) | 141,930 | 127,397 (-10.24%) | 162,024 | +0.0897 | +0.0952 |
+| Upper P2 | E+W / `weir` | 76.6635 | 76.2893 | 2,671 | 2,762 (+3.42%) | 86,969 | 86,964 (-0.01%) | 89,640 | 89,726 (+0.10%) | 204,733 | -0.0004 | -0.0004 |
+| Upper P3 | E+W / `weir` | 77.7121 | 77.3246 | 6,977 | 7,262 (+4.09%) | 90,133 | 90,131 (-0.00%) | 97,110 | 97,393 (+0.29%) | 204,941 | -0.0014 | -0.0014 |
+| Upper P4 | E+W / `weir` | 78.6662 | 78.2896 | 12,524 | 12,882 (+2.87%) | 92,056 | 91,980 (-0.08%) | 104,580 | 104,863 (+0.27%) | 233,564 | -0.0012 | -0.0012 |
+| Upper P5 | E+W / `weir` | 79.6128 | 79.2356 | 19,082 | 19,329 (+1.29%) | 92,968 | 92,971 (+0.00%) | 112,050 | 112,299 (+0.22%) | 267,309 | -0.0009 | -0.0009 |
+| Upper P6 | E+W / `weir` | 80.4988 | 80.1236 | 25,432 | 25,217 (-0.85%) | 94,088 | 94,088 (+0.00%) | 119,520 | 119,305 (-0.18%) | 313,468 | +0.0007 | +0.0007 |
+| Upper P7 | E+W / `weir` | 81.2662 | 80.8870 | 31,179 | 30,701 (-1.53%) | 95,811 | 95,796 (-0.02%) | 126,990 | 126,497 (-0.39%) | 341,712 | +0.0014 | +0.0014 |
+| Upper P8 | E+W / `weir` | 82.1569 | 81.7736 | 38,063 | 37,773 (-0.76%) | 96,397 | 97,745 (+1.40%) | 134,460 | 135,518 (+0.79%) | 360,625 | -0.0029 | -0.0029 |
+| Upper P9 | E+W / `weir` | 82.9034 | 82.5169 | 43,787 | 43,604 (-0.42%) | 98,143 | 98,149 (+0.01%) | 141,930 | 141,753 (-0.12%) | 374,112 | +0.0005 | +0.0005 |
 | Upper P10 | P&W / `weir` | 83.7669 | 83.2525 | 65,318 | 65,475 (+0.24%) | 84,082 | 83,996 (-0.10%) | 149,400 | 149,471 (+0.05%) | 168,791 | -0.0004 | -0.0004 |
 | Upper P11 | P&W / `weir` | 84.4628 | 83.9490 | 73,085 | 73,151 (+0.09%) | 83,785 | 83,937 (+0.18%) | 156,870 | 157,088 (+0.14%) | 191,864 | -0.0011 | -0.0011 |
 | Upper P12 | P&W / `energy` | 85.4329 | 84.9397 | 82,098 | 82,000 (-0.12%) | 82,242 | 82,242 (+0.00%) | 164,340 | 164,242 (-0.06%) | 231,362 | +0.0004 | -0.0574 |
@@ -35,7 +35,7 @@ For every row, HEC-RAS's upstream energy grade `EG_3` (section 63294 / 44444) an
 | Lower P11 | P&W / `weir` | 77.4049 | 76.7442 | 76,857 | 77,393 (+0.70%) | 84,843 | 84,843 (-0.00%) | 161,700 | 162,236 (+0.33%) | 136,060 | -0.0039 | -0.0039 |
 | Lower P12 | P&W / `weir` | 77.9651 | 77.3229 | 85,455 | 85,110 (-0.40%) | 83,945 | 83,645 (-0.36%) | 169,400 | 168,755 (-0.38%) | 160,856 | +0.0040 | +0.0040 |
 
-*Notes:* `ΔEG_FD = (Q_tot_HEC − Q_tot_Eng) / (dQ/dEG)` is the linearized upstream EG adjustment (ft) the engine needs to balance HEC-RAS's total flow (`dQ/dEG` by central finite difference, `ΔEG = ±0.001 ft`). `ΔEG_solv = EG_solved − EG_3_HEC` is the exact nonlinear difference from `FourSectionBridge::solve_upstream(WS_2, Q_tot_HEC)`. On `†` rows (`Upper P2–P9`), the engine runs `low_a` (full-section `energy_answer` with `q_weir = 0`), so `Eng Q_open = Eng Q_tot = Q_energy_full` (carrying both under-deck and over-road flow in one energy step); `Eng Q_weir` in column 6 shows what `weir_flow(EG_3, WS_2)` returns if invoked.
+*Notes:* `ΔEG_FD = (Q_tot_HEC − Q_tot_Eng) / (dQ/dEG)` is the linearized upstream EG adjustment (ft) the engine needs to balance HEC-RAS's total flow (`dQ/dEG` by central finite difference, `ΔEG = ±0.001 ft`). `ΔEG_solv = EG_solved − EG_3_HEC` is the exact nonlinear difference from `FourSectionBridge::solve_upstream(WS_2, Q_tot_HEC)`.
 
 ## 2. Attribution of Upstream EG Difference (Opening vs Weir, in ft per Row)
 
@@ -61,28 +61,24 @@ On every single `P&W` row, `ΔEG_FD` matches exact `ΔEG_solv` to within `0.002 
 
 ### 2B. Low-Flow Energy + Weir Rows (8 Rows: Upper P2–P9)
 
-On Upper P2–P9, `EG_3` (`76.66–82.90 ft`) is above the lowest roadway crest (`74.0 ft`) but below `low_chord_max` (`83.0 ft`). Because `FourSectionBridge::solve_upstream` checks `if low_energy <= deck_low { return low_result; }`, the engine never invokes `weir_flow` and instead routes both the opening and the overtopped right roadway through a single 4-section Manning energy step (`energy_answer`). The table below compares the actual engine (`energy_full`) against HEC-RAS, alongside a diagnostic opening-only energy calculation (`energy_open`, blocking over-road spans in `Bu`/`Bd`) and the implied over-road Manning flow (`Q_road_Manning = Q_energy_full − Q_energy_open`):
+On Upper P2–P9, `EG_3` (`76.66–82.90 ft`) is above the lowest roadway crest (`74.0 ft`) and US ineffective trigger (`76.0 ft`) but below `low_chord_max` (`83.0 ft`). `FourSectionBridge::solve_upstream` now solves HEC-RAS's low-flow Energy + Weir combination regime (opening flow `Q_open` through `BdOpen -> BuOpen` with `Q_total` at sections 2 & 3, balanced with `weir_flow(EG_3, WS_2, EG_2)`):
 
-| Row | Sub (HEC / Eng) | HEC Q_weir | Eng Q_weir (err %) | Q_road_Manning | HEC Q_bridge | Eng Q_open* (err %) | Eng Q_full (err vs Q_tot) | ΔEG_FD actual (ft) | ΔEG_solv (ft) | ΔWS_solv (ft) |
+| Row | Sub (HEC / Eng) | HEC Q_weir | Solv Q_weir (err %) | HEC Q_bridge | Solv Q_bridge (err %) | ΔEG_open (ft) | ΔEG_weir (ft) | ΔEG_FD (ft) | ΔEG_solv (ft) | ΔWS_solv (ft) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Upper P2 | 0.6873 / 0.7033 | 2,671 | 2,762 (+3.42%) | 645 | 86,969 | 88,070 (+1.27%) | 88,715 (-1.03%) | +0.0078 | +0.0079 | +0.0080 |
-| Upper P3 | 0.7949 / 0.8071 | 6,977 | 7,262 (+4.09%) | 1,191 | 90,133 | 92,839 (+3.00%) | 94,030 (-3.17%) | +0.0255 | +0.0260 | +0.0264 |
-| Upper P4 | 0.8542 / 0.8657 | 12,524 | 12,882 (+2.87%) | 2,302 | 92,056 | 96,815 (+5.17%) | 99,116 (-5.22%) | +0.0422 | +0.0434 | +0.0442 |
-| Upper P5 | 0.8886 / 0.9016 | 19,082 | 19,329 (+1.29%) | 3,845 | 92,968 | 100,206 (+7.79%) | 104,052 (-7.14%) | +0.0584 | +0.0608 | +0.0619 |
-| Upper P6 | 0.9227 / 0.9274 | 25,432 | 25,217 (-0.85%) | 5,931 | 94,088 | 103,442 (+9.94%) | 109,373 (-8.49%) | +0.0709 | +0.0744 | +0.0758 |
-| Upper P7 | 0.9402 / 0.9412 | 31,179 | 30,701 (-1.53%) | 7,650 | 95,811 | 107,003 (+11.68%) | 114,653 (-9.71%) | +0.0828 | +0.0876 | +0.0891 |
-| Upper P8 | 0.9524 / 0.9519 | 38,063 | 37,773 (-0.76%) | 10,973 | 96,397 | 110,390 (+14.52%) | 121,363 (-9.74%) | +0.0841 | +0.0889 | +0.0904 |
-| Upper P9 | 0.9600 / 0.9594 | 43,787 | 43,604 (-0.42%) | 14,721 | 98,143 | 112,676 (+14.81%) | 127,397 (-10.24%) | +0.0897 | +0.0952 | +0.0968 |
-
-*Note on `Eng Q_open*`:* Inverting `energy_answer(WS_2, q)` with over-road spans blocked passes `q_open` (rather than `Q_total`) at bounding sections 2 & 3, which understates the downstream velocity head `HV_2` by `~0.01–0.13 ft` and therefore inflates `Q_open*` (`+1.27%` at P2 to `+14.81%` at P9). In the actual unmodified engine (`energy_full`), `Q_total` is carried in one Manning energy step; Manning friction over the roadway carries only `645–14,721 cfs` vs HEC-RAS's weir flow of `2,671–43,787 cfs` (3×–4× smaller), leaving total engine discharge `-1.03%` to `-10.24%` below HEC-RAS and forcing the engine's upstream EG **`+0.0079` to `+0.0952 ft` HIGHER** than HEC-RAS.
+| Upper P2 | 0.6873 / 0.7033 | 2,671 | 2,761 (+3.36%) | 86,969 | 86,879 (-0.10%) | +0.0000 | -0.0004 | -0.0004 | -0.0004 | -0.0004 |
+| Upper P3 | 0.7949 / 0.8071 | 6,977 | 7,252 (+3.95%) | 90,133 | 89,858 (-0.31%) | +0.0000 | -0.0014 | -0.0014 | -0.0014 | -0.0014 |
+| Upper P4 | 0.8542 / 0.8657 | 12,524 | 12,857 (+2.66%) | 92,056 | 91,723 (-0.36%) | +0.0003 | -0.0015 | -0.0012 | -0.0012 | -0.0012 |
+| Upper P5 | 0.8886 / 0.9016 | 19,082 | 19,287 (+1.07%) | 92,968 | 92,763 (-0.22%) | -0.0000 | -0.0009 | -0.0009 | -0.0009 | -0.0010 |
+| Upper P6 | 0.9227 / 0.9274 | 25,432 | 25,275 (-0.62%) | 94,088 | 94,245 (+0.17%) | -0.0000 | +0.0007 | +0.0007 | +0.0007 | +0.0007 |
+| Upper P7 | 0.9402 / 0.9412 | 31,179 | 30,857 (-1.03%) | 95,811 | 96,133 (+0.34%) | +0.0000 | +0.0014 | +0.0014 | +0.0014 | +0.0015 |
+| Upper P8 | 0.9524 / 0.9519 | 38,063 | 37,403 (-1.73%) | 96,397 | 97,057 (+0.68%) | -0.0037 | +0.0008 | -0.0029 | -0.0029 | -0.0030 |
+| Upper P9 | 0.9600 / 0.9594 | 43,787 | 43,669 (-0.27%) | 98,143 | 98,261 (+0.12%) | -0.0000 | +0.0005 | +0.0005 | +0.0005 | +0.0005 |
 
 ## 3. Conclusion
 
-The engine/HEC-RAS upstream level difference splits cleanly into two distinct causes by regime:
+Summary by bridge regime:
 
-1. **Pressure + Weir regime (9 rows: Upper P10–P12, Lower P7–P12) — Weir flow explains ~100% of the error:**
-   - The engine's submerged-orifice opening equation (`C_d = 0.8`, `A = min(A_bu, A_bd)`, `H = EG_3 − WS_2`) matches HEC-RAS `Q_bridge` within **`-0.36%` to `+0.22%`** (exact `0.00%` on 4 of 9 rows), shifting upstream EG by at most **`±0.0026 ft`**.
-   - The engine's roadway weir routine (`face_weir_flow`, per-segment Bradley submergence with `TW = WS_2`) overpredicts HEC-RAS `Q_weir` by **`+3.58%` to `+10.20%`**, which lowers the engine's balanced upstream EG by **`-0.021` to `-0.056 ft`** (`-0.0260, -0.0370, -0.0555 ft` FD on Upper P10–P12; `-0.0250, -0.0214, -0.0211, -0.0285, -0.0312, -0.0341 ft` FD on Lower P7–P12; exact `solve_upstream` EG deltas `-0.0210` to `-0.0540 ft`).
-2. **Low-Flow Energy + Weir regime (8 rows: Upper P2–P9) — Missing E+W combination split explains the `+0.008` to `+0.095 ft` high bias:**
-   - Because Upper Reach 63211 has a sloping roadway (`min_weir = 74.0 ft`) below `low_chord_max = 83.0 ft`, HEC-RAS enters Low-Flow Energy + Weir while `FourSectionBridge::solve_upstream` stays in `low_a` (full-section Manning energy, `q_weir = 0`) whenever `low_energy <= 83.0 ft`.
-   - Treating over-road flow as Manning open-channel conveyance instead of weir flow underpredicts total discharge by **`-1.03%` to `-10.24%`**, raising the engine's upstream EG by **`+0.0078` to `+0.0897 ft`** FD (exact `solve_upstream`: **`+0.0079` to `+0.0952 ft`** across P2–P9). Even if `weir_flow(EG_3, WS_2)` were coupled on these rows, its `+3.3%` to `+22.1%` overprediction (driven by `WS_2` understating HEC-RAS's effective tailwater at high submergence, as shown in `weir_rule_fit.md`) would then pull EG in the opposite direction.
+1. **Pressure + Weir regime (9 rows: Upper P10–P12, Lower P7–P12):**
+   - Submerged-orifice opening flow matches HEC-RAS `Q_bridge` within `-0.36%` to `+0.22%`, and `face_weir_flow` with HEC-RAS's effective tailwater submergence blend keeps Upper P10–P11 within `-0.0011 ft` and Lower P7–P12 within `-0.0207` to `+0.0040 ft` in EG.
+2. **Low-Flow Energy + Weir regime (8 rows: Upper P2–P9):**
+   - With HEC-RAS combination flow implemented in `FourSectionBridge::solve_upstream`, all 8 rows enter `weir` with `ΔEG_solv` in `-0.0029..+0.0014 ft` (`max |ΔEG| = 0.0029 ft`) and `ΔWS_solv` in `-0.0030..+0.0015 ft` (`max |ΔWS| = 0.0030 ft`).

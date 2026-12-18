@@ -103,21 +103,25 @@ struct RowOutput {
     deg_ew_from_weir_ft: f64,
 }
 
-/// Invert `energy_grade(Section::Two, ws_fn(q), q) == target_eg` for `q >= 0`.
+/// Invert `energy_grade(Section::Two, ws_fn(q), q_bound) == target_eg` for `q >= 0`.
+/// When `opening_only` is true, `q_total_cms` is used at bounding sections 2 & 3 while `q`
+/// flows through the bridge opening (`BdOpen` -> `BuOpen`), matching HEC-RAS E+W.
 fn solve_q_for_energy_fn(
     bridge: &FourSectionBridge<'_>,
     tw_m: f64,
     target_eg_m: f64,
+    q_total_cms: f64,
     q_guess_cms: f64,
     opening_only: bool,
 ) -> f64 {
     let eg_of = |q: f64| {
-        let w = if opening_only {
-            bridge.diagnostic_energy_answer_opening_only(tw_m, q)
+        if opening_only {
+            let w = bridge.diagnostic_energy_opening_answer(tw_m, q_total_cms, q);
+            bridge.diagnostic_energy_grade_upstream(w, q_total_cms)
         } else {
-            bridge.diagnostic_energy_answer(tw_m, q)
-        };
-        bridge.diagnostic_energy_grade_upstream(w, q)
+            let w = bridge.diagnostic_energy_answer(tw_m, q);
+            bridge.diagnostic_energy_grade_upstream(w, q)
+        }
     };
     if target_eg_m <= tw_m {
         return 0.0;
@@ -218,14 +222,21 @@ fn main() {
 
             // 3. Engine low-flow energy (only needed on low-flow E+W rows where EG <= low_chord_max)
             let (q_efull_cms, dq_efull_deg, q_eopen_cms, dq_eopen_deg) = if eg_m <= lc_bu_m {
-                let q_ef = solve_q_for_energy_fn(bridge, tw_m, eg_m, q_tot_cms, false);
-                let q_ef_p = solve_q_for_energy_fn(bridge, tw_m, eg_m + deg_m, q_ef, false);
-                let q_ef_m = solve_q_for_energy_fn(bridge, tw_m, eg_m - deg_m, q_ef, false);
+                let q_ef = solve_q_for_energy_fn(bridge, tw_m, eg_m, q_tot_cms, q_tot_cms, false);
+                let q_ef_p = solve_q_for_energy_fn(bridge, tw_m, eg_m + deg_m, q_tot_cms, q_ef, false);
+                let q_ef_m = solve_q_for_energy_fn(bridge, tw_m, eg_m - deg_m, q_tot_cms, q_ef, false);
                 let dq_ef = (q_ef_p - q_ef_m) / CFS_TO_CMS / (2.0 * deg_ft);
 
-                let q_eo = solve_q_for_energy_fn(bridge, tw_m, eg_m, row.q_bridge_cfs * CFS_TO_CMS, true);
-                let q_eo_p = solve_q_for_energy_fn(bridge, tw_m, eg_m + deg_m, q_eo, true);
-                let q_eo_m = solve_q_for_energy_fn(bridge, tw_m, eg_m - deg_m, q_eo, true);
+                let q_eo = solve_q_for_energy_fn(
+                    bridge,
+                    tw_m,
+                    eg_m,
+                    q_tot_cms,
+                    row.q_bridge_cfs * CFS_TO_CMS,
+                    true,
+                );
+                let q_eo_p = solve_q_for_energy_fn(bridge, tw_m, eg_m + deg_m, q_tot_cms, q_eo, true);
+                let q_eo_m = solve_q_for_energy_fn(bridge, tw_m, eg_m - deg_m, q_tot_cms, q_eo, true);
                 let dq_eo = (q_eo_p - q_eo_m) / CFS_TO_CMS / (2.0 * deg_ft);
                 (q_ef, dq_ef, q_eo, dq_eo)
             } else {
@@ -249,8 +260,7 @@ fn main() {
 
             // Choose the regime-matched engine model:
             // - For P&W (EG > low_chord_max): pressure_flow + weir_flow
-            // - For E+W (EG <= low_chord_max): unmodified engine stays in low_a (energy_answer full,
-            //   q_weir = 0); we ALSO compute the split E+W (energy_open + weir_flow) below.
+            // - For E+W (EG <= low_chord_max): low-flow opening-only energy + weir_flow
             let (model_used, q_open_used, q_weir_used, dq_tot_deg) = if eg_m > lc_bu_m {
                 (
                     format!("pressure({}) + weir", press_mode),
@@ -260,10 +270,10 @@ fn main() {
                 )
             } else {
                 (
-                    "energy_full (no weir split)".to_string(),
-                    q_efull_cfs,
-                    0.0,
-                    dq_efull_deg,
+                    "low_energy(opening) + weir".to_string(),
+                    q_eopen_cfs,
+                    q_weir_cfs,
+                    dq_eopen_deg + dq_weir_deg,
                 )
             };
             let q_tot_used = q_open_used + q_weir_used;
