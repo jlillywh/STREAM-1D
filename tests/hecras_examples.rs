@@ -164,3 +164,82 @@ fn hecras_butte_creek_bridge() {
     let levels: Vec<f64> = (0..20).map(|i| solve(300.0 + 10.0 * i as f64, 80.5).wsel[0]).collect();
     assert!(levels.windows(2).all(|w| w[1] >= w[0]), "{levels:?}");
 }
+
+#[derive(serde::Deserialize)]
+struct MomentumJunctionCase {
+    name: String,
+    flow_rate: f64,
+    tributary_flow_rate: f64,
+    junction_upper_length: f64,
+    junction_tributary_length: f64,
+    junction_main_angle: f64,
+    junction_tributary_angle: f64,
+    hecras_wsel: Vec<f64>,
+    hecras_tributary_wsel: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct MomentumJunctionFixture {
+    n_upper_sections: usize,
+    base_junction_upper_length: f64,
+    base_payload: SteadyInputs,
+    cases: Vec<MomentumJunctionCase>,
+}
+
+/// Example 10 (p02, momentum method with weight and friction) across 20 HEC-RAS 7.0.2 runs
+/// spanning tributary angles 0 to 80 deg, 400 ft lengths, flows mostly from either branch, and two
+/// runs (revQ, revQb) without a subcritical momentum balance, where HEC-RAS falls back to the energy method.
+#[test]
+fn hecras_junction_momentum_suite() {
+    let json = include_str!("../verification/fixtures/hecras_junction_momentum.json");
+    let fixture: MomentumJunctionFixture = serde_json::from_str(json).expect("fixture");
+    let n_up = fixture.n_upper_sections;
+
+    for case in &fixture.cases {
+        let mut inputs = fixture.base_payload.clone();
+        inputs.flow_rate = case.flow_rate;
+        inputs.tributary_flow_rate = Some(case.tributary_flow_rate);
+        inputs.junction_tributary_length = Some(case.junction_tributary_length);
+        inputs.junction_main_angle = Some(case.junction_main_angle);
+        inputs.junction_tributary_angle = Some(case.junction_tributary_angle);
+
+        let shift = case.junction_upper_length - fixture.base_junction_upper_length;
+        if shift.abs() > 1e-9 {
+            for xs in &mut inputs.cross_sections[..n_up] {
+                xs.station += shift;
+            }
+            if let Some(rl) = inputs.reach_lengths_left.as_mut() {
+                rl[n_up - 1] = case.junction_upper_length;
+            }
+            if let Some(rr) = inputs.reach_lengths_right.as_mut() {
+                rr[n_up - 1] = case.junction_upper_length;
+            }
+        }
+
+        let result = solve_steady(&inputs);
+        let trib = result.tributary_wsel.as_ref().expect("tributary_wsel");
+        assert_eq!(result.wsel.len(), case.hecras_wsel.len(), "{}", case.name);
+        assert_eq!(trib.len(), case.hecras_tributary_wsel.len(), "{}", case.name);
+
+        let diffs: Vec<f64> = result
+            .wsel
+            .iter()
+            .chain(trib.iter())
+            .zip(case.hecras_wsel.iter().chain(case.hecras_tributary_wsel.iter()))
+            .map(|(got, exp)| (got - exp).abs())
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let max = diffs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{:<6} mean {:.4} ft, max {:.4} ft (up mouth {:+.4}, trib mouth {:+.4})",
+            case.name,
+            mean,
+            max,
+            result.wsel[n_up - 1] - case.hecras_wsel[n_up - 1],
+            trib[trib.len() - 1] - case.hecras_tributary_wsel[trib.len() - 1],
+        );
+        for (i, &d) in diffs.iter().enumerate() {
+            assert!(d <= 0.03, "{} section {}: diff {:.4} ft exceeds 0.03 ft", case.name, i, d);
+        }
+    }
+}

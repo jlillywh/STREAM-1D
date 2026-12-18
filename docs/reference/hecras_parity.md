@@ -73,7 +73,8 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 10, stream junction, momentum method | within 0.015 ft |
 | Example 10 with the tributary at 0 to 80 degrees, equal flows, and 400 ft lengths, momentum method (9 runs of HEC-RAS 7.0.2) | within 0.03 ft |
-| Example 10 with most of the flow from the tributary, momentum method (2 runs) | open: up to 0.65 ft at the mouth of the tributary, where HEC-RAS seems to use critical depth |
+| Example 10 with other flow splits, tributary 34% to 73% of the flow, momentum method (9 runs) | within 0.015 ft |
+| Example 10 with a very fast tributary (about 15 ft/s), where momentum has no subcritical balance (2 runs) | within 0.01 ft; both programs change to the energy method, which puts the tributary mouth at critical depth. Read such results with care |
 | Example 12, dam with 15 radial gates and an ogee spillway, seven flows | within 0.03 ft; gate flow within 1.2% |
 | Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
 | Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |

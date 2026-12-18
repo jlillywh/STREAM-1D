@@ -250,11 +250,14 @@ fn momentum_levels_with_options(
 
     // HEC-RAS 7.0.2 drops W_x if adding weight would make any branch drop below downstream energy
     // (EG_i < EG_3; verified at theta = 30, 35, 40 deg vs retained at 42 deg in w_ang42), and
-    // clamps any branch still below EG_3 to EG_i = EG_3 (verified at theta = 0, 15 deg).
+    // clamps any branch still below EG_3 to EG_i = EG_3 (verified at theta = 0, 15 deg). If no
+    // subcritical root exists above critical depth with weight included (revQ, revQb), return None
+    // so the caller falls back to the energy method rather than silently dropping W_x.
     let common = if add_weight {
         match solve_common(true) {
             Some(w) if above.iter().all(|(node, ..)| node.energy(w) >= down_eg) => Some(w),
-            w_with => solve_common(false).or(w_with),
+            Some(w) => solve_common(false).or(Some(w)),
+            None => None,
         }
     } else {
         solve_common(false)
@@ -335,7 +338,7 @@ fn solve_river(
     let level = down.wsel[junction_below];
     let below_flow = own_flow(inputs, junction) + joining + from_above;
 
-    let (method, main_angle) = (here[0].1.junction_method, here[0].1.main_angle);
+    let (mut method, main_angle) = (here[0].1.junction_method, here[0].1.main_angle);
     let mut warnings = Vec::new();
     let mut upper_level = level;
     let mut trib_levels = vec![level; here.len()];
@@ -364,9 +367,14 @@ fn solve_river(
                     upper_level = levels[here.len()] / scale;
                 }
             }
-            None => warnings.push(format!(
-                "Momentum could not be balanced at the junction at station {at:.2}; the water level below it was used above it."
-            )),
+            None => {
+                // HEC-RAS 7.0.2 falls back to the energy method when the momentum equation has no
+                // subcritical balance above critical depth (verified on chk_revQ and chk_revQb).
+                method = ENERGY;
+                warnings.push(format!(
+                    "Momentum could not be balanced at the junction at station {at:.2}; the energy method was used."
+                ));
+            }
         }
     }
 
@@ -1076,6 +1084,24 @@ mod tests {
             assert!(
                 (got_ff - obs_ff).abs() < 4.0,
                 "{name}: got F_f={got_ff:.2} ft^3 vs HEC-RAS {obs_ff:.2} ft^3"
+            );
+        }
+
+        // 6. Tributary-dominated runs (chk_revQ, chk_revQb): with weight enabled, the momentum
+        //    equation has no subcritical root above critical depth, so momentum_levels returns
+        //    None rather than dropping W_x, and solve_steady_junction falls back to energy.
+        for (name, qu, qt, lu, lt, ang) in [
+            ("revQ", 1100.0, 3000.0, 300.0, 200.0, 50.0),
+            ("revQb", 1500.0, 2600.0, 80.0, 70.0, 30.0),
+        ] {
+            let below = make_node(xs_dn_base.clone(), qu + qt);
+            let above = vec![
+                (make_node(xs_tr_base.clone(), qt), ang, lt * FT_TO_M),
+                (make_node(xs_up_base.clone(), qu), 0.0, lu * FT_TO_M),
+            ];
+            assert!(
+                momentum_levels_with_options(&below, ws_dn_m, &above, true, true).is_none(),
+                "{name}: expected no subcritical momentum root with weight enabled"
             );
         }
     }

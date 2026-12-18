@@ -313,3 +313,62 @@ Using the current engine's Lower Reach solution (`WS_dn = 75.0419 ft` at RM `10.
 | 19-XS Max \|Diff\| | `0.0286 ft` | **`0.0083 ft`** | **-71% error** |
 
 At RM `10.212` (upstream end of Upper Reach) the error drops from `+0.0182 ft` to `+0.0025 ft`, and at RM `0.094` (upstream end of Spruce Creek) from `+0.0224 ft` to `+0.0060 ft`. The `stream_junction_momentum` test tolerance in `verification/fixtures/hecras_examples.json` could subsequently be tightened from `max_mean: 0.03, max_difference: 0.04` to `~0.01 / 0.015` (matching `stream_junction_energy`).
+
+---
+
+## 7. Permanent 11-Run Suite & Tributary-Dominated Fallback (`chk_revQ`, `chk_revQb`)
+
+### 7.1 Permanent Fixture & Verification Script
+
+Because the earlier temporary sensitivity folders no longer hold `.p02.hdf` outputs, 11 controlled HEC-RAS 7.0.2 runs of Example 10 `p02` (momentum with weight and friction enabled: `chk_base`, `chk_ang00`, `chk_ang15`, `chk_ang30`, `chk_ang40`, `chk_ang60`, `chk_ang80`, `chk_long`, `chk_eqQ`, `chk_revQ`, `chk_revQb`) were captured into [hecras_junction_momentum.json](file:///home/jason/stream1d/verification/fixtures/hecras_junction_momentum.json) by [build_junction_momentum_fixture.py](file:///home/jason/stream1d/verification/hecras/build_junction_momentum_fixture.py). The coupled Rust suite `hecras_junction_momentum_suite` in [hecras_examples.rs](file:///home/jason/stream1d/tests/hecras_examples.rs) checks all 19 sections of every case against HEC-RAS 7.0.2.
+
+### 7.2 Investigation of `chk_revQ` and `chk_revQb`
+
+In the two tributary-dominated runs (`chk_revQ`: Upper `1100 cfs`, Spruce `3000 cfs`, lengths `300/200 ft`, `50 deg`; `chk_revQb`: Upper `1500 cfs`, Spruce `2600 cfs`, lengths `80/70 ft`, `30 deg`), the previous solver disagreed by up to `0.64 ft`:
+
+| Case | Mouth | HEC-RAS 7.0.2 WS | HEC-RAS Crit WS | HEC-RAS EG | Previous Engine (isolated) | Previous Engine (coupled) |
+|---|---|---:|---:|---:|---:|---:|
+| `chk_revQ` | Upper `10.106` | `76.0057` | `68.2221` | `76.1167` | `76.0607` (`+0.0550`) | `76.0647` (`+0.0590`) |
+| `chk_revQ` | Spruce `0.013` | `75.4201` | `75.4201` | `79.3161` | `76.0607` (`+0.6406`) | `76.0647` (`+0.6445`) |
+| `chk_revQb` | Upper `10.106` | `75.7750` | `69.0604` | `75.9924` | `75.6534` (`-0.1216`) | `75.6568` (`-0.1181`) |
+| `chk_revQb` | Spruce `0.013` | `74.6376` | `74.6376` | `78.2503` | `75.0237` (`+0.3861`) | `75.0286` (`+0.3910`) |
+
+Key findings from the HDF datasets, `.O02` binary warning flags, and pure-Python hand calculations (`build_junction_momentum_fixture.py --hand`):
+
+1. **Tributary-at-critical momentum balance hypothesis falsified:** Fixing Spruce `0.013` at `Crit W.S.` and solving the momentum equation for Upper `10.106` misses HEC-RAS by `-0.836 ft` (`W=1, F=1`) or `+0.079 ft` (`W=0, F=1`) in `chk_revQ`, and by `-1.145 ft` (`W=1, F=1`) or `-0.741 ft` (`W=0, F=1`) in `chk_revQb`.
+2. **Actual HEC-RAS 7.0.2 behavior (energy-method fallback):** In both `chk_revQ` and `chk_revQb`, HEC-RAS falls back from the momentum method to the **standard-step energy method** across the junction:
+   - Pure hand standard-step energy from `Lower 10.091` (`WS = 75.0378 ft`, `EG = 75.8771 ft`, contraction `C_c = 0.1`, average conveyance) reproduces all 4 junction mouth levels to **`0.0000-0.0001 ft`**:
+     - `chk_revQ`: Upper `76.0057` vs RAS `76.0057` (`-0.0000 ft`); Spruce cannot balance (`cEG = 79.3161 > EG_dn = 75.8771`) and defaults to critical depth `75.4201` (`-0.0000 ft`).
+     - `chk_revQb`: Upper `75.7749` vs RAS `75.7750` (`-0.0001 ft`); Spruce cannot balance (`cEG = 78.2503 > EG_dn = 75.8771`) and defaults to critical depth `74.6376` (`+0.0000 ft`).
+   - Binary warning bitmasks in `JUNCTION.O02` confirm this directly:
+     - `chk_revQ` and `chk_revQb` (and none of the other 9 runs) set warning bit `w6[26]` on **both** `Upper 10.106` and `Spruce 0.013` (junction momentum-to-energy fallback).
+     - `Spruce 0.013` also sets `w5=[4, 16], w6=[14]`, identical to `CRITCREK.O01` RS 11/9/8/6 where standard-step energy defaults to critical depth.
+     - By contrast, `chk_ang00` (where momentum succeeds after dropping weight and clamps Spruce to `EG_3`) sets only `w6[18]` on `Spruce 0.013`.
+3. **Trigger rule and solver fix in [junction.rs](file:///home/jason/stream1d/src/solvers/junction.rs):**
+   - Evaluating the momentum residual `SF_u + SF_t*cos(theta) + W_x - F_f - SF_d` at `start = max(crit_u, crit_t)` with `W=1, F=1` cleanly separates the two groups:
+     - All 9 good runs: `excess(start, W=1, F=1)` is between `-1926.5` and `-1362.2 ft^3` (`< 0`, so a subcritical momentum root exists).
+     - `chk_revQ`: `excess(start, W=1, F=1) = +106.85 ft^3 > 0` (raw root `75.272 < 75.420 = crit_t`).
+     - `chk_revQb`: `excess(start, W=1, F=1) = +3.04 ft^3 > 0` (`+0.71 ft^3` at engine coupled `WS_dn = 75.0419`; raw root `74.632 < 74.638 = crit_t`).
+   - Previously, `momentum_levels_with_options` caught `solve_common(true) == None` in the energy-gain guardrail branch and silently dropped `W_x` (finding spurious `W=0` roots at `76.0607` and `75.0237`), and `solve_river` fell back to equal water level instead of `ENERGY` when `momentum_levels` returned `None`.
+   - Changing `momentum_levels_with_options` to return `None` when `solve_common(true)` has no subcritical root (dropping `W_x` only when `Some(w)` violates `EG_i >= EG_3`), and falling back to `ENERGY` in `solve_river` when `momentum_levels` returns `None`, resolves both `chk_revQ` and `chk_revQb` while leaving all 9 other runs bit-for-bit unchanged.
+   - Note on boundary sensitivity: because `chk_revQb` sits only `+3.04 ft^3` (`0.006 ft`) past the critical-depth momentum root and also defaults to critical depth under the energy method, two additional HEC-RAS runs would confirm the exact trigger boundary if ever needed: (a) `Q_u = 1500, Q_t = 2600, L = 80/70, theta = 45 or 60 deg` (where `excess(start, W=1, F=1) < 0` so momentum has a subcritical root, while energy still hits critical depth), and (b) `chk_revQ` with `Add Weight = False` (where `excess(start, W=0, F=1) = -259 < 0`).
+
+### 7.3 Before / After Across All 11 Coupled Runs (19 Sections Each)
+
+| Case | Q_u / Q_t (cfs) | L_u / L_t (ft) | Angle | Before Up Err (ft) | Before Tr Err (ft) | Before Max / Mean (ft) | After Up Err (ft) | After Tr Err (ft) | After Max / Mean (ft) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `base` | 3000 / 1100 | 80 / 70 | 45 | +0.0084 | +0.0084 | 0.0084 / 0.0053 | +0.0084 | +0.0084 | 0.0084 / 0.0053 |
+| `ang00` | 3000 / 1100 | 80 / 70 | 0 | +0.0060 | +0.0039 | 0.0060 / 0.0031 | +0.0060 | +0.0039 | 0.0060 / 0.0031 |
+| `ang15` | 3000 / 1100 | 80 / 70 | 15 | +0.0044 | +0.0044 | 0.0044 / 0.0029 | +0.0044 | +0.0044 | 0.0044 / 0.0029 |
+| `ang30` | 3000 / 1100 | 80 / 70 | 30 | +0.0108 | +0.0108 | 0.0108 / 0.0068 | +0.0108 | +0.0108 | 0.0108 / 0.0068 |
+| `ang40` | 3000 / 1100 | 80 / 70 | 40 | +0.0057 | +0.0057 | 0.0057 / 0.0037 | +0.0057 | +0.0057 | 0.0057 / 0.0037 |
+| `ang60` | 3000 / 1100 | 80 / 70 | 60 | +0.0178 | +0.0178 | 0.0178 / 0.0113 | +0.0178 | +0.0178 | 0.0178 / 0.0113 |
+| `ang80` | 3000 / 1100 | 80 / 70 | 80 | +0.0271 | +0.0271 | 0.0271 / 0.0176 | +0.0271 | +0.0271 | 0.0271 / 0.0176 |
+| `long` | 3000 / 1100 | 400 / 400 | 45 | +0.0106 | +0.0106 | 0.0106 / 0.0067 | +0.0106 | +0.0106 | 0.0106 / 0.0067 |
+| `eqQ` | 2050 / 2050 | 80 / 70 | 60 | +0.0211 | +0.0211 | 0.0211 / 0.0144 | +0.0211 | +0.0211 | 0.0211 / 0.0144 |
+| `revQ` | 1100 / 3000 | 300 / 200 | 50 | +0.0590 | +0.6445 | 0.6445 / 0.0726 | +0.0030 | -0.0000 | 0.0098 / 0.0027 |
+| `revQb` | 1500 / 2600 | 80 / 70 | 30 | -0.1181 | +0.3910 | 0.3910 / 0.0755 | +0.0032 | +0.0000 | 0.0083 / 0.0024 |
+
+### 7.4 Check of the trigger rule with nine more runs
+
+Nine further HEC-RAS 7.0.2 runs, made before the rule was known and not used to find it (tributary 1100 to 2600 cfs, main river 400 to 2700 cfs, 30 to 70 degrees), all agree within 0.014 ft over 19 sections. `t2600` is run (a) proposed in 7.2: the flows of `revQb` at 45 degrees. Momentum has a subcritical balance there and HEC-RAS uses it, which confirms the trigger. All 20 runs are in the fixture.
