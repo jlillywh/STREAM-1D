@@ -13,7 +13,7 @@ use crate::geometry::{
 use crate::solvers::steady::FrictionSlopeMethod;
 use crate::utils::G_METRIC;
 
-use super::high_flow::bradley_weir_submergence_factor;
+use super::high_flow::{bradley_weir_submergence_factor, effective_weir_submergence};
 
 /// Step used to find the first water level that balances, as a share of the search range.
 const SEARCH_STEPS: usize = 400;
@@ -555,48 +555,100 @@ impl FourSectionBridge<'_> {
         self.piers.iter().map(|p| p.width_at(z)).sum()
     }
 
-    /// Weir flow over the road and its submergence, for a given energy at section 2. Both faces of
+    /// Weir flow over the road and its effective submergence for upstream energy `energy` (HEC-RAS
+    /// section 3 = `Section::Two`), downstream water surface `tailwater` (HEC-RAS section 2 =
+    /// `Section::Three`), and downstream energy grade `eg_down` (HEC-RAS section 2). Both faces of
     /// the bridge are tried and the one that lets less water over controls, as in HEC-RAS.
-    fn weir_flow(&self, energy: f64, tailwater: f64) -> (f64, f64) {
+    fn weir_flow(&self, energy: f64, tailwater: f64, eg_down: f64) -> (f64, f64) {
         if energy <= self.min_weir_elevation() {
             return (0.0, 0.0);
         }
-        let up = self.face_weir_flow(Section::Bu, energy, tailwater);
-        let down = self.face_weir_flow(Section::Bd, energy, tailwater);
+        let up = self.face_weir_flow(Section::Bu, energy, tailwater, eg_down);
+        let down = self.face_weir_flow(Section::Bd, energy, tailwater, eg_down);
         if down.0 < up.0 { down } else { up }
     }
 
-    /// [`Self::weir_flow`] for one face. Past the ends of the deck the ground is the weir. The
-    /// submergence is that of each strip, averaged by flow.
-    fn face_weir_flow(&self, face: Section, energy: f64, tailwater: f64) -> (f64, f64) {
+    /// [`Self::weir_flow`] for one face. Past the ends of the deck the ground is the weir.
+    ///
+    /// Per-segment scheme (matching the Baxter verification in `weir_lab_results.md`):
+    /// 1. Partition `[x_min, x_max]` at the sorted union of `deck.stations` and `xs.x`. Inside the
+    ///    deck span, `crest = max(deck_high, ground)` (splitting at any exact deck/ground crossing
+    ///    so every crest segment is linear); outside the deck span, `crest = ground`.
+    /// 2. Clip each linear segment to the wetted span where `crest < energy` (`EG_3`).
+    /// 3. For each wetted segment `(wx0, wx1, wy0, wy1)` of length `len = wx1 - wx0`, integrate
+    ///    free flow analytically (`C·len·(2/5)·(h1^2.5 - h0^2.5)/(h1 - h0)`, reducing to exact
+    ///    `C·len·H^1.5` for a level crest), evaluate HEC-RAS's effective submergence at segment
+    ///    midpoint `crest_mid = 0.5*(wy0 + wy1)` using `(EG_3, WS_2, EG_2)`, and apply the
+    ///    10-knot Bradley reduction curve.
+    /// 4. Aggregate face submergence by submerged segment flow (`sum(q_i * sub_i) / sum(q_i)`).
+    fn face_weir_flow(&self, face: Section, energy: f64, tailwater: f64, eg_down: f64) -> (f64, f64) {
         let (reach, deck) = self.face(face);
         let xs = reach.xs;
         let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
         let mut breaks: Vec<f64> = deck.stations.iter().chain(&xs.x).copied().collect();
         breaks.retain(|x| (x_min..=x_max).contains(x));
         breaks.sort_by(|a, b| a.total_cmp(b));
-        let (mut flow, mut submerged) = (0.0, 0.0);
+
+        let (mut flow, mut submerged, mut any_wet) = (0.0, 0.0, false);
+        let mut eval_segment = |x0: f64, x1: f64, y0: f64, y1: f64| {
+            if x1 - x0 <= 1e-9 || (y0 >= energy && y1 >= energy) {
+                return;
+            }
+            let (wx0, wx1, wy0, wy1) = if y0 <= energy && y1 <= energy {
+                (x0, x1, y0, y1)
+            } else if y0 < energy {
+                let t = (energy - y0) / (y1 - y0);
+                (x0, x0 + t * (x1 - x0), y0, energy)
+            } else {
+                let t = (energy - y0) / (y1 - y0);
+                (x0 + t * (x1 - x0), x1, energy, y1)
+            };
+            let len = wx1 - wx0;
+            if len <= 1e-9 {
+                return;
+            }
+            any_wet = true;
+            let h0 = (energy - wy0).max(0.0);
+            let h1 = (energy - wy1).max(0.0);
+            let q_free = if (h1 - h0).abs() > 1e-12 {
+                self.weir_coeff * len * 0.4 * (h1.powf(2.5) - h0.powf(2.5)) / (h1 - h0)
+            } else {
+                self.weir_coeff * len * (0.5 * (h0 + h1)).powf(1.5)
+            };
+            let crest_mid = 0.5 * (wy0 + wy1);
+            let sub = effective_weir_submergence(energy, tailwater, eg_down, crest_mid);
+            let q = q_free * bradley_weir_submergence_factor(sub);
+            flow += q;
+            submerged += q * sub;
+        };
+
         for w in breaks.windows(2).filter(|w| w[1] - w[0] > 1e-9) {
-            let road = deck.chords_between(w[0], w[1]).map(|[(_, a), (_, b)]| (a, b));
-            const N: usize = 8;
-            for i in 0..N {
-                let t = (i as f64 + 0.5) / N as f64;
-                let ground = ground_between(xs, w[0] + t * (w[1] - w[0]), 0.0);
-                let crest = road.map_or(ground, |(a, b)| (a + t * (b - a)).max(ground));
-                let head = energy - crest;
-                if head > 0.0 {
-                    let submergence = ((tailwater - crest) / head).clamp(0.0, 1.0);
-                    let q = self.weir_coeff
-                        * bradley_weir_submergence_factor(submergence)
-                        * head.powf(1.5)
-                        * (w[1] - w[0])
-                        / N as f64;
-                    flow += q;
-                    submerged += q * submergence;
+            let eps = 1e-6 * (w[1] - w[0]);
+            let g0 = ground_between(xs, w[0], eps);
+            let g1 = ground_between(xs, w[1], -eps);
+            if let Some([(_, d0), (_, d1)]) = deck.chords_between(w[0], w[1]) {
+                let (diff0, diff1) = (d0 - g0, d1 - g1);
+                if diff0 * diff1 < 0.0 {
+                    let t = diff0 / (diff0 - diff1);
+                    let xm = w[0] + t * (w[1] - w[0]);
+                    let ym = g0 + t * (g1 - g0);
+                    eval_segment(w[0], xm, d0.max(g0), ym);
+                    eval_segment(xm, w[1], ym, d1.max(g1));
+                } else {
+                    eval_segment(w[0], w[1], d0.max(g0), d1.max(g1));
                 }
+            } else {
+                eval_segment(w[0], w[1], g0, g1);
             }
         }
-        (flow, if flow > 0.0 { submerged / flow } else { 1.0 })
+        let sub = if flow > 0.0 {
+            submerged / flow
+        } else if any_wet {
+            1.0
+        } else {
+            0.0
+        };
+        (flow, sub)
     }
 
     fn min_weir_elevation(&self) -> f64 {
@@ -607,9 +659,10 @@ impl FourSectionBridge<'_> {
     /// Upstream energy at which pressure flow plus weir flow carries `q`.
     pub(crate) fn pressure_weir_energy(&self, tailwater: f64, q: f64, with_weir: bool) -> f64 {
         let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
+        let eg_down = self.energy_grade(Section::Three, tailwater, q);
         let openings = [self.full_opening(Section::Bu), self.full_opening(Section::Bd)];
         let carried = |energy: f64| {
-            let weir = if with_weir { self.weir_flow(energy, tailwater).0 } else { 0.0 };
+            let weir = if with_weir { self.weir_flow(energy, tailwater, eg_down).0 } else { 0.0 };
             self.pressure_flow(&openings, energy, tailwater, bd, q) + weir
         };
         let (mut low, mut high) = (self.bed(Section::Two), tailwater.max(self.min_weir_elevation()) + 50.0);
@@ -647,7 +700,8 @@ impl FourSectionBridge<'_> {
             return energy_result();
         }
         let energy = self.pressure_weir_energy(tailwater, q, true);
-        let (q_weir, submergence) = self.weir_flow(energy, tailwater);
+        let eg_down = self.energy_grade(Section::Three, tailwater, q);
+        let (q_weir, submergence) = self.weir_flow(energy, tailwater, eg_down);
         if submergence > self.max_submergence {
             return energy_result();
         }
@@ -672,6 +726,117 @@ impl FourSectionBridge<'_> {
             regime: "low_c",
             q_weir: 0.0,
         }
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::weir_flow`] and controlling face.
+    pub fn diagnostic_weir_flow(&self, energy: f64, tailwater: f64, q: f64) -> (f64, f64, &'static str) {
+        if energy <= self.min_weir_elevation() {
+            return (0.0, 0.0, "none");
+        }
+        let eg_down = self.energy_grade(Section::Three, tailwater, q);
+        let up = self.face_weir_flow(Section::Bu, energy, tailwater, eg_down);
+        let down = self.face_weir_flow(Section::Bd, energy, tailwater, eg_down);
+        if down.0 < up.0 {
+            (down.0, down.1, "DS")
+        } else {
+            (up.0, up.1, "US")
+        }
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::pressure_flow`], its mode, and full opening areas.
+    pub fn diagnostic_pressure_flow(
+        &self,
+        energy: f64,
+        tailwater: f64,
+        q: f64,
+    ) -> (f64, &'static str, f64, f64) {
+        let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
+        let openings = [self.full_opening(Section::Bu), self.full_opening(Section::Bd)];
+        let q_press = self.pressure_flow(&openings, energy, tailwater, bd, q);
+        let mode = if bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4 {
+            "orifice"
+        } else {
+            "sluice"
+        };
+        let area_bu = openings[0].map_or(0.0, |p| p.area);
+        let area_bd = openings[1].map_or(0.0, |p| p.area);
+        (q_press, mode, area_bu, area_bd)
+    }
+
+    /// Read-only diagnostic wrapper exposing upstream energy grade at Section::Two.
+    pub fn diagnostic_energy_grade_upstream(&self, wsel: f64, q: f64) -> f64 {
+        self.energy_grade(Section::Two, wsel, q)
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::energy_answer`].
+    pub fn diagnostic_energy_answer(&self, tailwater: f64, q: f64) -> f64 {
+        self.energy_answer(tailwater, q)
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::low_flow_answer`].
+    pub fn diagnostic_low_flow_answer(&self, tailwater: f64, q: f64) -> f64 {
+        self.low_flow_answer(tailwater, q)
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::pressure_weir_energy`].
+    pub fn diagnostic_pressure_weir_energy(&self, tailwater: f64, q: f64, with_weir: bool) -> f64 {
+        self.pressure_weir_energy(tailwater, q, with_weir)
+    }
+
+    /// Read-only diagnostic wrapper returning `(low_chord_max_bu, low_chord_max_bd)` in meters.
+    pub fn diagnostic_low_chord_max(&self) -> (f64, f64) {
+        (self.low_chord_max(Section::Bu), self.low_chord_max(Section::Bd))
+    }
+
+    /// Read-only diagnostic wrapper exposing [`Self::min_weir_elevation`].
+    pub fn diagnostic_min_weir_elevation(&self) -> f64 {
+        self.min_weir_elevation()
+    }
+
+    /// Read-only diagnostic wrapper: [`Self::energy_answer`] with over-road flow blocked so only
+    /// flow through the bridge opening under the deck is routed.
+    pub fn diagnostic_energy_answer_opening_only(&self, tailwater: f64, q: f64) -> f64 {
+        let close_deck = |xs: &CrossSection, deck: &FaceDeck| -> FaceDeck {
+            let first = deck.stations.first().copied().unwrap_or(xs.x[0]);
+            let last = deck.stations.last().copied().unwrap_or(*xs.x.last().unwrap());
+            let x0 = xs.x[0].min(first);
+            let x1 = xs.x.last().copied().unwrap_or(last).max(last);
+            let mut stations = Vec::with_capacity(deck.stations.len() + 4);
+            let mut low = Vec::with_capacity(deck.low.len() + 4);
+            stations.extend_from_slice(&[x0, first]);
+            stations.extend_from_slice(&deck.stations);
+            stations.extend_from_slice(&[last, x1]);
+            low.extend_from_slice(&[-1e6, -1e6]);
+            low.extend_from_slice(&deck.low);
+            low.extend_from_slice(&[-1e6, -1e6]);
+            let high = vec![1e6; stations.len()];
+            FaceDeck { stations, low, high }
+        };
+        let closed = FourSectionBridge {
+            upstream: ReachSection { table: self.upstream.table, xs: self.upstream.xs },
+            downstream: ReachSection { table: self.downstream.table, xs: self.downstream.xs },
+            deck_up: close_deck(self.upstream.xs, &self.deck_up),
+            deck_down: close_deck(self.downstream.xs, &self.deck_down),
+            memory: None,
+            piers: self.piers.clone(),
+            piers_down: self.piers_down.clone(),
+            abutments: self.abutments.clone(),
+            lengths: self.lengths,
+            contraction: self.contraction,
+            expansion: self.expansion,
+            friction: self.friction,
+            low_flow: self.low_flow,
+            high_flow_energy: self.high_flow_energy,
+            drag_coeff: self.drag_coeff,
+            yarnell_k: self.yarnell_k,
+            inlet_coeff: self.inlet_coeff,
+            orifice_coeff: self.orifice_coeff,
+            weir_coeff: self.weir_coeff,
+            max_submergence: self.max_submergence,
+            min_weir_elevation: self.min_weir_elevation,
+            critical_levels: Default::default(),
+        };
+        closed.energy_answer(tailwater, q)
     }
 }
 

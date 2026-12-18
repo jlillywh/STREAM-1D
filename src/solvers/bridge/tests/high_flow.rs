@@ -14,9 +14,37 @@ fn test_sluice_gate_cd_increases_with_submergence() {
 #[test]
 fn test_bradley_submergence_reduces_weir_factor() {
     assert!((bradley_weir_submergence_factor(0.0) - 1.0).abs() < 1e-6);
-    for (submergence, factor) in [(0.5, 1.0), (0.84, 0.985), (0.91, 0.905), (0.96, 0.72), (1.0, 0.0)] {
+    for (submergence, factor) in [
+        (0.5, 1.0),
+        (0.84, 0.985),
+        (0.91, 0.905),
+        (0.96, 0.72),
+        (0.98, 0.575),
+        (0.995, 0.35),
+        (1.0, 0.0),
+    ] {
         assert!((bradley_weir_submergence_factor(submergence) - factor).abs() < 1e-9);
     }
+}
+
+#[test]
+fn test_effective_weir_submergence_tailwater_blend() {
+    // Below s_EG = 0.95, pure downstream WS_2 is used.
+    let sub_low = effective_weir_submergence(110.0, 108.0, 109.0, 100.0);
+    assert!((sub_low - 0.8).abs() < 1e-12);
+    // Above 0.95 (s_EG = 0.96 -> w = 0.8): TW_eff = 109.6 - 0.8 * 1.0 = 108.8 -> sub = 0.88.
+    let sub_96 = effective_weir_submergence(110.0, 108.6, 109.6, 100.0);
+    assert!((sub_96 - 0.88).abs() < 1e-12);
+    // Above 0.97 (s_EG = 0.98 -> w = (0.02/0.05)*(0.02/0.03) = 4/15):
+    // TW_eff = 109.8 - (4/15)*1.0 -> sub = 0.98 - 4/150.
+    let sub_98 = effective_weir_submergence(110.0, 108.8, 109.8, 100.0);
+    assert!((sub_98 - (0.98 - 4.0 / 150.0)).abs() < 1e-12);
+    // Above 0.99 (s_EG = 0.995 -> w = (0.005/0.05)*(0.005/0.03)*(0.005/0.01) = 1/120):
+    // TW_eff = 109.95 - (1/120)*1.0 -> sub = 0.995 - 1/1200.
+    let sub_995 = effective_weir_submergence(110.0, 108.95, 109.95, 100.0);
+    assert!((sub_995 - (0.995 - 1.0 / 1200.0)).abs() < 1e-12);
+    // Fully submerged (EG_2 >= EG_3) clamps to 1.0.
+    assert!((effective_weir_submergence(110.0, 109.5, 110.5, 100.0) - 1.0).abs() < 1e-12);
 }
 #[test]
 fn test_bu_bd_min_opening_weighting_for_pressure_flow() {

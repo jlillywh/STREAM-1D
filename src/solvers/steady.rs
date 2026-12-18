@@ -563,6 +563,10 @@ pub struct SteadyInputs {
     /// 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean.
     #[serde(default)]
     pub friction_slope_method: Option<u8>,
+    /// Critical depth search method: 0 = HEC-RAS parabolic search (`CRIT_PAR`) with automatic
+    /// fallback to global minimum energy scan (default), 1 = global minimum energy table scan.
+    #[serde(default)]
+    pub critical_depth_method: Option<u8>,
 
     /// Optional tributary reach joining the main channel (steady subcritical today).
     #[serde(default)]
@@ -720,10 +724,133 @@ impl GeometryTable {
     }
 }
 
+/// Critical depth search method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriticalDepthMethod {
+    /// HEC-RAS default: 3-point parabolic search (`CRIT_PAR`) with automatic fallback to
+    /// global minimum energy search when parabolic search fails to converge.
+    Parabolic,
+    /// Global minimum specific energy scan over the geometry lookup table.
+    GlobalMin,
+}
+
+impl CriticalDepthMethod {
+    fn from_option(value: Option<u8>) -> Self {
+        match value.unwrap_or(0) {
+            1 => Self::GlobalMin,
+            _ => Self::Parabolic,
+        }
+    }
+}
+
+/// HEC-RAS parabolic critical-depth search (`CRIT_PAR`, Hydraulic Reference Manual Ch. 2).
+///
+/// Evaluates specific energy `E(w) = w + α(w) Q² / (2 g A_flow(w)²)` on a 3-point equally spaced
+/// stencil `(w1, w1 + h, w1 + 2h)` and steps to the fitted parabola's minimum with 70% relaxation
+/// toward `w1` whenever energy rises. Returns `Some(yc)` (depth above `z_min`) on convergence or
+/// `None` when it fails to converge so the caller falls back to `minimum_energy_depth`.
+fn parabolic_critical_depth(
+    energy: impl Fn(f64) -> f64,
+    z_min: f64,
+    bank_min: f64,
+    start_fraction: f64,
+) -> Option<f64> {
+    // HEC-RAS default Critical Tol = 0.01 ft (0.003048 m; manual states 0.003 m in SI).
+    // Level-6 CRIT_PAR logs show X = 0.0100 ft (energy tol), Y = 2*X = 0.0200 ft (WSEL tol),
+    // and starting elevation offset delta0 = +0.01 ft (= tol).
+    const CRIT_TOL_M: f64 = 0.01 * FT_TO_M;
+    const WSEL_TOL_M: f64 = 2.0 * CRIT_TOL_M;
+    const DELTA0_M: f64 = CRIT_TOL_M;
+    // Exact NTRY cap is not documented in the HEC-RAS manual; Level-6 CRITCREK.LOG reaches
+    // NTRY = 29 on RS 1 (starting from f = 0.2). 60 total evaluations reproduces all 12
+    // Critical Creek sections and deep-flood sections while still falling back if oscillating.
+    const MAX_NTRY: usize = 60;
+    // Cap on consecutive 70% relaxation sub-steps per outer parabolic iteration
+    // (CRITCREK.LOG RS 3 uses 7 damping sub-steps, IPAR 5..11; 20 avoids stalling).
+    const MAX_DAMP_STEPS: usize = 20;
+
+    let bank_height = bank_min - z_min;
+    if !bank_height.is_finite() || bank_height <= 1e-6 {
+        return None;
+    }
+
+    let min_wsel = z_min + DELTA0_M;
+    let mut w1 = z_min + start_fraction * bank_height + DELTA0_M;
+    let mut e1 = energy(w1);
+    if !e1.is_finite() {
+        return None;
+    }
+
+    let mut ntry: usize = 2; // matches HEC-RAS CRIT_PAR log NTRY=2 at initial evaluation
+    while ntry < MAX_NTRY {
+        // Level-6 CRIT_PAR log uses HTINC = 0.05 * (WSEL1 - z_min - 0.01 ft) at each new
+        // 3-point stencil (IPAR=3). Clamp below to CRIT_TOL_M so the stencil never collapses.
+        let htinc = (0.05 * (w1 - min_wsel)).max(CRIT_TOL_M);
+        let e2 = energy(w1 + htinc);
+        let e3 = energy(w1 + 2.0 * htinc);
+        ntry += 2;
+        if !e2.is_finite() || !e3.is_finite() {
+            return None;
+        }
+
+        let d1 = e2 - e1;
+        let d2 = e3 - e2;
+        let dd = d2 - d1;
+
+        // Convex upward (dd > 0): parabolic vertex at u = 0.5 - d1 / dd, clamped to [-10, +10]
+        // (verified against CRITCREK.LOG RS 1 NTRY 20 and RS 4 NTRY 5 where u clamps at +10).
+        // Concave down or flat (dd <= 0): step +/-10 * htinc along -sign(d1)
+        // (verified against RS 2 NTRY 8, RS 3 NTRY 14, RS 7 NTRY 20).
+        let u = if dd > 1e-12 {
+            (0.5 - d1 / dd).clamp(-10.0, 10.0)
+        } else if d1 < 0.0 {
+            10.0
+        } else {
+            -10.0
+        };
+
+        let mut w_new = (w1 + u * htinc).max(min_wsel);
+        let mut accepted = false;
+        let mut damp_steps = 0;
+
+        while ntry < MAX_NTRY && damp_steps <= MAX_DAMP_STEPS {
+            let e_new = energy(w_new);
+            ntry += 1;
+            if !e_new.is_finite() {
+                return None;
+            }
+
+            // Converged when |W_new - W1| < 2*tol (Y = 0.02 ft) and |E_new - E1| < tol (X = 0.01 ft),
+            // verified on all 12 Critical Creek sections (including RS 3 NTRY 19 vs 20).
+            if (w_new - w1).abs() < WSEL_TOL_M && (e_new - e1).abs() < CRIT_TOL_M {
+                return Some((w_new - z_min).max(0.0));
+            }
+
+            if e_new <= e1 {
+                w1 = w_new;
+                e1 = e_new;
+                accepted = true;
+                break;
+            }
+
+            // Energy rose above EG1: damp 70% back toward WSEL1 (IPAR = 6, 7, ...).
+            w_new = (w_new + 0.7 * (w1 - w_new)).max(min_wsel);
+            damp_steps += 1;
+        }
+
+        if !accepted {
+            return None;
+        }
+    }
+
+    None
+}
+
 /// Depth of minimum specific energy `y + αQ²/(2gA²)`, or `None` when it is not inside the table.
 ///
-/// Overbanks make α change with depth and can give several local minima; as in HEC-RAS the one
-/// with the lowest energy is used.
+/// Overbanks make α change with depth and can give several local minima; this scans the table
+/// for the global minimum energy (used as fallback when `CRIT_PAR` fails to converge, or when
+/// `critical_depth_method == 1`).
 fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
     let energy = |elev: f64| {
         let row = table.interpolate(elev);
@@ -761,24 +888,77 @@ fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
     }
 }
 
-/// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
-pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
-    if table.rows.is_empty() {
+/// Solves critical depth (yc) relative to bottom elevation with optional exact cross-section
+/// geometry, critical-depth search method, and downstream-boundary starting-fraction flag.
+///
+/// `xs_metric` (if provided) must already be in metric units.
+fn solve_critical_depth_with_options(
+    xs_metric: Option<&CrossSection>,
+    table: &GeometryTable,
+    q: f64,
+    method: CriticalDepthMethod,
+    is_downstream_boundary: bool,
+) -> f64 {
+    if table.rows.is_empty() || q.abs() <= 1e-9 {
         return 0.0;
-    }
-    // With α = 1 and no clipped area, minimum energy is the Froude condition solved below.
-    if q.abs() > 1e-9
-        && table
-            .rows
-            .iter()
-            .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area)
-    {
-        if let Some(depth) = minimum_energy_depth(table, q) {
-            return depth;
-        }
     }
     let y_min = table.rows[0].elevation;
     let y_max = table.rows[table.rows.len() - 1].elevation;
+    let needs_dynamic = xs_metric.is_some_and(|xs| section_needs_dynamic_geometry(xs, None));
+    // With α = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
+    let needs_energy_min = needs_dynamic
+        || table
+            .rows
+            .iter()
+            .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area);
+
+    if needs_energy_min {
+        if method == CriticalDepthMethod::Parabolic {
+            // HEC-RAS seeds CRIT_PAR from min(z_LB, z_RB); fall back to table top when no
+            // overbank subdivision is defined or banks sit at/below bed.
+            let bank_min = xs_metric
+                .and_then(|xs| xs.min_bank_elevation())
+                .or(table.bank_min)
+                .filter(|&b| b > y_min + 1e-6)
+                .unwrap_or(y_max);
+            // Level-6 CRITCREK.LOG uses f = 0.2 at the downstream boundary XS (STRWSE) and
+            // f = 0.9 at interior cross sections (BCKWTR).
+            let start_fraction = if is_downstream_boundary { 0.2 } else { 0.9 };
+            let energy = |elev: f64| {
+                let row = if let Some(xs) = xs_metric {
+                    xs.compute_properties_at_elevation_with_modifiers(
+                        elev,
+                        xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()),
+                        xs.blocked_obstructions.as_deref(),
+                        xs.guide_banks.as_ref().filter(|g| g.is_configured()),
+                        table.levee_left,
+                        table.levee_right,
+                    )
+                } else {
+                    table.interpolate(elev)
+                };
+                let area = flow_area_for_row(&row);
+                if area < 1e-6 {
+                    return f64::INFINITY;
+                }
+                elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
+            };
+            if let Some(depth) = parabolic_critical_depth(energy, y_min, bank_min, start_fraction) {
+                return depth;
+            }
+            // Parabolic search did not converge: automatically fall back to global minimum energy
+            // scan (matching HEC-RAS's CRIT_PAR -> CRIT_SEC fallback).
+        }
+
+        let effective = xs_metric
+            .filter(|_| needs_dynamic)
+            .map(|xs| effective_table(table, xs));
+        let fallback_table = effective.as_ref().unwrap_or(table);
+        if let Some(depth) = minimum_energy_depth(fallback_table, q) {
+            return depth;
+        }
+    }
+
     let survey_depth = (y_max - y_min).max(1.0);
 
     let mut low = 0.0;
@@ -818,9 +998,15 @@ pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
     best_yc
 }
 
+/// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
+pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
+    solve_critical_depth_with_options(None, table, q, CriticalDepthMethod::Parabolic, false)
+}
+
 /// Solves critical depth (yc) relative to bottom elevation for a cross section.
-pub fn solve_critical_depth(_xs: &CrossSection, table: &GeometryTable, q: f64) -> f64 {
-    solve_critical_depth_table(table, q)
+pub fn solve_critical_depth(xs: &CrossSection, table: &GeometryTable, q: f64) -> f64 {
+    let xs_metric = xs.to_metric();
+    solve_critical_depth_with_options(Some(&xs_metric), table, q, CriticalDepthMethod::Parabolic, false)
 }
 
 /// Solves normal depth (yn) for a given cross section lookup table using bisection search.
@@ -1649,6 +1835,72 @@ fn four_section_bridge<'a>(
     }
 }
 
+/// Read-only diagnostic helper: builds the exact [`FourSectionBridge`] used by [`solve_steady`]
+/// for `bridge_idx` (when no densification splits its interval) and passes it to `f`.
+pub fn with_four_section_bridge<R>(
+    inputs: &SteadyInputs,
+    bridge_idx: usize,
+    f: impl FnOnce(&crate::solvers::bridge::four_section::FourSectionBridge<'_>) -> R,
+) -> Option<R> {
+    let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
+    let raw_units = inputs
+        .cross_sections
+        .first()
+        .map(|xs| xs.unit_system)
+        .unwrap_or(UnitSystem::Metric);
+    let scale = if raw_units == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+    let num_slices = inputs.num_slices.unwrap_or(100).max(2);
+    let c_contraction = inputs
+        .coeff_contraction
+        .unwrap_or(crate::geometry::DEFAULT_COEFF_CONTRACTION);
+    let c_expansion = inputs
+        .coeff_expansion
+        .unwrap_or(crate::geometry::DEFAULT_COEFF_EXPANSION);
+    let mut xs_with_indices: Vec<(usize, CrossSection)> = inputs
+        .cross_sections
+        .iter()
+        .enumerate()
+        .map(|(idx, xs)| (idx, xs.to_metric()))
+        .collect();
+    xs_with_indices.sort_by(|a, b| b.1.station.partial_cmp(&a.1.station).unwrap());
+    let bs = inputs.bridge_stations.as_ref()?.get(bridge_idx).copied()? * scale;
+    let i = xs_with_indices
+        .windows(2)
+        .position(|w| w[0].1.station >= bs && w[1].1.station <= bs)?;
+    let make_table = |(orig_idx, xs): &(usize, CrossSection)| {
+        let levee = |stations: &Option<Vec<f64>>, elevations: &Option<Vec<f64>>| {
+            let at = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(*orig_idx)).copied().unwrap_or(0.0);
+            let (station, elevation) = (at(stations), at(elevations));
+            (station != 0.0 || elevation != 0.0)
+                .then(|| (station * scale, (elevation != 0.0).then_some(elevation * scale)))
+        };
+        let left_levee = levee(&inputs.levee_left_stations, &inputs.levee_left_elevations);
+        let right_levee = levee(&inputs.levee_right_stations, &inputs.levee_right_elevations);
+        xs.generate_lookup_table_with_levees(num_slices, left_levee, right_levee)
+    };
+    let table_up = make_table(&xs_with_indices[i]);
+    let table_down = make_table(&xs_with_indices[i + 1]);
+    let length = xs_with_indices[i].1.station - xs_with_indices[i + 1].1.station;
+    let reach = StepReach {
+        length_channel: length,
+        length_left: length,
+        length_right: length,
+        contraction: xs_with_indices[i].1.coeff_contraction.unwrap_or(c_contraction),
+        expansion: xs_with_indices[i].1.coeff_expansion.unwrap_or(c_expansion),
+        friction: FrictionSlopeMethod::from_option(inputs.friction_slope_method),
+    };
+    let upstream = crate::solvers::bridge::four_section::ReachSection {
+        table: &table_up,
+        xs: &xs_with_indices[i].1,
+    };
+    let downstream = crate::solvers::bridge::four_section::ReachSection {
+        table: &table_down,
+        xs: &xs_with_indices[i + 1].1,
+    };
+    let bridge = four_section_bridge(&inputs, bridge_idx, raw_units, upstream, downstream, &reach, false);
+    Some(f(&bridge))
+}
+
 /// Checks the inputs and solves them, or says what is wrong with them.
 pub fn try_solve_steady(inputs: &SteadyInputs) -> Result<SteadyResult, String> {
     crate::solvers::input_check::check_steady_inputs(inputs).map_err(|errors| errors.join("\n"))?;
@@ -1994,19 +2246,23 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     let mut unbalanced_nodes = std::collections::BTreeSet::new();
 
     // Calculate critical depths and elevations for the densified grid
+    let crit_method = CriticalDepthMethod::from_option(inputs.critical_depth_method);
     let find_critical = || -> Vec<f64> {
         densified_tables
-        .iter()
-        .enumerate()
-        .map(|(idx, table)| {
-            let q_local_mag = densified_q[idx].abs();
-            let effective = densified_xs[idx]
-                .as_ref()
-                .filter(|xs| section_needs_dynamic_geometry(xs, None))
-                .map(|xs| effective_table(table, xs));
-            solve_critical_depth_table(effective.as_ref().unwrap_or(table), q_local_mag)
-        })
-        .collect()
+            .iter()
+            .enumerate()
+            .map(|(idx, table)| {
+                let q_local_mag = densified_q[idx].abs();
+                let is_downstream_boundary = idx + 1 == dm;
+                solve_critical_depth_with_options(
+                    densified_xs[idx].as_ref(),
+                    table,
+                    q_local_mag,
+                    crit_method,
+                    is_downstream_boundary,
+                )
+            })
+            .collect()
     };
     let ycs = memory.map_or_else(find_critical, |m| m.critical_depths(&densified_q, find_critical));
     let critical_wsels: Vec<f64> = densified_z_mins
@@ -3656,6 +3912,9 @@ mod tests {
             regime: 0,
             downstream_wsel: Some(1.6),
             max_spacing: Some(50.0),
+            // Use GlobalMin so downstream critical depth lands above the 2.5 m trigger (~2.525 m)
+            // rather than CRIT_PAR's high-energy first local minimum, keeping ineffective blocks active.
+            critical_depth_method: Some(1),
             ..Default::default()
         };
         let mut upstream_policy = base.clone();
@@ -3667,6 +3926,39 @@ mod tests {
         assert!(
             (w_up - w_down).abs() > 1e-4,
             "downstream policy should change profile: {w_up} vs {w_down}"
+        );
+    }
+
+    #[test]
+    fn steady_densify_crit_par_picks_first_local_minimum_with_ineffective_area() {
+        use crate::geometry::IneffectiveFlowAreas;
+
+        let mut xs_us = metric_rect_channel(200.0, 0.1);
+        xs_us.ineffective_flow_areas =
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[9.0], &[2.5]).unwrap());
+        let mut xs_ds = metric_rect_channel(0.0, 0.0);
+        xs_ds.ineffective_flow_areas =
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[2.0], &[2.5]).unwrap());
+        let result = solve_steady(&SteadyInputs {
+            cross_sections: vec![xs_us, xs_ds],
+            flow_rate: 20.0,
+            num_slices: Some(50),
+            regime: 0,
+            downstream_wsel: Some(1.6),
+            max_spacing: Some(50.0),
+            ..Default::default()
+        });
+        // CRIT_PAR starts below the 2.5 m ineffective trigger and picks the first local minimum
+        // inside the 2.0 m active slot (y ≈ 2.168 m), matching HEC-RAS Chapter 2 behavior.
+        assert!(
+            (result.critical_wsel[1] - 2.168).abs() < 0.01,
+            "expected CRIT_PAR first local minimum near 2.168 m, got {}",
+            result.critical_wsel[1]
+        );
+        assert!(
+            (result.wsel[1] - 2.168).abs() < 0.01,
+            "downstream WSEL should default to CRIT_PAR critical depth near 2.168 m, got {}",
+            result.wsel[1]
         );
     }
 
@@ -5560,13 +5852,122 @@ mod tests {
         let lowest = (20..600)
             .map(|i| energy(i as f64 * 0.01))
             .fold(f64::INFINITY, f64::min);
-        assert!((energy(critical) - lowest).abs() < 1e-3);
+        // HEC-RAS CRIT_PAR stops within 0.01 ft (0.003048 m) of minimum specific energy.
+        assert!(
+            (energy(critical) - lowest).abs() < 0.01 * FT_TO_M,
+            "CRIT_PAR energy diff {} >= 0.01 ft",
+            (energy(critical) - lowest).abs()
+        );
+        // GlobalMin (critical_depth_method = Some(1)) stays within the tight 1e-3 m bound.
+        let critical_global = solve_critical_depth_with_options(
+            None,
+            &table,
+            q,
+            CriticalDepthMethod::from_option(Some(1)),
+            false,
+        );
+        assert!(
+            (energy(critical_global) - lowest).abs() < 1e-3,
+            "GlobalMin energy diff {} >= 1e-3 m",
+            (energy(critical_global) - lowest).abs()
+        );
+        let steady_global = solve_steady(&SteadyInputs {
+            cross_sections: vec![compound_section(100.0), compound_section(0.0)],
+            flow_rate: q,
+            num_slices: Some(200),
+            downstream_wsel: Some(4.0),
+            critical_depth_method: Some(1),
+            ..Default::default()
+        });
+        assert!(
+            (energy(steady_global.critical_wsel[1]) - lowest).abs() < 1e-3,
+            "SteadyInputs critical_depth_method=Some(1) energy diff {} >= 1e-3 m",
+            (energy(steady_global.critical_wsel[1]) - lowest).abs()
+        );
         // A simple rectangle keeps the closed-form answer.
         let rect = metric_rect_channel(0.0, 0.0);
         let width = rect.x[2] - rect.x[1];
         let expected = ((30.0 / width).powi(2) / G_METRIC).cbrt();
         let got = solve_critical_depth_table(&rect.generate_lookup_table(200), 30.0);
         assert!((got - expected).abs() < 2e-3, "{got} vs {expected}");
+    }
+
+    #[test]
+    fn crit_par_matches_hecras_parabolic_and_supports_global_min_opt_in() {
+        // Compound section with a wide flat overbank at y = 2.0 m and high roughness contrast:
+        // wetting the overbank causes alpha to spike and creates two energy minima (inside the
+        // main channel just below the shelf and on the overbank above it).
+        let make_xs = |station: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 120.0, 120.0, 130.0, 130.0, 250.0, 250.0],
+            y: vec![6.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0, 6.0],
+            n_stations: vec![0.0, 120.0, 130.0],
+            n_values: vec![0.10, 0.035, 0.10],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let mut inputs = SteadyInputs {
+            cross_sections: vec![make_xs(100.0), make_xs(0.0)],
+            flow_rate: 80.0,
+            downstream_wsel: Some(3.5),
+            ..Default::default()
+        };
+        let par_default = solve_steady(&inputs);
+        inputs.critical_depth_method = Some(0);
+        let par_explicit = solve_steady(&inputs);
+        inputs.critical_depth_method = Some(1);
+        let global_min = solve_steady(&inputs);
+
+        assert_eq!(par_default.critical_wsel, par_explicit.critical_wsel);
+        // Parabolic search starts inside the main channel and converges on the first minimum near
+        // the bank break (~2.0 m), whereas GlobalMin locates the deeper minimum above the shelf.
+        assert!(par_default.critical_wsel[0].is_finite() && par_default.critical_wsel[0] > 0.5);
+        assert!(global_min.critical_wsel[0].is_finite() && global_min.critical_wsel[0] > 0.5);
+        assert!(
+            global_min.critical_wsel[0] > par_default.critical_wsel[0] + 0.05,
+            "expected global min ({}) above parabolic first minimum ({})",
+            global_min.critical_wsel[0],
+            par_default.critical_wsel[0]
+        );
+    }
+
+    #[test]
+    fn crit_par_falls_back_when_parabolic_search_fails_to_converge() {
+        // Degenerate bank_min <= z_min immediately returns None.
+        assert!(parabolic_critical_depth(|w| w + 1.0 / w, 0.0, 0.0, 0.9).is_none());
+        // Non-finite energy immediately returns None.
+        assert!(parabolic_critical_depth(|_| f64::INFINITY, 0.0, 5.0, 0.9).is_none());
+        // Strictly decreasing linear energy (no minimum) exhausts MAX_NTRY and returns None.
+        assert!(parabolic_critical_depth(|w| 1000.0 - w, 0.0, 5.0, 0.9).is_none());
+
+        // End-to-end fallback: a blocked obstruction filling the channel up to the bank elevation
+        // makes the initial CRIT_PAR trial dry (E = inf -> None), so solve_critical_depth_with_options
+        // must automatically fall back to minimum_energy_depth and match GlobalMin.
+        let mut blocked_xs = compound_section(0.0);
+        blocked_xs.blocked_obstructions = Some(vec![crate::geometry::BlockedObstruction {
+            stations: vec![50.0, 60.0],
+            elevations: vec![2.0, 2.0],
+        }]);
+        let table = blocked_xs.generate_lookup_table(200);
+        let fallback_yc = solve_critical_depth_with_options(
+            Some(&blocked_xs),
+            &table,
+            120.0,
+            CriticalDepthMethod::Parabolic,
+            false,
+        );
+        let global_yc = solve_critical_depth_with_options(
+            Some(&blocked_xs),
+            &table,
+            120.0,
+            CriticalDepthMethod::GlobalMin,
+            false,
+        );
+        assert!(
+            fallback_yc > 2.0 && (fallback_yc - global_yc).abs() < 1e-9,
+            "fallback ({fallback_yc}) should match GlobalMin ({global_yc})"
+        );
     }
 
     #[test]

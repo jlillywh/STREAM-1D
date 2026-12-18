@@ -4,7 +4,7 @@ use crate::geometry::processor::flow_area_for_row;
 use crate::geometry::{CrossSection, GeometryTable};
 use crate::solvers::bridge::four_section::{section_force, ReachSection};
 use crate::solvers::steady::{
-    solve_critical_depth_table, solve_steady, solve_steady_single_reach, SteadyInputs, SteadyResult, Tributary,
+    solve_critical_depth, solve_steady, solve_steady_single_reach, SteadyInputs, SteadyResult, Tributary,
 };
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
@@ -136,7 +136,7 @@ impl Node {
         );
         let bed = xs.y.iter().copied().fold(f64::INFINITY, f64::min);
         let q = flow * rate;
-        let critical = bed + solve_critical_depth_table(&table, q);
+        let critical = bed + solve_critical_depth(&xs, &table, q);
         Self { xs, table, bed, critical, q }
     }
 

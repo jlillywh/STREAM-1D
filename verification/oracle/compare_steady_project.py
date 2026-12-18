@@ -377,6 +377,19 @@ def friction_method(path):
     return 0
 
 
+def flow_regime(path):
+    """Engine value of the steady flow regime in a plan file (0=Subcritical, 1=Supercritical, 2=Mixed)."""
+    for line in Lines(path).lines:
+        s = line.strip()
+        if s == "Subcritical Flow":
+            return 0
+        if s == "Supercritical Flow":
+            return 1
+        if s == "Mixed Flow":
+            return 2
+    return 0
+
+
 def hecras_results(path):
     """Values per (river, reach, section) for every profile."""
     import h5py  # only needed here, so reading geometry works without it
@@ -410,6 +423,7 @@ def main():
     openings = read_gate_openings(args.flow) if args.flow else None
     plan = args.results.removesuffix(".hdf")
     friction = friction_method(plan) if os.path.exists(plan) else 0
+    regime = flow_regime(plan) if os.path.exists(plan) else 0
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -421,6 +435,9 @@ def main():
             levels = get("wsel")
             p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
             p["friction_slope_method"] = friction
+            p["regime"] = regime
+            if regime in (1, 2):
+                p["upstream_wsel"] = float(levels[0])
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0

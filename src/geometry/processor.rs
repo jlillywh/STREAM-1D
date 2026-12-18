@@ -398,6 +398,10 @@ pub struct GeometryTable {
     pub levee_left: Option<(f64, Option<f64>)>,
     #[serde(default)]
     pub levee_right: Option<(f64, Option<f64>)>,
+    /// Minimum of left and right main-channel bank elevations in metric (`min(z_LB, z_RB)`),
+    /// used to seed HEC-RAS's parabolic critical-depth search (`CRIT_PAR`).
+    #[serde(default)]
+    pub bank_min: Option<f64>,
 }
 
 /// Shallowest depth (m) a lookup table is read at.
@@ -1229,6 +1233,25 @@ pub fn specific_force_at_elevation(
 }
 
 impl CrossSection {
+    /// Minimum of the left and right main-channel bank elevations (in the section's own units),
+    /// matching HEC-RAS's `min(z_LB, z_RB)` used to seed the parabolic critical-depth search.
+    pub fn min_bank_elevation(&self) -> Option<f64> {
+        let n_pts = self.x.len().min(self.y.len());
+        if n_pts < 2 {
+            return None;
+        }
+        if let Some(ref overbank_flags) = self.is_overbank {
+            if overbank_flags.len() == n_pts {
+                let first_false = overbank_flags.iter().position(|&flag| !flag);
+                let last_false = overbank_flags.iter().rposition(|&flag| !flag);
+                if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
+                    return Some(self.y[l_idx].min(self.y[r_idx]));
+                }
+            }
+        }
+        None
+    }
+
     /// Linearly interpolates the ground elevation at lateral station `x`.
     pub fn ground_elevation_at(&self, target_x: f64) -> Option<f64> {
         let n = self.x.len();
@@ -1304,7 +1327,8 @@ impl CrossSection {
         }
 
         let above = metric_xs.rows_above(&elevs, levee_left, levee_right);
-        GeometryTable { rows, above, levee_left, levee_right }
+        let bank_min = metric_xs.min_bank_elevation();
+        GeometryTable { rows, above, levee_left, levee_right, bank_min }
     }
 
     pub fn compute_properties_at_elevation_with_levees(
@@ -1527,8 +1551,12 @@ pub fn interpolate_geometry_table(
     depths.extend((1..num_slices.max(2)).map(|i| i as f64 * step));
     let rows = depths.into_iter().map(row_at).collect();
     let above = HEIGHTS_ABOVE.iter().map(|h| row_at(max_d + h * max_d.max(1.0))).collect();
+    let bank_min = match (table1.bank_min, table2.bank_min) {
+        (Some(b1), Some(b2)) => Some((1.0 - t) * b1 + t * b2),
+        _ => None,
+    };
 
-    (GeometryTable { rows, above, levee_left: None, levee_right: None }, z_interp)
+    (GeometryTable { rows, above, levee_left: None, levee_right: None, bank_min }, z_interp)
 }
 
 #[cfg(test)]
@@ -2245,6 +2273,7 @@ mod tests {
             above: vec![],
             levee_left: None,
             levee_right: None,
+            bank_min: None,
             rows: vec![GeometryRow {
                 elevation: 1.0,
                 area: 0.0,
