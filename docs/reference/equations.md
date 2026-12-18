@@ -27,11 +27,13 @@ where:
 * Conveyance: the channel is one part. Each overbank has a new part after every dry gap and at every change of Manning's n, and the conveyances of the parts are added.
 * Critical depth is the depth of minimum specific energy $y + \alpha Q^2 / (2 g A^2)$.
 
-**Junction:** by default all reaches share the water level of the junction section. With `junction_method: 1`, the energy equation above is applied from the junction section, at the combined flow, to the last section of each upstream reach. The main-stem distance is the station difference and the tributary distance is `junction_tributary_length`. With `junction_method: 2`, all upstream reaches get one water level from the HEC-RAS momentum equation along the direction of the flow below the junction:
+**Junction:** by default all reaches share the water level of the junction section. With `junction_method: 1`, the energy equation above is applied from the junction section, at the combined flow, to the last section of each upstream reach. The main-stem distance is the station difference and the tributary distance is `junction_tributary_length`. With `junction_method: 2`, the upstream reaches are balanced by the HEC-RAS 7.0.2 momentum equation along the direction of the flow below the junction:
 
-$$SF_3 = \sum_i \left[ SF_i \cos\theta_i + (S_{0,i} - \bar S_{f,i}) \frac{L_i}{2} \left( A_i \cos\theta_i + A_3 \frac{Q_i}{Q_3} \right) \right], \qquad SF = \frac{\beta Q^2}{gA} + A \bar y$$
+$$SF_3 = \sum_i \left[ SF_i \cos\theta_i + (S_{0,i} - \bar S_{f,i}) L_i \left( 0.25\,A_i \cos\theta_i + 0.50\,A_3 \frac{Q_i}{Q_3} \right) \right], \qquad SF = \frac{\beta Q^2}{gA} + A \bar y$$
 
-Section 3 is the junction section and $i$ runs over the last sections of the reaches above it. $S_0$ is the slope between mean channel beds (water level less mean channel depth).
+$$\bar S_{f,i} = \left( \frac{Q_i + Q_3}{0.5\,K_i + K_3} \right)^2$$
+
+Section 3 is the junction section and $i$ runs over the last sections of the reaches above it. $S_{0,i} = (z_i - z_3) / L_i$ uses the mean bed elevation of the full wet cross section ($z = WSEL - A / T$), and $\bar S_{f,i}$ is independent of `friction_slope_method`. As in HEC-RAS 7.0.2, if adding bed weight would push any branch below the downstream energy grade ($EG_i < EG_3$), the balance is re-solved without weight, and any branch still below $EG_3$ is clamped to $EG_i = EG_3$.
 
 `tributaries` takes any number of reaches. Each one is a complete set of steady inputs with its own flow, structures and `tributaries`, plus the station where it joins, the method, its distance and its angle. Flows below a junction are the river's own flow plus everything that has joined. Results come back in `tributaries` in the same order.
 

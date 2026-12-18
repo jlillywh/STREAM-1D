@@ -1,6 +1,6 @@
 //! Rivers with tributaries: steady, subcritical reaches that meet at junctions.
 
-use crate::geometry::processor::flow_area_for_row;
+use crate::geometry::processor::{flow_area_for_row, geometry_row_at_elevation};
 use crate::geometry::{CrossSection, GeometryTable};
 use crate::solvers::bridge::four_section::{section_force, ReachSection};
 use crate::solvers::steady::{
@@ -140,32 +140,35 @@ impl Node {
         Self { xs, table, bed, critical, q }
     }
 
-    /// Mean bed of the main channel: the level less the mean depth of its wet part.
+    /// Mean bed elevation of the wet cross section: level less total hydraulic depth (A_tot / T_tot).
+    /// Matches HEC-RAS 7.0.2 (confirmed by w_tr_inb raising Spruce Creek bank elevation from 75 to 78 ft).
     fn mean_bed(&self, level: f64) -> f64 {
-        let (x, y) = (&self.xs.x, &self.xs.y);
-        let banks = self.xs.is_overbank.as_ref().filter(|f| f.len() == x.len()).and_then(|f| {
-            Some((x[f.iter().position(|o| !o)?], x[f.iter().rposition(|o| !o)?]))
-        });
-        let (left, right) = banks.unwrap_or((x[0], x[x.len() - 1]));
-        let (mut area, mut width) = (0.0, 0.0);
-        for i in 1..x.len() {
-            if x[i - 1] < left - 1e-9 || x[i] > right + 1e-9 || x[i] - x[i - 1] < 1e-9 {
-                continue;
-            }
-            let (a, b) = (level - y[i - 1], level - y[i]);
-            let wet = if a.min(b) >= 0.0 { 1.0 } else { (a.max(b) / (a - b).abs()).clamp(0.0, 1.0) };
-            let w = wet * (x[i] - x[i - 1]);
-            width += w;
-            area += w * 0.5 * (a.max(0.0) + b.max(0.0));
+        let row = geometry_row_at_elevation(&self.table, Some(&self.xs), level, None, None);
+        if row.top_width > 0.0 {
+            level - flow_area_for_row(&row) / row.top_width
+        } else {
+            self.bed
         }
-        if width > 0.0 { level - area / width } else { self.bed }
     }
 
     /// Energy level at a water level, both metric.
     pub(crate) fn energy(&self, level: f64) -> f64 {
-        let row = self.table.interpolate(level);
+        let row = geometry_row_at_elevation(&self.table, Some(&self.xs), level, None, None);
         let area = flow_area_for_row(&row);
         if area < 1e-6 { level } else { level + row.alpha * (self.q / area).powi(2) / (2.0 * G_METRIC) }
+    }
+
+    /// Subcritical water level >= `lower` (metric) whose energy equals `target`.
+    fn level_for_energy(&self, target: f64, lower: f64) -> f64 {
+        let (mut low, mut high) = (lower.max(self.critical), target);
+        if high <= low {
+            return low;
+        }
+        for _ in 0..50 {
+            let mid = 0.5 * (low + high);
+            if self.energy(mid) >= target { high = mid } else { low = mid }
+        }
+        0.5 * (low + high)
     }
 
     fn section(&self) -> ReachSection<'_> {
@@ -173,47 +176,101 @@ impl Node {
     }
 }
 
-/// The water level (metric) in all reaches above a junction at which the forces along the
-/// direction of the flow below it balance (HEC-RAS momentum method, with friction and weight).
+/// The water levels (metric) in all reaches above a junction at which the forces along the
+/// direction of the flow below it balance (HEC-RAS 7.0.2 momentum method).
 /// `above` holds each reach's last section, its angle in degrees and its distance (m).
 /// `None` when the flow below cannot hold the water above critical depth.
-fn momentum_level(below: &Node, level: f64, above: &[(Node, f64, f64)]) -> Option<f64> {
+fn momentum_levels(below: &Node, level: f64, above: &[(Node, f64, f64)]) -> Option<Vec<f64>> {
+    momentum_levels_with_options(below, level, above, true, true)
+}
+
+fn momentum_levels_with_options(
+    below: &Node,
+    level: f64,
+    above: &[(Node, f64, f64)],
+    add_weight: bool,
+    add_friction: bool,
+) -> Option<Vec<f64>> {
     let down = section_force(&below.section(), level)?;
+    let down_bed = below.mean_bed(level);
+    let down_eg = below.energy(level);
     let force = |f: &crate::solvers::bridge::four_section::SectionForce, q: f64| {
         f.beta * q * q / (G_METRIC * f.area) + f.moment
     };
-    // Force from above minus the force below.
-    let excess = |w: f64| -> Option<f64> {
-        let mut sum = -force(&down, below.q);
-        for (node, angle, length) in above {
-            let up = section_force(&node.section(), w)?;
-            let along = angle.to_radians().cos();
-            let friction = ((node.q + below.q) / (up.conveyance + down.conveyance)).powi(2);
-            let slope = if *length > 0.0 { (node.mean_bed(w) - below.mean_bed(level)) / length } else { 0.0 };
-            let share = if below.q.abs() > 0.0 { node.q / below.q } else { 0.0 };
-            sum += force(&up, node.q) * along
-                + (slope - friction) * 0.5 * length * (up.area * along + down.area * share);
-        }
-        Some(sum)
-    };
+    let down_force = force(&down, below.q);
     let start = above.iter().map(|(node, ..)| node.critical).fold(f64::NEG_INFINITY, f64::max);
-    const STEP: f64 = 0.02;
-    let mut low = start;
-    if excess(low)? >= 0.0 {
-        return None;
-    }
-    for _ in 0..5000 {
-        let mut high = low + STEP;
-        if excess(high)? >= 0.0 {
-            for _ in 0..50 {
-                let mid = 0.5 * (low + high);
-                if excess(mid)? >= 0.0 { high = mid } else { low = mid }
+
+    let solve_common = |use_weight: bool| -> Option<f64> {
+        // Force from above minus the force below.
+        let excess = |w: f64| -> Option<f64> {
+            let mut sum = -down_force;
+            for (node, angle, length) in above {
+                let up = section_force(&node.section(), w)?;
+                let along = angle.to_radians().cos();
+                let share = if below.q.abs() > 0.0 { node.q / below.q } else { 0.0 };
+                // HEC-RAS 7.0.2 weights the upstream half-segment area by 0.25 (not 0.50 as
+                // printed in the manual) in both W_x and F_f; verified on w_tr_inb,
+                // w_inb_ang60, w_inb_up1, w_inb_tr1, w_inb_eqQ and f_Lu160..f_Lt400_eqQ.
+                let vol = length * (0.25 * up.area * along + 0.5 * down.area * share);
+                // HEC-RAS 7.0.2 always uses ((Q_i + Q_3) / (0.5 * K_i + K_3))^2 in momentum
+                // junctions regardless of the plan's friction slope method; verified on
+                // fsm2_nup, fsm3_nup, n_up_05, n_up_10, n_dn_05 and f_Lu400_eqQ.
+                let friction = if add_friction {
+                    ((node.q + below.q) / (0.5 * up.conveyance + down.conveyance)).powi(2)
+                } else {
+                    0.0
+                };
+                let slope = if use_weight && *length > 0.0 {
+                    (node.mean_bed(w) - down_bed) / length
+                } else {
+                    0.0
+                };
+                sum += force(&up, node.q) * along + (slope - friction) * vol;
             }
-            return Some(0.5 * (low + high));
+            Some(sum)
+        };
+        const STEP: f64 = 0.02;
+        let mut low = start;
+        if excess(low)? >= 0.0 {
+            return None;
         }
-        low = high;
-    }
-    None
+        for _ in 0..5000 {
+            let mut high = low + STEP;
+            if excess(high)? >= 0.0 {
+                for _ in 0..50 {
+                    let mid = 0.5 * (low + high);
+                    if excess(mid)? >= 0.0 { high = mid } else { low = mid }
+                }
+                return Some(0.5 * (low + high));
+            }
+            low = high;
+        }
+        None
+    };
+
+    // HEC-RAS 7.0.2 drops W_x if adding weight would make any branch drop below downstream energy
+    // (EG_i < EG_3; verified at theta = 30, 35, 40 deg vs retained at 42 deg in w_ang42), and
+    // clamps any branch still below EG_3 to EG_i = EG_3 (verified at theta = 0, 15 deg).
+    let common = if add_weight {
+        match solve_common(true) {
+            Some(w) if above.iter().all(|(node, ..)| node.energy(w) >= down_eg) => Some(w),
+            w_with => solve_common(false).or(w_with),
+        }
+    } else {
+        solve_common(false)
+    }?;
+
+    let levels = above
+        .iter()
+        .map(|(node, ..)| {
+            if node.energy(common) < down_eg {
+                node.level_for_energy(down_eg, common)
+            } else {
+                common
+            }
+        })
+        .collect();
+    Some(levels)
 }
 
 /// A river and everything that joins it, solved from its mouth upstream.
@@ -281,6 +338,7 @@ fn solve_river(
     let (method, main_angle) = (here[0].1.junction_method, here[0].1.main_angle);
     let mut warnings = Vec::new();
     let mut upper_level = level;
+    let mut trib_levels = vec![level; here.len()];
     if method == MOMENTUM {
         let scale = if sections[junction].unit_system == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
         let mut nodes: Vec<(Node, f64, f64)> = here
@@ -290,12 +348,22 @@ fn solve_river(
                 (Node::new(&t.reach, mouth, outflow(&t.reach)), t.angle, t.junction_length.max(0.0) * scale)
             })
             .collect();
-        if let Some(&last) = upper.iter().min_by(|&&a, &&b| sections[a].station.total_cmp(&sections[b].station)) {
+        let has_upper = if let Some(&last) = upper.iter().min_by(|&&a, &&b| sections[a].station.total_cmp(&sections[b].station)) {
             let length = (sections[last].station - sections[junction].station) * scale;
             nodes.push((Node::new(inputs, last, own_flow(inputs, last) + from_above), main_angle, length));
-        }
-        match momentum_level(&Node::new(inputs, junction, below_flow), level * scale, &nodes) {
-            Some(w) => upper_level = w / scale,
+            true
+        } else {
+            false
+        };
+        match momentum_levels(&Node::new(inputs, junction, below_flow), level * scale, &nodes) {
+            Some(levels) => {
+                for (dst, &w) in trib_levels.iter_mut().zip(&levels) {
+                    *dst = w / scale;
+                }
+                if has_upper {
+                    upper_level = levels[here.len()] / scale;
+                }
+            }
             None => warnings.push(format!(
                 "Momentum could not be balanced at the junction at station {at:.2}; the water level below it was used above it."
             )),
@@ -318,13 +386,13 @@ fn solve_river(
         solve_river(&up_inputs, &above, solved)
     });
 
-    for (slot, tributary) in &here {
+    for ((slot, tributary), &trib_level) in here.iter().zip(&trib_levels) {
         let mut reach = (*tributary.reach).clone();
         let own_sections = reach.cross_sections.len();
         if method == ENERGY {
             add_junction_section(&mut reach, inputs, junction, tributary.junction_length, below_flow);
         }
-        set_mouth_level(&mut reach, if method == MOMENTUM { upper_level } else { level });
+        set_mouth_level(&mut reach, if method == MOMENTUM { trib_level } else { level });
         let mut result = solve_steady(&reach);
         for values in section_values(&mut result) {
             values.truncate(own_sections);
@@ -676,13 +744,339 @@ mod tests {
         }
     }
 
+    fn rect_wide(station: f64, bed: f64, width: f64, n: f64) -> CrossSection {
+        CrossSection {
+            station,
+            x: vec![0.0, 0.0, width, width],
+            y: vec![bed + 5.0, bed, bed, bed + 5.0],
+            n_stations: vec![0.0],
+            n_values: vec![n],
+            unit_system: UnitSystem::Metric,
+            is_overbank: None,
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: None,
+            coeff_expansion: None,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn momentum_raises_the_level_more_for_a_tributary_at_an_angle() {
+        // Downstream reach is 20 m wide to match the two 10 m upstream channels so both
+        // branches remain above downstream energy across all angles.
         let level = |angle: f64| {
             let mut t = tributary(15.0, 100.0, MOMENTUM);
             t.angle = angle;
-            solve_steady(&river(vec![t])).wsel[1]
+            let mut inputs = river(vec![t]);
+            inputs.cross_sections = vec![
+                rect(300.0, 0.3, 0.03),
+                rect(200.0, 0.2, 0.03),
+                rect_wide(100.0, 0.1, 20.0, 0.03),
+                rect_wide(0.0, 0.0, 20.0, 0.03),
+            ];
+            solve_steady(&inputs).wsel[1]
         };
         assert!(level(90.0) > level(45.0) + 1e-3 && level(45.0) > level(0.0) + 1e-3);
+    }
+
+    #[test]
+    fn momentum_junction_matches_between_us_and_metric() {
+        // Compound cross section with shallow overbanks so total hydraulic depth differs from
+        // main-channel depth, testing mean_bed, 0.25/0.50 volume, 0.5*K_i+K_3 friction, and
+        // the energy-gain guardrail in both US and Metric units.
+        let make_xs = |station: f64, bed: f64, bank: f64, width: f64, us: bool| {
+            let s = if us { 1.0 / FT_TO_M } else { 1.0 };
+            let ob = 10.0;
+            CrossSection {
+                station: station * s,
+                x: vec![0.0, ob, ob + 2.0, ob + width - 2.0, ob + width, 2.0 * ob + width]
+                    .into_iter()
+                    .map(|v| v * s)
+                    .collect(),
+                y: vec![bank + 2.0, bank, bed, bed, bank, bank + 2.0]
+                    .into_iter()
+                    .map(|v| v * s)
+                    .collect(),
+                n_stations: vec![0.0, ob * s, (ob + width) * s],
+                n_values: vec![0.06, 0.03, 0.06],
+                unit_system: if us { UnitSystem::USCustomary } else { UnitSystem::Metric },
+                is_overbank: Some(vec![true, false, false, false, false, true]),
+                ..Default::default()
+            }
+        };
+        let build = |us: bool, angle: f64| {
+            let s = if us { 1.0 / FT_TO_M } else { 1.0 };
+            let qs = if us { 1.0 / CFS_TO_CMS } else { 1.0 };
+            SteadyInputs {
+                cross_sections: vec![
+                    make_xs(160.0, 20.5, 23.0, 14.0, us),
+                    make_xs(80.0, 20.3, 22.8, 14.0, us),
+                    make_xs(40.0, 20.0, 23.0, 20.0, us),
+                    make_xs(0.0, 19.9, 22.9, 20.0, us),
+                ],
+                flow_rate: 80.0 * qs,
+                num_slices: Some(100),
+                regime: 0,
+                downstream_wsel: Some(22.9 * s),
+                downstream_bc_type: Some(0),
+                tributary_cross_sections: Some(vec![
+                    make_xs(40.0, 20.6, 22.7, 8.0, us),
+                    make_xs(0.0, 20.4, 22.6, 8.0, us),
+                ]),
+                tributary_flow_rate: Some(30.0 * qs),
+                junction_main_station: Some(40.0 * s),
+                junction_method: Some(MOMENTUM),
+                junction_tributary_length: Some(25.0 * s),
+                junction_tributary_angle: Some(angle),
+                junction_main_angle: Some(0.0),
+                ..Default::default()
+            }
+        };
+
+        for angle in [45.0, 0.0] {
+            let m = solve_steady(&build(false, angle));
+            let u = solve_steady(&build(true, angle));
+            for (i, (&wm, &wu)) in m.wsel.iter().zip(&u.wsel).enumerate() {
+                assert!(
+                    (wm - wu * FT_TO_M).abs() < 1e-6,
+                    "angle {angle} main xs {i}: metric {wm} vs us*FT_TO_M {}",
+                    wu * FT_TO_M
+                );
+            }
+            let tm = m.tributary_wsel.unwrap();
+            let tu = u.tributary_wsel.unwrap();
+            for (i, (&wm, &wu)) in tm.iter().zip(&tu).enumerate() {
+                assert!(
+                    (wm - wu * FT_TO_M).abs() < 1e-6,
+                    "angle {angle} trib xs {i}: metric {wm} vs us*FT_TO_M {}",
+                    wu * FT_TO_M
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn momentum_junction_matches_hecras_sensitivity_runs() {
+        // Load Example 10 momentum junction geometry from the fixture and test the isolated
+        // junction against the HEC-RAS 7.0.2 sensitivity runs in junction_findings.md.
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            payload: SteadyInputs,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            cases: Vec<Case>,
+        }
+        let fixture: Fixture =
+            serde_json::from_str(include_str!("../../verification/fixtures/hecras_examples.json"))
+                .expect("fixture");
+        let base = fixture
+            .cases
+            .into_iter()
+            .find(|c| c.name == "stream_junction_momentum")
+            .expect("stream_junction_momentum")
+            .payload;
+
+        let xs_up_base = base.cross_sections[6].clone(); // Spring Upper 10.106
+        let xs_dn_base = base.cross_sections[7].clone(); // Spring Lower 10.091
+        let xs_tr_base = base.tributary_cross_sections.as_ref().unwrap()[5].clone(); // Spruce 0.013
+
+        let make_node = |xs: CrossSection, q_cfs: f64| {
+            let inp = SteadyInputs { cross_sections: vec![xs], num_slices: Some(100), ..Default::default() };
+            Node::new(&inp, 0, q_cfs)
+        };
+        let ws_dn_ft = 75.037758;
+        let ws_dn_m = ws_dn_ft * FT_TO_M;
+
+        // 1. Example 10 p02 (W=1, F=1): HEC-RAS 75.5038 ft; exact root ~75.5087 ft.
+        let solve_case = |xs_up: CrossSection,
+                          xs_tr: CrossSection,
+                          xs_dn: CrossSection,
+                          q_up: f64,
+                          q_tr: f64,
+                          l_up_ft: f64,
+                          l_tr_ft: f64,
+                          ang_tr: f64,
+                          add_w: bool,
+                          add_f: bool|
+         -> (f64, f64) {
+            let below = make_node(xs_dn, q_up + q_tr);
+            let above = vec![
+                (make_node(xs_tr, q_tr), ang_tr, l_tr_ft * FT_TO_M),
+                (make_node(xs_up, q_up), 0.0, l_up_ft * FT_TO_M),
+            ];
+            let res = momentum_levels_with_options(&below, ws_dn_m, &above, add_w, add_f).expect("root");
+            (res[1] / FT_TO_M, res[0] / FT_TO_M)
+        };
+
+        let (wu_p02, wt_p02) = solve_case(
+            xs_up_base.clone(),
+            xs_tr_base.clone(),
+            xs_dn_base.clone(),
+            3000.0,
+            1100.0,
+            80.0,
+            70.0,
+            45.0,
+            true,
+            true,
+        );
+        assert!((wu_p02 - 75.5038).abs() < 0.006, "p02 upper {wu_p02}");
+        assert!((wt_p02 - wu_p02).abs() < 1e-12);
+
+        // 2. Plan friction_slope_method does not affect momentum junction (fsm2_nup, fsm3_nup).
+        let mut p_fsm0 = base.clone();
+        p_fsm0.friction_slope_method = Some(0);
+        let mut p_fsm2 = base.clone();
+        p_fsm2.friction_slope_method = Some(2);
+        // Isolate the junction by using fixed downstream WSEL right below 10.091.
+        let r0 = solve_steady(&p_fsm0);
+        let r2 = solve_steady(&p_fsm2);
+        // Lower reach differs slightly under friction_slope_method, so check isolated jump directly:
+        assert!((r0.wsel[6] - r0.wsel[7] - (r2.wsel[6] - r2.wsel[7])).abs() < 0.005);
+
+        // 3. Pure weight runs (junction_findings.md Table 5.2B):
+        //    t_wonly_45 (75.4303), w_Lu160 (bit-identical length cancellation),
+        //    w_tr_inb (75.6390, +0.2086 ft jump when Spruce banks raised 75 -> 78 ft),
+        //    w_ang42 (75.366, weight retained).
+        let (w_only_45, _) = solve_case(
+            xs_up_base.clone(),
+            xs_tr_base.clone(),
+            xs_dn_base.clone(),
+            3000.0,
+            1100.0,
+            80.0,
+            70.0,
+            45.0,
+            true,
+            false,
+        );
+        let (w_lu160, _) = solve_case(
+            xs_up_base.clone(),
+            xs_tr_base.clone(),
+            xs_dn_base.clone(),
+            3000.0,
+            1100.0,
+            160.0,
+            70.0,
+            45.0,
+            true,
+            false,
+        );
+        assert!((w_only_45 - 75.4303).abs() < 0.006, "t_wonly_45 {w_only_45}");
+        assert!((w_lu160 - w_only_45).abs() < 1e-12, "w_Lu160 length cancellation");
+
+        let mut xs_tr_inb = xs_tr_base.clone();
+        for (y, &ob) in xs_tr_inb.y.iter_mut().zip(xs_tr_inb.is_overbank.as_ref().unwrap()) {
+            if !ob && (*y - 75.0).abs() < 1e-6 {
+                *y = 78.0;
+            }
+        }
+        let (w_inb, _) = solve_case(
+            xs_up_base.clone(),
+            xs_tr_inb,
+            xs_dn_base.clone(),
+            3000.0,
+            1100.0,
+            80.0,
+            70.0,
+            45.0,
+            true,
+            false,
+        );
+        assert!((w_inb - 75.6390).abs() < 0.006, "w_tr_inb {w_inb}");
+
+        let (w_ang42, _) = solve_case(
+            xs_up_base.clone(),
+            xs_tr_base.clone(),
+            xs_dn_base.clone(),
+            3000.0,
+            1100.0,
+            80.0,
+            70.0,
+            42.0,
+            true,
+            false,
+        );
+        assert!((w_ang42 - 75.366).abs() < 0.006, "w_ang42 {w_ang42}");
+
+        // 4. Energy-gain guardrail (junction_findings.md 5.2B.4):
+        //    theta = 30, 35, 40 deg drop W_x and match W=0 (75.5097, 75.6241, 75.7674);
+        //    theta = 0, 15 deg clamp Spruce to 75.3426 (EG_tr = EG_dn) while Upper stays at
+        //    75.174 / 75.260.
+        for (ang, expected) in [(30.0, 75.5097), (35.0, 75.6241), (40.0, 75.7674)] {
+            let (wu, wt) = solve_case(
+                xs_up_base.clone(),
+                xs_tr_base.clone(),
+                xs_dn_base.clone(),
+                3000.0,
+                1100.0,
+                80.0,
+                70.0,
+                ang,
+                true,
+                false,
+            );
+            assert!((wu - expected).abs() < 0.008, "ang {ang} drop W_x: got {wu}, HEC-RAS {expected}");
+            assert!((wt - wu).abs() < 1e-12);
+        }
+        for (ang, exp_up) in [(0.0, 75.174), (15.0, 75.260)] {
+            let (wu, wt) = solve_case(
+                xs_up_base.clone(),
+                xs_tr_base.clone(),
+                xs_dn_base.clone(),
+                3000.0,
+                1100.0,
+                80.0,
+                70.0,
+                ang,
+                true,
+                false,
+            );
+            assert!((wu - exp_up).abs() < 0.007, "ang {ang} upper: got {wu}, HEC-RAS {exp_up}");
+            assert!((wt - 75.3426).abs() < 0.002, "ang {ang} clamped trib: got {wt}, expected 75.3426");
+        }
+
+        // 5. Pure friction runs (junction_findings.md Table 5.2C): verify reconstructed F_f matches
+        //    HEC-RAS Obs F_f across roughness, reach length, angle and flow split variations.
+        let with_n = |xs: &CrossSection, n_ch: f64| {
+            let mut out = xs.clone();
+            for v in &mut out.n_values {
+                *v = n_ch;
+            }
+            out
+        };
+        let sf_val = |xs: &CrossSection, q_cfs: f64, ws_ft: f64| -> f64 {
+            let node = make_node(xs.clone(), q_cfs);
+            let f = section_force(&node.section(), ws_ft * FT_TO_M).unwrap();
+            let sf_m3 = f.beta * node.q * node.q / (G_METRIC * f.area) + f.moment;
+            sf_m3 / FT_TO_M.powi(3)
+        };
+        let friction_cases = [
+            ("f_80_0_45", xs_up_base.clone(), xs_dn_base.clone(), 3000.0, 1100.0, 80.0, 0.0, 45.0, 40.51),
+            ("n_up_05", with_n(&xs_up_base, 0.05), xs_dn_base.clone(), 3000.0, 1100.0, 80.0, 0.0, 45.0, 53.64),
+            ("n_up_10", with_n(&xs_up_base, 0.10), xs_dn_base.clone(), 3000.0, 1100.0, 80.0, 0.0, 45.0, 62.90),
+            ("n_dn_05", xs_up_base.clone(), with_n(&xs_dn_base, 0.05), 3000.0, 1100.0, 80.0, 0.0, 45.0, 97.57),
+            ("f_Lu160", xs_up_base.clone(), xs_dn_base.clone(), 3000.0, 1100.0, 160.0, 70.0, 45.0, 90.35),
+            ("t_fonly_45", xs_up_base.clone(), xs_dn_base.clone(), 3000.0, 1100.0, 80.0, 70.0, 45.0, 49.22),
+            ("f_Lt700_45", xs_up_base.clone(), xs_dn_base.clone(), 3000.0, 1100.0, 0.0, 700.0, 45.0, 96.71),
+            ("f_Lt700_60", xs_up_base.clone(), xs_dn_base.clone(), 3000.0, 1100.0, 0.0, 700.0, 60.0, 83.58),
+            ("f_Lu400_eqQ", xs_up_base.clone(), xs_dn_base.clone(), 2050.0, 2050.0, 400.0, 0.0, 45.0, 117.23),
+            ("f_Lt400_eqQ", xs_up_base.clone(), xs_dn_base.clone(), 2050.0, 2050.0, 0.0, 400.0, 45.0, 121.62),
+        ];
+        for (name, xu, xd, qu, qt, lu, lt, ang, obs_ff) in friction_cases {
+            let (ws, _) = solve_case(xu.clone(), xs_tr_base.clone(), xd.clone(), qu, qt, lu, lt, ang, false, true);
+            // At the balanced root with W=0, F_f = SF_u + SF_t*cos(ang) - SF_d.
+            let got_ff = sf_val(&xu, qu, ws)
+                + sf_val(&xs_tr_base, qt, ws) * ang.to_radians().cos()
+                - sf_val(&xd, qu + qt, ws_dn_ft);
+            assert!(
+                (got_ff - obs_ff).abs() < 4.0,
+                "{name}: got F_f={got_ff:.2} ft^3 vs HEC-RAS {obs_ff:.2} ft^3"
+            );
+        }
     }
 }
