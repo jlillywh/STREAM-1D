@@ -1282,6 +1282,27 @@ impl CrossSection {
         None
     }
 
+    /// Lowest ground elevation between the left and right channel bank stations, if defined.
+    pub fn channel_min_elevation(&self) -> Option<f64> {
+        let n_pts = self.x.len().min(self.y.len());
+        if n_pts < 2 {
+            return None;
+        }
+        if let Some(ref overbank_flags) = self.is_overbank {
+            if overbank_flags.len() == n_pts {
+                let first_false = overbank_flags.iter().position(|&flag| !flag);
+                let last_false = overbank_flags.iter().rposition(|&flag| !flag);
+                if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
+                    return self.y[l_idx..=r_idx]
+                        .iter()
+                        .copied()
+                        .reduce(f64::min);
+                }
+            }
+        }
+        None
+    }
+
     /// Linearly interpolates the ground elevation at lateral station `x`.
     pub fn ground_elevation_at(&self, target_x: f64) -> Option<f64> {
         let n = self.x.len();
@@ -1345,6 +1366,9 @@ impl CrossSection {
         let (bed, top) = (elevs.first().copied(), elevs.last().copied());
         for z in metric_xs.jump_elevations(levee_left, levee_right) {
             if bed.is_some_and(|bed| z > bed) && top.is_some_and(|top| z < top - JUMP_WIDTH) {
+                if bed.is_some_and(|bed| z > bed + JUMP_WIDTH) {
+                    elevs.push(z - JUMP_WIDTH);
+                }
                 elevs.extend([z, z + JUMP_WIDTH]);
             }
         }
@@ -2409,6 +2433,56 @@ mod tests {
         // Total Area = 4.0 * (7.0 - 2.0) [channel] + 3.0 * (7.0 - 6.0) [left ob] + 3.0 * (7.0 - 6.0) [right ob] = 20.0 + 3.0 + 3.0 = 26.0 m2.
         let row_default = xs.compute_properties_at_elevation_with_levees(7.0, Some((3.0, None)), Some((7.0, None)));
         assert!((row_default.active_area - 26.0).abs() < 1e-3, "Expected defaulted overtopped area 26.0, got {}", row_default.active_area);
+    }
+
+    #[test]
+    fn peak_jump_brackets_below_peak_without_smearing() {
+        // Two left-overbank sub-channels separated by an interior ridge peaking at y = 3.0 m.
+        // At elev == 3.0 m the pools already touch and merge into one panel (dropping conveyance),
+        // so the lookup table must insert a row at `3.0 - JUMP_WIDTH` to keep the unmerged
+        // conveyance intact right up to the peak.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            y: vec![6.0, 1.0, 3.0, 0.5, 4.0, 0.0, 0.0, 6.0],
+            n_stations: vec![0.0, 40.0],
+            n_values: vec![0.08, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, true, false, false, false, true]),
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table(40);
+        let z_peak = 3.0;
+        let below = z_peak - 0.01;
+        let exact_below = xs.compute_properties_at_elevation(below);
+        let interp_below = table.interpolate(below);
+        assert!(
+            (interp_below.conveyance - exact_below.conveyance).abs() / exact_below.conveyance < 1e-3,
+            "smeared peak jump below z_peak: interp K={} vs exact K={}",
+            interp_below.conveyance,
+            exact_below.conveyance
+        );
+        let jump = table
+            .jump_interval_at(z_peak - 0.5 * JUMP_WIDTH)
+            .expect("expected jump interval strictly below peak");
+        assert!((jump.0 - (z_peak - JUMP_WIDTH)).abs() < 1e-9);
+        assert!((jump.1 - z_peak).abs() < 1e-9);
+    }
+
+    #[test]
+    fn channel_min_elevation_ignores_lower_overbank_depression() {
+        // LOB depression reaches 1.0 m while main channel bed sits at 2.0 m.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            y: vec![6.0, 1.0, 5.0, 2.0, 2.0, 5.0, 6.0],
+            n_stations: vec![0.0, 20.0, 50.0],
+            n_values: vec![0.08, 0.035, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true]),
+            ..Default::default()
+        };
+        assert_eq!(xs.channel_min_elevation(), Some(2.0));
     }
 }
 
