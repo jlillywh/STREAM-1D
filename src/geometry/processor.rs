@@ -407,7 +407,7 @@ pub struct GeometryTable {
 /// Shallowest depth (m) a lookup table is read at.
 const MIN_DEPTH: f64 = 0.001;
 /// Distance (m) between the table rows just below and just above a jump.
-const JUMP_WIDTH: f64 = 1e-6;
+pub(crate) const JUMP_WIDTH: f64 = 1e-6;
 
 /// Heights above the top of a section where its table has rows, as fractions of its depth.
 const HEIGHTS_ABOVE: [f64; 10] = [0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 2.0, 4.0];
@@ -1459,6 +1459,37 @@ impl GeometryTable {
         let r2 = self.rows[high];
 
         r1.towards(&r2, target_elev)
+    }
+
+    /// Returns `Some((z_lo, z_hi))` when `elev` falls inside a jump-delimiter row pair inserted by
+    /// `generate_lookup_table_with_levees` (`z_hi - z_lo <= 2 * JUMP_WIDTH`), or `None` otherwise.
+    pub(crate) fn jump_interval_at(&self, elev: f64) -> Option<(f64, f64)> {
+        let n_rows = self.rows.len();
+        if n_rows < 2 {
+            return None;
+        }
+        let min_elev = self.rows[0].elevation + MIN_DEPTH;
+        let target_elev = elev.max(min_elev);
+        if target_elev >= self.rows[n_rows - 1].elevation {
+            return None;
+        }
+        let mut low = 0;
+        let mut high = n_rows - 1;
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if self.rows[mid].elevation <= target_elev {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let z_lo = self.rows[low].elevation;
+        let z_hi = self.rows[high].elevation;
+        if z_hi - z_lo <= 2.0 * JUMP_WIDTH {
+            Some((z_lo, z_hi))
+        } else {
+            None
+        }
     }
 
     /// First moment of submerged area about the water surface: ∫ A(y) dy from bed to elev.

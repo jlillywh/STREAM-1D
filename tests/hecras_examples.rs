@@ -99,7 +99,7 @@ struct Project {
 #[test]
 fn hecras_baxter_river() {
     let json = include_str!("../verification/fixtures/hecras_baxter.json");
-    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.03, 0.1) });
+    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.008, 0.03) });
 }
 
 /// 178 sections and 10 bridges, solved with the average friction slope. The piers of some bridges
