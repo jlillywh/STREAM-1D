@@ -403,3 +403,150 @@ fn hecras_critical_creek_mixed() {
         }
     }
 }
+
+#[derive(serde::Deserialize)]
+struct WailupeCase {
+    name: String,
+    geometry: String,
+    flow_rate: f64,
+    flow_rates: Vec<f64>,
+    downstream_wsel: f64,
+    upstream_wsel: f64,
+    friction_slope_method: u8,
+    regime: u8,
+    hecras_wsel: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct WailupeFixture {
+    base_payloads: std::collections::HashMap<String, SteadyInputs>,
+    river_stations: std::collections::HashMap<String, Vec<String>>,
+    cases: Vec<WailupeCase>,
+}
+
+/// Wailupe River (HEC-RAS mixed-flow examples WAILUPE.g01/p01 and WAILUPE.g02/p02 with three
+/// bridges and leveed reaches across three profiles).
+#[test]
+fn hecras_wailupe_mixed() {
+    let json = include_str!("../verification/fixtures/hecras_wailupe.json");
+    let fixture: WailupeFixture = serde_json::from_str(json).expect("fixture");
+    assert_eq!(fixture.cases.len(), 18, "expected 18 Wailupe reach/profile cases");
+
+    // Per-case (name, max_mean_ft, max_non_exempt_ft, exempted_sections).
+    let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
+        ("g01_wailupe_upper_p1", 0.01, 0.03, &[]),
+        ("g01_wailupe_upper_p2", 0.01, 0.03, &[]),
+        ("g01_wailupe_upper_p3", 0.01, 0.02, &[]),
+        ("g01_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
+        ("g01_kului_gorge_headwaters_p2", 0.012, 0.035, &[]),
+        ("g01_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        ("g01_wailupe_lower_p1", 0.01, 0.035, &[]),
+        ("g01_wailupe_lower_p2", 0.01, 0.03, &[]),
+        ("g01_wailupe_lower_p3", 0.01, 0.015, &[]),
+        ("g02_wailupe_upper_p1", 0.01, 0.04, &[]),
+        ("g02_wailupe_upper_p2", 0.01, 0.035, &[]),
+        ("g02_wailupe_upper_p3", 0.01, 0.03, &[]),
+        ("g02_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
+        ("g02_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
+        ("g02_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        (
+            "g02_wailupe_lower_p1",
+            0.022,
+            0.07,
+            &[
+                (".484286", 0.13, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0035 <= 0.01 ft"),
+                (".475714", 0.18, "downstream propagation from .484286"),
+                (".046667", 0.15, "flat subcritical residual slope (alpha=6.9): HEC-RAS stops at err 0.0086 <= 0.01 ft"),
+                (".053333", 0.16, "upstream propagation from .046667"),
+                ("0.06", 0.13, "upstream propagation from .046667"),
+                (".0675", 0.21, "upstream propagation from .046667"),
+                (".075", 0.09, "upstream propagation from .046667"),
+            ],
+        ),
+        (
+            "g02_wailupe_lower_p2",
+            0.04,
+            0.10,
+            &[
+                (".931667", 0.22, "0.10 ft supercritical WSCHECK threshold edge (HEC-RAS err 0.1012 ft)"),
+                (".652", 0.12, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0085 <= 0.01 ft"),
+                (".644", 0.45, "downstream propagation from .652 across low-slope supercritical shelf"),
+                (".636", 0.40, "downstream propagation from .644"),
+                (".492857", 0.19, "flat supercritical residual slope: HEC-RAS stops at err 0.0098 <= 0.01 ft"),
+                (".467143", 0.15, "downstream propagation from .492857"),
+                (".458571", 1.18, "hydraulic jump flip downstream of .467143"),
+            ],
+        ),
+        (
+            "g02_wailupe_lower_p3",
+            0.042,
+            0.11,
+            &[
+                (".475714", 0.95, "0.10 ft supercritical WSCHECK threshold edge at levee crest (HEC-RAS err 0.1026 vs 0.0999 ft)"),
+                (".467143", 0.26, "downstream propagation from .475714"),
+                (".458571", 1.22, "downstream propagation from .475714"),
+                ("0.45", 0.47, "downstream propagation from .475714"),
+                (".441667", 0.28, "downstream propagation from .475714"),
+                ("0.40", 0.68, "two balanced subcritical roots straddle levee crest 20.02 ft (19.65 confined vs 20.24 overtopped)"),
+                (".391429", 0.14, "slice critical-depth difference below 0.40"),
+            ],
+        ),
+    ];
+
+    for &(case_name, max_mean, max_section, exemptions) in bounds {
+        let case = fixture
+            .cases
+            .iter()
+            .find(|c| c.name == case_name)
+            .unwrap_or_else(|| panic!("missing case {case_name} in fixture"));
+        let mut payload = fixture
+            .base_payloads
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing geometry {} in fixture", case.geometry))
+            .clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let river_stations = fixture
+            .river_stations
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing river_stations {} in fixture", case.geometry));
+
+        let result = solve_steady(&payload);
+        assert_eq!(result.wsel.len(), case.hecras_wsel.len());
+
+        let diffs: Vec<f64> = result
+            .wsel
+            .iter()
+            .zip(&case.hecras_wsel)
+            .map(|(got, exp)| (got - exp).abs())
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let max = diffs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{case_name}: mean {mean:.4} ft, max {max:.4} ft over {} sections",
+            diffs.len()
+        );
+        assert!(
+            mean <= max_mean,
+            "{case_name}: mean diff {mean:.4} ft exceeds {max_mean} ft"
+        );
+
+        for (i, (&d, rm)) in diffs.iter().zip(river_stations).enumerate() {
+            if let Some(&(_, exempt_bound, reason)) = exemptions.iter().find(|&&(r, _, _)| r == rm) {
+                assert!(
+                    d <= exempt_bound,
+                    "{case_name} RS {rm} (idx {i}, exempt: {reason}): diff {d:.4} ft exceeds {exempt_bound} ft"
+                );
+            } else {
+                assert!(
+                    d <= max_section,
+                    "{case_name} RS {rm} (idx {i}): diff {d:.4} ft exceeds {max_section} ft"
+                );
+            }
+        }
+    }
+}

@@ -81,6 +81,12 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 1, Critical Creek, steep reach (p01, 12 sections, subcritical) | 0.007 ft mean, 0.037 ft maximum |
 | Example 1, Critical Creek, coarse geometry (p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
 | Example 1, Critical Creek, modified geometry (p02, 63 sections, mixed flow; 13 discharge scales 0.15x to 2.2x) | 0.002 to 0.005 ft mean, within 0.06 ft everywhere on 11 of 13 scales (at 0.5x RS 7.8, 0.35x RS 6.5, and 2.2x RS 5.5 both levels are within HEC-RAS's 0.01 ft tolerance); 1.75x RS 5.5/5.33333 selects the Trial-0-closest of two balanced supercritical roots; 0.9x RS 7.8 crosses the 0.30 ft WSCHECK threshold from a 0.005 ft critical-depth difference at RS 7.6 |
+| Wailupe River without bridges (`ex_wail1`, WAILUPE.g01/p01, 3 reaches, 3 profiles, mixed flow with levees) | 0.003 to 0.008 ft mean, 0.008 to 0.029 ft maximum across all 9 reach/profiles |
+| Wailupe River with bridges (`ex_wail2`, WAILUPE.g02/p02, 3 reaches, 3 profiles, 3 bridges on lower reach, mixed flow with levees) | upper & Kului Gorge: 0.004 to 0.010 ft mean, 0.024 to 0.036 ft maximum; lower (131 sections, 3 bridges): 0.019 / 0.034 / 0.039 ft mean and 0.193 / 1.149 / 1.191 ft max across profiles 1 to 3 (remaining differences > 0.10 ft come from HEC-RAS stopping within its 0.01 ft tolerance on flat-slope steps, two 0.10 ft WSCHECK threshold-edge crossings at `.931667` and `.475714`, and `STDSTPBR` over-levee root selection at P3 `0.40`) |
+| HEC mixed flow example (`ex_mixed`, MIXED.g01/p01, 19 sections, 2 profiles) | 0.002 / 0.003 ft mean, 0.005 / 0.008 ft maximum |
+| Channel modification, existing (`ex_chan1`, CHANMOD.g01/p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
+| Channel modification, modified (`ex_chan2`, CHANMOD.g02/p02, 12 sections, mixed flow) | 0.001 ft mean, 0.005 ft maximum |
+| Example 9, Putah Creek in HEC-RAS 7.0.2 (`ex_mix9`, MIXFLOW.g01/p01, 20 sections, mixed flow with bridge) | 0.042 ft mean, 0.143 ft maximum vs HEC-RAS 7.0.2 (HEC-RAS 7.0.2 picks Momentum 1282.10/1277.81 ft over Energy 1282.21/1277.95 ft; STREAM-1D matches the published Applications Guide Energy solution to 0.02 ft mean / 0.05 ft max) |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 
