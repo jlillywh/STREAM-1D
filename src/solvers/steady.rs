@@ -713,14 +713,14 @@ pub struct SteadyResult {
 }
 
 impl GeometryTable {
-    /// Calculates momentum force (Specific Force) M = Q^2 / (g * A) + A * y_bar
+    /// Calculates momentum force (Specific Force) SF = beta * Q^2 / (g * A) + A * y_bar
     pub fn calculate_specific_force(&self, elev: f64, q: f64) -> f64 {
         let row = self.interpolate(elev);
         if row.area < 1e-6 {
             return f64::INFINITY;
         }
         let area_moment = self.calculate_area_moment(elev);
-        (q * q) / (G_METRIC * row.area) + area_moment
+        (row.beta * q * q) / (G_METRIC * row.area) + area_moment
     }
 }
 
@@ -1546,7 +1546,7 @@ fn solve_step_varying_flow_outcome(
                             if r_top.abs() < unbracketed_best.1.abs() {
                                 unbracketed_best = (scan_top, r_top);
                             }
-                            if r_base * r_top <= 0.0 {
+                            if r_base <= 0.0 && r_top >= 0.0 {
                                 low = scan_base;
                                 high = scan_top;
                                 res_low = r_base;
@@ -2744,11 +2744,17 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
     // SWEEP 1: SUBCRITICAL (Downstream to Upstream for Q>0; Upstream to Downstream for Q<0)
     let mut sub_wsel = vec![0.0; dm];
+    // Per HEC-RAS Ch. 2 and Ch. 4, only balanced subcritical answers are valid for mixed-flow
+    // specific-force comparison; critical-depth and minimum-error fallbacks are not valid solutions.
+    let mut sub_valid = vec![true; dm];
     if regime == 0 || regime == 2 {
         if !flow_reverses {
             sub_wsel[dm - 1] = ds_wsel_metric;
             if sub_wsel[dm - 1] < critical_wsels[dm - 1] {
                 sub_wsel[dm - 1] = critical_wsels[dm - 1];
+            }
+            if ds_bc_type == 1 || sub_wsel[dm - 1] <= critical_wsels[dm - 1] + 1e-6 {
+                sub_valid[dm - 1] = false;
             }
 
             for i in (0..dm - 1).rev() {
@@ -2763,6 +2769,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
                     let result = solve_four_sections(i, b_idx, sub_wsel[i + 1], true);
                     sub_wsel[i] = result.wsel;
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                     sub_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
@@ -2859,15 +2866,18 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     } else {
                         coupled.wsel_up
                     };
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                 } else if let Some(c_indices) = culvert_indices {
                     let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i + 1]);
                     sub_wsel[i] = level;
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                     for (&c_idx, result) in c_indices.iter().zip(results) {
                         sub_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i + 1], raw_units);
                     sub_wsel[i] = level;
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                     sub_weirs[is_idx] = Some(result);
                 } else {
                     sub_wsel[i] = solve_step_varying_flow_outcome(
@@ -2891,10 +2901,12 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         if outcome.case == StandardStepCase::MinimumError {
                             min_error_nodes.insert(i);
                         }
+                        sub_valid[i] = outcome.case == StandardStepCase::Balanced;
                         outcome.wsel
                     })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i);
+                        sub_valid[i] = false;
                         // solve_step failed — typically because the upstream XS needs a WSE
                         // above its geometry table maximum (e.g. survey is too short for the flow).
                         // Fallback: extrapolate the upstream WSE from the downstream EGL using
@@ -2941,6 +2953,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             if sub_wsel[0] < critical_wsels[0] {
                 sub_wsel[0] = critical_wsels[0];
             }
+            if us_bc_type == 1 || sub_wsel[0] <= critical_wsels[0] + 1e-6 {
+                sub_valid[0] = false;
+            }
 
             for i in 0..dm - 1 {
                 let q_local = densified_q[i];
@@ -2951,6 +2966,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
                     let result = solve_four_sections(i, b_idx, sub_wsel[i], true);
                     sub_wsel[i + 1] = result.wsel;
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                     sub_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
@@ -3044,15 +3060,18 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     } else {
                         coupled.wsel_down
                     };
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                 } else if let Some(c_indices) = culvert_at_interval.get(&i) {
                     let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i]);
                     sub_wsel[i + 1] = level;
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                     for (&c_idx, result) in c_indices.iter().zip(results) {
                         sub_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i], raw_units);
                     sub_wsel[i + 1] = level;
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                     sub_weirs[is_idx] = Some(result);
                 } else {
                     sub_wsel[i + 1] = solve_step_varying_flow_outcome(
@@ -3076,10 +3095,12 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         if outcome.case == StandardStepCase::MinimumError {
                             min_error_nodes.insert(i + 1);
                         }
+                        sub_valid[i + 1] = outcome.case == StandardStepCase::Balanced;
                         outcome.wsel
                     })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i + 1);
+                        sub_valid[i + 1] = false;
                         critical_wsels[i + 1]
                     });
                 }
@@ -3087,11 +3108,100 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         }
     }
 
-    // SWEEP 2: SUPERCRITICAL (Upstream to Downstream for Q>0; Downstream to Upstream for Q<0)
+    let solve_legacy_bridge_tailwater =
+        |interval: usize, b_idx: usize, q_user: f64, length: f64, head_metric: f64| -> f64 {
+            let low_chord = inputs
+                .bridge_low_chords
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let high_chord = inputs
+                .bridge_high_chords
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let pier_width = inputs
+                .bridge_pier_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let num_piers = inputs
+                .bridge_num_piers
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0);
+            let pier_shape = inputs
+                .bridge_pier_shapes
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0);
+            let weir_coeff = inputs
+                .bridge_weir_coeffs
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(if raw_units == UnitSystem::USCustomary {
+                    2.6
+                } else {
+                    1.44
+                });
+            let orifice_coeff = inputs
+                .bridge_orifice_coeffs
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.5);
+            let coupling = bridge_coupling_for(inputs, b_idx);
+            let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
+            let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
+                head_metric / FT_TO_M
+            } else {
+                head_metric
+            };
+            let face_geo = bridge_face_geometry_for(
+                inputs,
+                b_idx,
+                interval,
+                raw_units,
+                num_slices,
+                &densified_stations,
+                &densified_tables,
+                &densified_xs,
+                &densified_z_mins,
+                length,
+            );
+            crate::solvers::bridge::solve_bridge_tailwater(
+                q_user,
+                low_chord,
+                high_chord,
+                pier_width,
+                num_piers,
+                pier_shape,
+                weir_coeff,
+                orifice_coeff,
+                face_geo.z_down_user,
+                face_geo.z_up_user,
+                hw_wsel_user,
+                raw_units,
+                &face_geo.table_up,
+                &face_geo.table_down,
+                &coupling,
+                length,
+                deck.as_ref(),
+                Some(&face_geo.sections),
+            )
+        };
+
+    // SWEEP 2: SUPERCRITICAL (regime 1 only; regime 2 runs coupled MIX_NEXT / MIX_CHCK below)
     let mut super_wsel = vec![0.0; dm];
     let sub_unbalanced_nodes = std::mem::take(&mut unbalanced_nodes);
     let sub_min_error_nodes = std::mem::take(&mut min_error_nodes);
-    if regime == 1 || regime == 2 {
+    if regime == 1 {
         if !flow_reverses {
             super_wsel[0] = us_wsel_metric;
             if super_wsel[0] > critical_wsels[0] {
@@ -3114,107 +3224,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         super_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
-                    // A hydraulic jump above the bridge leaves the higher, slower level at its face.
-                    let force = |w: f64| {
-                        specific_force_at_elevation(
-                            &densified_tables[i], densified_xs[i].as_ref(), w, q_local.abs(), None, None,
-                        )
-                    };
-                    let jumps = regime == 2 && force(sub_wsel[i]) >= force(super_wsel[i]);
-                    let head = if jumps { sub_wsel[i] } else { super_wsel[i] };
-                    let result = solve_four_sections(i, b_idx, head, false);
+                    let result = solve_four_sections(i, b_idx, super_wsel[i], false);
                     super_wsel[i + 1] = result.wsel;
                     super_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
-                    let low_chord = inputs
-                        .bridge_low_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let high_chord = inputs
-                        .bridge_high_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let pier_width = inputs
-                        .bridge_pier_widths
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let num_piers = inputs
-                        .bridge_num_piers
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let pier_shape = inputs
-                        .bridge_pier_shapes
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let weir_coeff = inputs
-                        .bridge_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let orifice_coeff = inputs
-                        .bridge_orifice_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.5);
-                    let coupling = bridge_coupling_for(inputs, b_idx);
-                    let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
-                    let deck_ref = deck.as_ref();
-
-                    let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                        super_wsel[i] / FT_TO_M
-                    } else {
-                        super_wsel[i]
-                    };
-
-                    let face_geo = bridge_face_geometry_for(
-                        inputs,
-                        b_idx,
-                        i,
-                        raw_units,
-                        num_slices,
-                        &densified_stations,
-                        &densified_tables,
-                        &densified_xs,
-                        &densified_z_mins,
-                        length,
-                    );
-                    let tw_wsel_user = crate::solvers::bridge::solve_bridge_tailwater(
-                        q_local_user,
-                        low_chord,
-                        high_chord,
-                        pier_width,
-                        num_piers,
-                        pier_shape,
-                        weir_coeff,
-                        orifice_coeff,
-                        face_geo.z_down_user,
-                        face_geo.z_up_user,
-                        hw_wsel_user,
-                        raw_units,
-                        &face_geo.table_up,
-                        &face_geo.table_down,
-                        &coupling,
-                        length,
-                        deck_ref,
-                        Some(&face_geo.sections),
-                    );
-
+                    let tw_wsel_user = solve_legacy_bridge_tailwater(i, b_idx, q_local_user, length, super_wsel[i]);
                     super_wsel[i + 1] = below_bridge(i, i + 1, super_wsel[i], tw_wsel_user);
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_outlet(super_wsel[i], raw_units);
@@ -3269,92 +3283,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     super_wsel[i] = result.wsel;
                     super_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
-                    let low_chord = inputs
-                        .bridge_low_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let high_chord = inputs
-                        .bridge_high_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let pier_width = inputs
-                        .bridge_pier_widths
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let num_piers = inputs
-                        .bridge_num_piers
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let pier_shape = inputs
-                        .bridge_pier_shapes
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let weir_coeff = inputs
-                        .bridge_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let orifice_coeff = inputs
-                        .bridge_orifice_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.5);
-                    let coupling = bridge_coupling_for(inputs, b_idx);
-                    let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
-                    let deck_ref = deck.as_ref();
-                    let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                        super_wsel[i + 1] / FT_TO_M
-                    } else {
-                        super_wsel[i + 1]
-                    };
-                    let face_geo = bridge_face_geometry_for(
-                        inputs,
-                        b_idx,
-                        i,
-                        raw_units,
-                        num_slices,
-                        &densified_stations,
-                        &densified_tables,
-                        &densified_xs,
-                        &densified_z_mins,
-                        length,
-                    );
-                    let tw_wsel_user = crate::solvers::bridge::solve_bridge_tailwater(
-                        q_local_user,
-                        low_chord,
-                        high_chord,
-                        pier_width,
-                        num_piers,
-                        pier_shape,
-                        weir_coeff,
-                        orifice_coeff,
-                        face_geo.z_down_user,
-                        face_geo.z_up_user,
-                        hw_wsel_user,
-                        raw_units,
-                        &face_geo.table_up,
-                        &face_geo.table_down,
-                        &coupling,
-                        length,
-                        deck_ref,
-                        Some(&face_geo.sections),
-                    );
+                    let tw_wsel_user = solve_legacy_bridge_tailwater(i, b_idx, q_local_user, length, super_wsel[i + 1]);
                     super_wsel[i] = below_bridge(i + 1, i, super_wsel[i + 1], tw_wsel_user);
                 } else if let Some(c_indices) = culvert_at_interval.get(&i) {
                     let (level, results) = culverts(i, c_indices).solve_outlet(super_wsel[i + 1]);
@@ -3400,50 +3329,221 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     }
 
     // REGIME SELECTION / MIXED REGIME SOLVING
+    // Explicit record of whether each section's final level came from the subcritical sweep.
+    let mut chose_subcritical = vec![regime != 1; dm];
     if regime == 0 {
         wsel_metric = sub_wsel.clone();
     } else if regime == 1 {
         wsel_metric = super_wsel.clone();
     } else {
-        // Mixed regime selection
-        let mut super_failed = false;
-        for i in 0..dm {
-            let q_local_mag = densified_q[i].abs();
-            let sub_m = specific_force_at_elevation(
-                &densified_tables[i],
-                densified_xs[i].as_ref(),
-                sub_wsel[i],
-                q_local_mag,
-                structure_ineffective.get(&i),
+        // Mixed flow regime (HEC-RAS Hydraulic Reference Manual Ch. 4: MIX_PROF / MIX_NEXT / MIX_CHCK).
+        wsel_metric = sub_wsel.clone();
+        let specific_force = |k: usize, w: f64| {
+            specific_force_at_elevation(
+                &densified_tables[k],
+                densified_xs[k].as_ref(),
+                w,
+                densified_q[k].abs(),
+                structure_ineffective.get(&k),
                 None,
-            );
-            let super_m = specific_force_at_elevation(
-                &densified_tables[i],
-                densified_xs[i].as_ref(),
-                super_wsel[i],
-                q_local_mag,
-                structure_ineffective.get(&i),
-                None,
-            );
-
-            let yc_i = (critical_wsels[i] - densified_z_mins[i]).max(0.0);
-            let dry_threshold = 0.02_f64.min(0.1 * yc_i);
-
-            let sub_depth = sub_wsel[i] - densified_z_mins[i];
-            let super_depth = super_wsel[i] - densified_z_mins[i];
-
-            if super_depth < dry_threshold {
-                super_failed = true;
+            )
+        };
+        let super_controls = |k: usize, w_sup: f64| -> bool {
+            let yc_k = (critical_wsels[k] - densified_z_mins[k]).max(0.0);
+            let dry_threshold = 0.02_f64.min(0.1 * yc_k);
+            let super_depth = w_sup - densified_z_mins[k];
+            if !w_sup.is_finite() || super_depth < dry_threshold {
+                return false;
             }
+            if !sub_valid[k] {
+                return true;
+            }
+            let sf_sub = specific_force(k, sub_wsel[k]);
+            let sf_sup = specific_force(k, w_sup);
+            sf_sup.is_finite() && (!sf_sub.is_finite() || sf_sup > sf_sub)
+        };
 
-            if super_failed && sub_depth >= dry_threshold {
-                wsel_metric[i] = sub_wsel[i];
-            } else if sub_depth < dry_threshold && super_depth >= dry_threshold {
-                wsel_metric[i] = super_wsel[i];
-            } else if sub_m >= super_m {
-                wsel_metric[i] = sub_wsel[i];
+        let (us_idx, us_bc) = if flow_reverses {
+            (dm - 1, ds_wsel_metric)
+        } else {
+            (0, us_wsel_metric)
+        };
+        let mut in_super = false;
+        let mut cur_super = 0.0;
+
+        if us_bc < critical_wsels[us_idx] - 1e-6 {
+            if super_controls(us_idx, us_bc) {
+                wsel_metric[us_idx] = us_bc;
+                chose_subcritical[us_idx] = false;
+                in_super = true;
+                cur_super = us_bc;
+            }
+        } else if !sub_valid[us_idx] {
+            wsel_metric[us_idx] = critical_wsels[us_idx];
+            chose_subcritical[us_idx] = false;
+            in_super = true;
+            cur_super = critical_wsels[us_idx];
+        }
+
+        for step in 0..dm.saturating_sub(1) {
+            let (interval, inlet, outlet) = if flow_reverses {
+                let i = dm - 2 - step;
+                (i, i + 1, i)
             } else {
-                wsel_metric[i] = super_wsel[i];
+                (step, step, step + 1)
+            };
+            let q_inlet = densified_q[inlet];
+            let q_inlet_user = if raw_units == UnitSystem::USCustomary {
+                q_inlet / CFS_TO_CMS
+            } else {
+                q_inlet
+            };
+            let length = densified_stations[interval] - densified_stations[interval + 1];
+            let bridge_idx = bridge_at_interval.get(&interval).copied();
+            let culvert_indices = culvert_at_interval.get(&interval);
+            let inline_idx = inline_structure_at_interval.get(&interval).copied();
+
+            if let Some(c_indices) = culvert_indices {
+                let head = wsel_metric[inlet];
+                let (w_sup, results) = culverts(interval, c_indices).solve_outlet(head);
+                for (&c_idx, result) in c_indices.iter().zip(results) {
+                    super_culverts[c_idx] = Some(result);
+                }
+                if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                    wsel_metric[outlet] = w_sup;
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = w_sup;
+                } else if !sub_valid[outlet] {
+                    wsel_metric[outlet] = critical_wsels[outlet];
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = critical_wsels[outlet];
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                if in_super || !sub_valid[outlet] {
+                    let head = wsel_metric[inlet];
+                    let result = solve_four_sections(interval, b_idx, head, false);
+                    super_bridge_results[b_idx] = Some(result);
+                    let w_sup = result.wsel;
+                    if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                        wsel_metric[outlet] = w_sup;
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = w_sup;
+                    } else if !sub_valid[outlet] {
+                        wsel_metric[outlet] = critical_wsels[outlet];
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = critical_wsels[outlet];
+                    } else {
+                        in_super = false;
+                    }
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(b_idx) = bridge_idx {
+                if in_super || !sub_valid[outlet] {
+                    let head = wsel_metric[inlet];
+                    let tw_wsel_user =
+                        solve_legacy_bridge_tailwater(interval, b_idx, q_inlet_user, length, head);
+                    let w_sup = below_bridge(inlet, outlet, head, tw_wsel_user);
+                    if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                        wsel_metric[outlet] = w_sup;
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = w_sup;
+                    } else if !sub_valid[outlet] {
+                        wsel_metric[outlet] = critical_wsels[outlet];
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = critical_wsels[outlet];
+                    } else {
+                        in_super = false;
+                    }
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(is_idx) = inline_idx {
+                let head = wsel_metric[inlet];
+                let (w_sup, result) = weir(interval, is_idx).solve_outlet(head, raw_units);
+                super_weirs[is_idx] = Some(result);
+                if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                    wsel_metric[outlet] = w_sup;
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = w_sup;
+                } else if !sub_valid[outlet] {
+                    wsel_metric[outlet] = critical_wsels[outlet];
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = critical_wsels[outlet];
+                } else {
+                    in_super = false;
+                }
+            } else if !in_super {
+                // MIX_NEXT: search downstream for the next section without a valid subcritical answer.
+                if !sub_valid[outlet] {
+                    wsel_metric[outlet] = critical_wsels[outlet];
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = critical_wsels[outlet];
+                }
+            } else {
+                match solve_step_varying_flow_outcome(
+                    &densified_tables[inlet],
+                    densified_xs[inlet].as_ref(),
+                    structure_ineffective.get(&inlet),
+                    cur_super,
+                    &densified_tables[outlet],
+                    densified_xs[outlet].as_ref(),
+                    structure_ineffective.get(&outlet),
+                    densified_z_mins[outlet],
+                    ycs[outlet],
+                    densified_q[inlet].abs(),
+                    densified_q[outlet].abs(),
+                    &step_reach(interval),
+                    false,
+                    structure_adjacent_indices.contains(&inlet),
+                    structure_adjacent_indices.contains(&outlet),
+                ) {
+                    Some(outcome) if outcome.case != StandardStepCase::CriticalDepth => {
+                        if super_controls(outlet, outcome.wsel) {
+                            if outcome.case == StandardStepCase::MinimumError {
+                                min_error_nodes.insert(outlet);
+                            }
+                            wsel_metric[outlet] = outcome.wsel;
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = outcome.wsel;
+                        } else {
+                            in_super = false;
+                        }
+                    }
+                    Some(_) => {
+                        if sub_valid[outlet] {
+                            in_super = false;
+                        } else {
+                            wsel_metric[outlet] = critical_wsels[outlet];
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = critical_wsels[outlet];
+                        }
+                    }
+                    None => {
+                        if sub_valid[outlet] {
+                            in_super = false;
+                        } else {
+                            unbalanced_nodes.insert(outlet);
+                            wsel_metric[outlet] = critical_wsels[outlet];
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = critical_wsels[outlet];
+                        }
+                    }
+                }
             }
         }
     }
@@ -3451,13 +3551,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     // Keep only the failed steps of the profile that was chosen at each section.
     let unbalanced_nodes: std::collections::BTreeSet<usize> = sub_unbalanced_nodes
         .into_iter()
-        .filter(|&i| wsel_metric[i] == sub_wsel[i])
-        .chain(unbalanced_nodes.into_iter().filter(|&i| wsel_metric[i] == super_wsel[i]))
+        .filter(|&i| chose_subcritical[i])
+        .chain(unbalanced_nodes.into_iter().filter(|&i| !chose_subcritical[i]))
         .collect();
     let min_error_nodes: std::collections::BTreeSet<usize> = sub_min_error_nodes
         .into_iter()
-        .filter(|&i| wsel_metric[i] == sub_wsel[i])
-        .chain(min_error_nodes.into_iter().filter(|&i| wsel_metric[i] == super_wsel[i]))
+        .filter(|&i| chose_subcritical[i])
+        .chain(min_error_nodes.into_iter().filter(|&i| !chose_subcritical[i]))
         .collect();
 
     let bridge_results: Vec<Option<crate::solvers::bridge::four_section::FourSectionResult>> =
@@ -3465,30 +3565,31 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             .map(|b_idx| {
                 let i = bridge_face_intervals.get(b_idx).copied().flatten()?;
                 let solved = if flow_reverses { i + 1 } else { i };
-                let sub = regime == 0
-                    || (regime == 2
-                        && (wsel_metric[solved] - sub_wsel[solved]).abs()
-                            <= (wsel_metric[solved] - super_wsel[solved]).abs());
-                if sub { sub_bridge_results[b_idx] } else { super_bridge_results[b_idx] }
+                if chose_subcritical[solved] {
+                    sub_bridge_results[b_idx]
+                } else {
+                    super_bridge_results[b_idx]
+                }
             })
             .collect();
 
     // Report each structure from the profile chosen at its upstream section.
-    let from_subcritical = |i: usize| {
-        regime == 0
-            || (regime == 2
-                && (wsel_metric[i] - sub_wsel[i]).abs() < (wsel_metric[i] - super_wsel[i]).abs() + 1e-5)
-    };
     for (&i, c_indices) in &culvert_at_interval {
         let inlet = if flow_reverses { i + 1 } else { i };
-        for &c_idx in c_indices.iter().filter(|_| !from_subcritical(inlet)) {
-            sub_culverts[c_idx] = super_culverts[c_idx].take();
+        if !chose_subcritical[inlet] {
+            for &c_idx in c_indices {
+                if let Some(r) = super_culverts[c_idx].take() {
+                    sub_culverts[c_idx] = Some(r);
+                }
+            }
         }
     }
     for (&i, &is_idx) in &inline_structure_at_interval {
         let inlet = if flow_reverses { i + 1 } else { i };
-        if !from_subcritical(inlet) {
-            sub_weirs[is_idx] = super_weirs[is_idx];
+        if !chose_subcritical[inlet] {
+            if let Some(r) = super_weirs[is_idx] {
+                sub_weirs[is_idx] = Some(r);
+            }
         }
     }
     // A supercritical-only run never shows the deeper water a structure backs up.
@@ -8007,5 +8108,634 @@ mod tests {
 
         assert_eq!(outcome.case, StandardStepCase::CriticalDepth);
         assert!((outcome.wsel - ws_crit).abs() < 1e-9);
+    }
+
+    /// Build a rectangular channel cross section of width `width`, wall height `height`, Manning `n`,
+    /// bed elevation `bed`, at reach `station`, in `unit_system`.
+    fn rect_xs(
+        station: f64,
+        bed: f64,
+        width: f64,
+        height: f64,
+        n: f64,
+        unit_system: UnitSystem,
+    ) -> CrossSection {
+        CrossSection {
+            station,
+            x: vec![0.0, 0.0, width, width],
+            y: vec![bed + height, bed, bed, bed + height],
+            n_stations: vec![0.0],
+            n_values: vec![n],
+            unit_system,
+            is_overbank: None,
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.0),
+            coeff_expansion: Some(0.0),
+        }
+    }
+
+    /// Belanger conjugate depth y2* for a rectangular channel with unit discharge q = Q / b.
+    fn belanger_conjugate(y1: f64, q_unit: f64, g: f64) -> f64 {
+        let fr1_sq = (q_unit * q_unit) / (g * y1.powi(3));
+        0.5 * y1 * ((1.0 + 8.0 * fr1_sq).sqrt() - 1.0)
+    }
+
+    /// Steep-to-mild rectangular channel geometry: stations 500 -> 300 m at slope 0.025,
+    /// then 300 -> 0 m at slope 0.0005, spacing 20 m (26 sections), b = 10 m, n = 0.015.
+    fn steep_to_mild_rect_profile(unit_system: UnitSystem) -> (Vec<CrossSection>, Vec<f64>) {
+        let scale = if unit_system == UnitSystem::USCustomary { 1.0 / FT_TO_M } else { 1.0 };
+        let mut xss = Vec::new();
+        let mut beds = Vec::new();
+        for k in 0..=25 {
+            let sta_m = 500.0 - 20.0 * k as f64;
+            let bed_m = if sta_m >= 300.0 {
+                0.0005 * 300.0 + 0.025 * (sta_m - 300.0)
+            } else {
+                0.0005 * sta_m
+            };
+            xss.push(rect_xs(
+                sta_m * scale,
+                bed_m * scale,
+                10.0 * scale,
+                8.0 * scale,
+                0.015,
+                unit_system,
+            ));
+            beds.push(bed_m * scale);
+        }
+        (xss, beds)
+    }
+
+    #[test]
+    fn mixed_flow_steep_to_mild_jump_matches_conjugate_depth_metric_us_and_reversed() {
+        // Metric steep-to-mild rectangular channel: Q = 50 m^3/s, b = 10 m, q = 5 m^2/s.
+        // Critical depth yc = (q^2 / g)^(1/3) = (25 / 9.81)^(1/3) = 1.3659 m.
+        let q_m = 50.0;
+        let b_m = 10.0;
+        let q_unit_m = q_m / b_m;
+        let yc_m = (q_unit_m * q_unit_m / G_METRIC).cbrt();
+        let (xss_m, beds_m) = steep_to_mild_rect_profile(UnitSystem::Metric);
+        let n_sec = xss_m.len();
+        let ds_depth_m = 2.05; // < conjugate depth (~2.44 m) at slope break, so jump forms on mild reach
+
+        let base_metric = |regime: u8| SteadyInputs {
+            cross_sections: xss_m.clone(),
+            flow_rate: q_m,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds_m[n_sec - 1] + ds_depth_m),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        };
+        let sub_m = solve_steady(&base_metric(0));
+        let sup_m = solve_steady(&base_metric(1));
+        let mix_m = solve_steady(&base_metric(2));
+
+        // Locate the first subcritical section (the hydraulic jump).
+        let depths_m: Vec<f64> = mix_m.wsel.iter().zip(&beds_m).map(|(w, z)| w - z).collect();
+        let jump_idx = depths_m
+            .iter()
+            .position(|&d| d > yc_m)
+            .expect("hydraulic jump must occur on the mild reach");
+        assert!(
+            jump_idx > 10 && jump_idx < n_sec - 1,
+            "jump should occur inside the mild reach (after slope break at idx 10), got idx {jump_idx}"
+        );
+
+        // Upstream of jump: supercritical, and Belanger conjugate depth exceeds the subcritical depth.
+        for i in 0..jump_idx {
+            assert!(
+                depths_m[i] < yc_m,
+                "section {i} upstream of jump should be supercritical: d={:.4}, yc={:.4}",
+                depths_m[i],
+                yc_m
+            );
+            assert!(
+                (mix_m.wsel[i] - sup_m.wsel[i]).abs() < 1e-6,
+                "section {i} upstream of jump should match supercritical profile"
+            );
+            let y2_conj = belanger_conjugate(depths_m[i], q_unit_m, G_METRIC);
+            let y_sub = sub_m.wsel[i] - beds_m[i];
+            if y_sub > yc_m + 1e-3 {
+                assert!(
+                    y2_conj > y_sub,
+                    "section {i} before jump: conjugate {y2_conj:.4} must exceed subcritical {y_sub:.4}"
+                );
+            }
+        }
+        // At and downstream of jump: subcritical, and at the jump section the subcritical depth
+        // is at least the Belanger conjugate of the arriving supercritical depth.
+        let y1_at_jump = sup_m.wsel[jump_idx] - beds_m[jump_idx];
+        let y2_conj_jump = belanger_conjugate(y1_at_jump, q_unit_m, G_METRIC);
+        let y_sub_jump = mix_m.wsel[jump_idx] - beds_m[jump_idx];
+        assert!(
+            y_sub_jump >= y2_conj_jump - 1e-3,
+            "at jump idx {jump_idx}: subcritical depth {y_sub_jump:.4} must be >= conjugate {y2_conj_jump:.4}"
+        );
+        for i in jump_idx..n_sec {
+            assert!(
+                depths_m[i] > yc_m,
+                "section {i} downstream of jump should be subcritical: d={:.4}, yc={:.4}",
+                depths_m[i],
+                yc_m
+            );
+            assert!(
+                (mix_m.wsel[i] - sub_m.wsel[i]).abs() < 1e-6,
+                "section {i} downstream of jump should match subcritical profile"
+            );
+        }
+
+        // Same channel in US Customary units: every section must match metric / FT_TO_M and jump at same index.
+        let (xss_us, beds_us) = steep_to_mild_rect_profile(UnitSystem::USCustomary);
+        let q_us = q_m / CFS_TO_CMS;
+        let mix_us = solve_steady(&SteadyInputs {
+            cross_sections: xss_us,
+            flow_rate: q_us,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds_us[n_sec - 1] + ds_depth_m / FT_TO_M),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        let yc_us = yc_m / FT_TO_M;
+        let jump_idx_us = mix_us
+            .wsel
+            .iter()
+            .zip(&beds_us)
+            .position(|(w, z)| w - z > yc_us)
+            .expect("US jump");
+        assert_eq!(jump_idx_us, jump_idx, "US and metric jump index must match");
+        for i in 0..n_sec {
+            let expected_ft = mix_m.wsel[i] / FT_TO_M;
+            assert!(
+                (mix_us.wsel[i] - expected_ft).abs() < 5e-3,
+                "US vs metric mismatch at idx {i}: got {:.4} ft, expected {:.4} ft",
+                mix_us.wsel[i],
+                expected_ft
+            );
+        }
+
+        // Same channel with reversed flow (Q = -50 m^3/s) on mirrored geometry: must mirror exactly.
+        let mut xss_rev = Vec::with_capacity(n_sec);
+        for k in 0..n_sec {
+            let orig = n_sec - 1 - k;
+            let sta_rev = 500.0 - xss_m[orig].station;
+            xss_rev.push(rect_xs(sta_rev, beds_m[orig], b_m, 8.0, 0.015, UnitSystem::Metric));
+        }
+        // In reversed flow (Q < 0): flow enters at lowest station (downstream_bc) and leaves at
+        // highest station (upstream_bc).
+        let mix_rev = solve_steady(&SteadyInputs {
+            cross_sections: xss_rev,
+            flow_rate: -q_m,
+            num_slices: Some(100),
+            regime: 2,
+            upstream_bc_type: Some(0),
+            upstream_wsel: Some(beds_m[n_sec - 1] + ds_depth_m),
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        for i in 0..n_sec {
+            let mirrored = mix_rev.wsel[n_sec - 1 - i];
+            assert!(
+                (mirrored - mix_m.wsel[i]).abs() < 1e-4,
+                "reversed flow must mirror forward at idx {i}: rev={mirrored:.5}, fwd={:.5}",
+                mix_m.wsel[i]
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_flow_all_subcritical_equals_regime0_and_all_supercritical_equals_regime1() {
+        // Compound channel with overbanks (beta > 1) so subdivided conveyance is exercised too.
+        let compound_xs = |station: f64, bed: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 20.0, 20.0, 30.0, 30.0, 50.0, 50.0],
+            y: vec![bed + 6.0, bed + 1.2, bed + 1.2, bed, bed, bed + 1.2, bed + 1.2, bed + 6.0],
+            n_stations: vec![0.0, 20.0, 30.0],
+            n_values: vec![0.08, 0.025, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, true, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+        };
+
+        // 1. Subcritical everywhere (mild slope S = 0.0005): regime 2 must equal regime 0 bit-for-bit.
+        let mild_xss: Vec<CrossSection> =
+            (0..=10).map(|k| compound_xs(500.0 - 50.0 * k as f64, 0.0005 * (500.0 - 50.0 * k as f64))).collect();
+        let mild_inputs = |regime: u8| SteadyInputs {
+            cross_sections: mild_xss.clone(),
+            flow_rate: 40.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.0005),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.0005),
+            ..Default::default()
+        };
+        let sub_only = solve_steady(&mild_inputs(0));
+        let mix_mild = solve_steady(&mild_inputs(2));
+        assert_eq!(mix_mild.wsel, sub_only.wsel, "subcritical-everywhere mixed flow must equal regime 0");
+
+        // 2. Supercritical everywhere (steep slope S = 0.03): regime 2 must equal regime 1 bit-for-bit.
+        let steep_xss: Vec<CrossSection> =
+            (0..=10).map(|k| compound_xs(500.0 - 50.0 * k as f64, 0.03 * (500.0 - 50.0 * k as f64))).collect();
+        let steep_inputs = |regime: u8| SteadyInputs {
+            cross_sections: steep_xss.clone(),
+            flow_rate: 40.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.03),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        };
+        let sup_only = solve_steady(&steep_inputs(1));
+        let mix_steep = solve_steady(&steep_inputs(2));
+        assert_eq!(
+            mix_steep.wsel, sup_only.wsel,
+            "supercritical-everywhere mixed flow must equal regime 1"
+        );
+    }
+
+    #[test]
+    fn specific_force_includes_hecras_beta_and_mix_next_restarts_after_jump() {
+        // 1. Hand-worked beta and specific force on a symmetric compound channel:
+        //    LOB [0, 20] bed = 1.0, n = 0.10; CH [20, 30] trapezoidal bottom [21, 29] bed = 0.0, n = 0.03;
+        //    ROB [30, 50] bed = 1.0, n = 0.10. Banks at x = 20 and x = 30 are cleanly separated from
+        //    the wetted sloped channel banks (which lie strictly inside (20, 30) with n = 0.03).
+        //    At WSEL = 2.0 m:
+        //      LOB/ROB: A = 20*1 = 20 m^2, P = 20 + 1 = 21 m (outer vertical wall), K = (1/0.10)*A*(A/P)^(2/3)
+        //      CH:      A = 10*1 + 0.5*(10+8)*1 = 19 m^2, P = 8 + 2*sqrt(2), K = (1/0.03)*A*(A/P)^(2/3)
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 20.0, 21.0, 29.0, 30.0, 50.0, 50.0],
+            y: vec![5.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 5.0],
+            n_stations: vec![0.0, 20.0, 30.0],
+            n_values: vec![0.10, 0.03, 0.10],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: None,
+            coeff_expansion: None,
+        };
+        let table = xs.generate_lookup_table(100);
+        let row = geometry_row_at_elevation(&table, Some(&xs), 2.0, None, None);
+        let a_ob = 20.0_f64;
+        let p_ob = 21.0_f64;
+        let k_ob = (1.0 / 0.10) * a_ob * (a_ob / p_ob).powf(2.0 / 3.0);
+        let a_ch = 19.0_f64;
+        let p_ch = 8.0_f64 + 2.0 * 2.0_f64.sqrt();
+        let k_ch = (1.0 / 0.03) * a_ch * (a_ch / p_ch).powf(2.0 / 3.0);
+        let a_tot = a_ob + a_ch + a_ob;
+        let k_tot = k_ob + k_ch + k_ob;
+        let expected_beta = (a_tot / (k_tot * k_tot)) * (2.0 * k_ob * k_ob / a_ob + k_ch * k_ch / a_ch);
+        assert!(
+            expected_beta > 1.5,
+            "compound section should have significant beta > 1.5, got {expected_beta}"
+        );
+        assert!(
+            (row.beta - expected_beta).abs() < 1e-3,
+            "GeometryRow.beta {:.4} should match hand formula {:.4}",
+            row.beta,
+            expected_beta
+        );
+        let q = 80.0_f64;
+        // Hydrostatic moment int A(y) dy from 0 to 2:
+        //   CH bottom trapezoid [0..1] below y=2: 8*(2*1 - 0.5) + 2*(1*1*(2 - 2/3))? Exact:
+        //   on [20, 21]: depth rises linearly from 1 to 2 -> dx*(d1^2 + d1*d2 + d2^2)/6 = 1*(1+2+4)/6 = 7/6 (x2 sides = 7/3)
+        //   on [21, 29]: depth = 2 -> 8 * 0.5 * 4 = 16
+        //   on LOB+ROB: 2 * (20 * 0.5 * 1^2) = 20
+        let expected_moment = 20.0 + 16.0 + 7.0 / 3.0;
+        let expected_sf = expected_beta * q * q / (G_METRIC * a_tot) + expected_moment;
+        let got_sf = specific_force_at_elevation(&table, Some(&xs), 2.0, q, None, None);
+        assert!(
+            (got_sf - expected_sf).abs() < 0.05,
+            "specific force {:.4} should match hand formula with beta {:.4}",
+            got_sf,
+            expected_sf
+        );
+
+        // 2. Two steep chutes separated by a mild pool (steep -> mild -> steep -> mild) verifies MIX_NEXT
+        //    restarts the second supercritical profile from critical depth after the first jump.
+        let mut xss = Vec::new();
+        let mut beds = Vec::new();
+        // 0..=4: steep (S=0.03), 5..=14: mild (S=0.0005), 15..=20: steep (S=0.03), 21..=28: mild (S=0.0005)
+        let slopes = |k: usize| -> f64 {
+            if k < 4 || (14..20).contains(&k) { 0.03 } else { 0.0005 }
+        };
+        let n_pts = 29;
+        let mut z = vec![0.0; n_pts];
+        for k in (0..n_pts - 1).rev() {
+            z[k] = z[k + 1] + 20.0 * slopes(k);
+        }
+        for k in 0..n_pts {
+            let sta = 20.0 * (n_pts - 1 - k) as f64;
+            xss.push(rect_xs(sta, z[k], 10.0, 8.0, 0.015, UnitSystem::Metric));
+            beds.push(z[k]);
+        }
+        let q_chute = 50.0;
+        let yc = (25.0 / G_METRIC).cbrt();
+        let res = solve_steady(&SteadyInputs {
+            cross_sections: xss,
+            flow_rate: q_chute,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds[n_pts - 1] + 2.3),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        let d: Vec<f64> = res.wsel.iter().zip(&beds).map(|(w, b)| w - b).collect();
+        // Chute 1 is supercritical, mild pool 1 jumps to subcritical, chute 2 restarts supercritical via MIX_NEXT,
+        // and mild pool 2 jumps back to subcritical.
+        assert!(d[3] < yc - 0.1, "chute 1 should be supercritical, d={:.3}", d[3]);
+        assert!(d[12] > yc + 0.1, "mild pool 1 should be subcritical, d={:.3}", d[12]);
+        assert!(d[18] < yc - 0.1, "chute 2 should restart supercritical via MIX_NEXT, d={:.3}", d[18]);
+        assert!(d[n_pts - 1] > yc + 0.1, "mild pool 2 should jump back to subcritical, d={:.3}", d[n_pts - 1]);
+    }
+
+    #[test]
+    fn mixed_flow_varying_discharge_and_densified_sections() {
+        // 1. Varying flow along a steep-to-mild rectangular channel: Q increases from 40 to 55 m^3/s
+        //    at idx 6 on the steep reach. Check interior jump on the mild reach and exact reversed mirror.
+        let (xss, beds) = steep_to_mild_rect_profile(UnitSystem::Metric);
+        let n_sec = xss.len();
+        let flows: Vec<f64> = (0..n_sec).map(|k| if k < 6 { 40.0 } else { 55.0 }).collect();
+        let ds_depth = 2.15;
+        let fwd = solve_steady(&SteadyInputs {
+            cross_sections: xss.clone(),
+            flow_rate: flows[0],
+            flow_rates: Some(flows.clone()),
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds[n_sec - 1] + ds_depth),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        let yc_ds = ((55.0_f64 / 10.0).powi(2) / G_METRIC).cbrt();
+        let jump_idx = fwd
+            .wsel
+            .iter()
+            .zip(&beds)
+            .enumerate()
+            .position(|(i, (w, z))| i >= 10 && w - z > yc_ds)
+            .expect("jump on mild reach with Q=55");
+        assert!(jump_idx > 10 && jump_idx < n_sec - 1, "expected interior jump, got {jump_idx}");
+
+        // Mirror geometry and negative flows; must mirror forward levels.
+        let mut xss_rev = Vec::with_capacity(n_sec);
+        let mut flows_rev = Vec::with_capacity(n_sec);
+        for k in 0..n_sec {
+            let orig = n_sec - 1 - k;
+            xss_rev.push(rect_xs(500.0 - xss[orig].station, beds[orig], 10.0, 8.0, 0.015, UnitSystem::Metric));
+            flows_rev.push(-flows[orig]);
+        }
+        let rev = solve_steady(&SteadyInputs {
+            cross_sections: xss_rev,
+            flow_rate: flows_rev[0],
+            flow_rates: Some(flows_rev),
+            num_slices: Some(100),
+            regime: 2,
+            upstream_bc_type: Some(0),
+            upstream_wsel: Some(beds[n_sec - 1] + ds_depth),
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        for i in 0..n_sec {
+            assert!(
+                (rev.wsel[n_sec - 1 - i] - fwd.wsel[i]).abs() < 1e-3,
+                "varying-Q reversed mirror mismatch at {i}: {:.4} vs {:.4}",
+                rev.wsel[n_sec - 1 - i],
+                fwd.wsel[i]
+            );
+        }
+
+        // 2. Densified (interpolated) sections with max_spacing on a compound steep-to-mild reach
+        //    (exercises interpolated GeometryRow.beta where densified_xs[i] is None; overbanks are
+        //    wet across the jump so beta > 1). Must match an explicitly spaced 16-section reach.
+        let compound = |sta: f64, bed: f64| CrossSection {
+            station: sta,
+            x: vec![0.0, 0.0, 15.0, 15.0, 25.0, 25.0, 40.0, 40.0],
+            y: vec![bed + 6.0, bed + 1.4, bed + 1.4, bed, bed, bed + 1.4, bed + 1.4, bed + 6.0],
+            n_stations: vec![0.0, 15.0, 25.0],
+            n_values: vec![0.08, 0.015, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.0),
+            coeff_expansion: Some(0.0),
+        };
+        let coarse_xss = vec![
+            compound(300.0, 6.08),
+            compound(100.0, 0.08),
+            compound(0.0, 0.0),
+        ];
+        let explicit_xss: Vec<CrossSection> = (0..=15)
+            .map(|k| {
+                let sta = 300.0 - 20.0 * k as f64;
+                let bed = if sta >= 100.0 { 0.08 + 0.03 * (sta - 100.0) } else { 0.0008 * sta };
+                compound(sta, bed)
+            })
+            .collect();
+        let densified = solve_steady(&SteadyInputs {
+            cross_sections: coarse_xss,
+            flow_rate: 60.0,
+            num_slices: Some(100),
+            regime: 2,
+            max_spacing: Some(20.0),
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.95),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        let explicit = solve_steady(&SteadyInputs {
+            cross_sections: explicit_xss,
+            flow_rate: 60.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.95),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        assert!(densified.wsel.iter().all(|w| w.is_finite()));
+        assert!(densified.wsel[0] < densified.critical_wsel[0], "steep upstream end should be supercritical");
+        assert!(densified.wsel[1] > densified.critical_wsel[1], "jump lands on subcritical mild reach");
+        assert!(densified.wsel[2] > densified.critical_wsel[2], "mild downstream end should be subcritical");
+        for (coarse_i, explicit_i) in [(0, 0), (1, 10), (2, 15)] {
+            assert!(
+                (densified.wsel[coarse_i] - explicit.wsel[explicit_i]).abs() < 1e-4,
+                "densified section {coarse_i} ({:.5}) must match explicit reach ({:.5})",
+                densified.wsel[coarse_i],
+                explicit.wsel[explicit_i]
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_flow_structures_bridge_culvert_and_inline_weir() {
+        // 1. Inline weir on a mild rectangular channel with low tailwater: subcritical pool upstream,
+        //    supercritical jet immediately below the weir, hydraulic jump downstream.
+        let n_sec = 10;
+        let xss_weir: Vec<CrossSection> = (0..n_sec)
+            .map(|k| {
+                let sta = 200.0 - 20.0 * k as f64;
+                rect_xs(sta, 0.0005 * sta, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let weir_low_tw = solve_steady(&SteadyInputs {
+            cross_sections: xss_weir.clone(),
+            flow_rate: 25.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.3),
+            inline_structure_stations: Some(vec![150.0]), // between idx 2 (160) and idx 3 (140)
+            inline_structure_crest_elevs: Some(vec![2.6]),
+            inline_structure_weir_lengths: Some(vec![10.0]),
+            inline_structure_weir_coeffs: Some(vec![1.6]),
+            ..Default::default()
+        });
+        assert!(
+            weir_low_tw.wsel[2] > weir_low_tw.critical_wsel[2] + 1.0,
+            "weir upstream pool must be deep subcritical"
+        );
+        assert!(
+            weir_low_tw.wsel[3] < weir_low_tw.critical_wsel[3] - 0.1,
+            "weir low tailwater must sweep out into supercritical jet at outlet: ws={:.3}, crit={:.3}",
+            weir_low_tw.wsel[3],
+            weir_low_tw.critical_wsel[3]
+        );
+        assert!(
+            weir_low_tw.wsel[n_sec - 1] > weir_low_tw.critical_wsel[n_sec - 1],
+            "downstream tailwater must jump back to subcritical"
+        );
+        assert!(
+            (weir_low_tw.inline_structure_wsel_inlet.as_ref().unwrap()[0] - weir_low_tw.wsel[2]).abs() < 1e-3,
+            "inline weir report must come from the chosen subcritical upstream profile"
+        );
+
+        // Drowned inline weir (high tailwater): regime 2 must equal regime 0 exactly.
+        let weir_high = |regime: u8| SteadyInputs {
+            cross_sections: xss_weir.clone(),
+            flow_rate: 25.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(4.5),
+            inline_structure_stations: Some(vec![150.0]),
+            inline_structure_crest_elevs: Some(vec![2.6]),
+            inline_structure_weir_lengths: Some(vec![10.0]),
+            inline_structure_weir_coeffs: Some(vec![1.6]),
+            ..Default::default()
+        };
+        assert_eq!(
+            solve_steady(&weir_high(2)).wsel,
+            solve_steady(&weir_high(0)).wsel,
+            "drowned inline weir in mixed flow must match regime 0"
+        );
+
+        // 2. Culvert discharging onto a steep-to-mild channel: subcritical headwater pool,
+        //    supercritical exit below culvert, hydraulic jump downstream.
+        let xss_culv: Vec<CrossSection> = (0..n_sec)
+            .map(|k| {
+                let sta = 200.0 - 20.0 * k as f64;
+                let bed = if sta >= 160.0 { 1.5 + 0.001 * (sta - 160.0) } else { 0.0005 * sta };
+                rect_xs(sta, bed, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let culv_res = solve_steady(&SteadyInputs {
+            cross_sections: xss_culv,
+            flow_rate: 20.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.3),
+            culvert_stations: Some(vec![150.0]), // between idx 2 (160) and idx 3 (140)
+            culvert_shape_types: Some(vec![1]),  // box
+            culvert_spans: Some(vec![3.0]),
+            culvert_rises: Some(vec![2.5]),
+            culvert_lengths: Some(vec![18.0]),
+            culvert_roughness_ns: Some(vec![0.013]),
+            culvert_z_ups: Some(vec![1.5]),
+            culvert_z_downs: Some(vec![0.07]),
+            culvert_barrels: Some(vec![1]),
+            ..Default::default()
+        });
+        assert!(culv_res.wsel[2] > culv_res.critical_wsel[2], "culvert inlet must be subcritical");
+        assert!(
+            culv_res.wsel[3] < culv_res.critical_wsel[3],
+            "steep culvert must exit supercritically: ws={:.3}, crit={:.3}",
+            culv_res.wsel[3],
+            culv_res.critical_wsel[3]
+        );
+        assert!(
+            culv_res.wsel[n_sec - 1] > culv_res.critical_wsel[n_sec - 1],
+            "tailwater must jump back to subcritical"
+        );
+        assert!(
+            !culv_res.culvert_control_types.as_ref().unwrap()[0].is_empty(),
+            "culvert control type must be reported"
+        );
+
+        // 3. Four-section bridge on a steep channel (Class C supercritical through bridge):
+        //    explicit profile record must report "low_c" from the supercritical bridge result.
+        let xss_br: Vec<CrossSection> = (0..6)
+            .map(|k| {
+                let sta = 100.0 - 20.0 * k as f64;
+                rect_xs(sta, 0.03 * sta, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let br_res = solve_steady(&SteadyInputs {
+            cross_sections: xss_br,
+            flow_rate: 45.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.03),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            bridge_stations: Some(vec![50.0]), // between idx 2 (60) and idx 3 (40)
+            bridge_computation_methods: Some(vec![1]),
+            bridge_low_flow_methods: Some(vec![3]),
+            bridge_upstream_distances: Some(vec![5.0]),
+            bridge_lengths: Some(vec![10.0]),
+            bridge_deck_stations: Some(vec![vec![0.0, 10.0]]),
+            bridge_deck_low_elevations: Some(vec![vec![6.0, 6.0]]),
+            bridge_deck_high_elevations: Some(vec![vec![7.0, 7.0]]),
+            bridge_deck_stations_downstream: Some(vec![vec![0.0, 10.0]]),
+            bridge_deck_low_elevations_downstream: Some(vec![vec![6.0, 6.0]]),
+            bridge_deck_high_elevations_downstream: Some(vec![vec![7.0, 7.0]]),
+            ..Default::default()
+        });
+        assert!(br_res.wsel[2] < br_res.critical_wsel[2], "bridge approach must be supercritical");
+        assert!(br_res.wsel[3] < br_res.critical_wsel[3], "bridge exit must be supercritical");
+        assert_eq!(
+            br_res.bridge_flow_types,
+            Some(vec!["low_c".to_string()]),
+            "supercritical flow through four-section bridge must report low_c"
+        );
     }
 }

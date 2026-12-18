@@ -19,3 +19,4 @@ pub use processor::{
     BlockedObstruction, CrossSection, DEFAULT_COEFF_CONTRACTION, DEFAULT_COEFF_EXPANSION,
     GeometryRow, GeometryTable, IneffectiveBlock, IneffectiveFlowAreas, obstruction_top_at,
 };
+pub(crate) use processor::momentum_beta;

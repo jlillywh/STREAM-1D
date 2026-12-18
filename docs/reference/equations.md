@@ -38,8 +38,13 @@ Section 3 is the junction section and $i$ runs over the last sections of the rea
 `tributaries` takes any number of reaches. Each one is a complete set of steady inputs with its own flow, structures and `tributaries`, plus the station where it joins, the method, its distance and its angle. Flows below a junction are the river's own flow plus everything that has joined. Results come back in `tributaries` in the same order.
 
 ### 3. Mixed Regime Selection (Specific Force / Momentum)
-For mixed regime profiles (`regime = 2`), subcritical and supercritical sweeps are both computed; at each cross-section the result with the **higher specific force** is selected:
-$$M = \frac{Q^2}{g A} + A \bar{y}, \quad A \bar{y} = \int_{Y_{min}}^{WSEL} A(y) dy$$
+For mixed regime profiles (`regime = 2`), selection follows the HEC-RAS mixed-flow procedure:
+
+1. **Subcritical sweep:** Solve from downstream to upstream, recording at each section whether the energy equation balanced (`valid`) or fell back to critical depth or minimum-error (`invalid`). Neither fallback competes with a valid supercritical answer.
+2. **Supercritical pass and `MIX_NEXT` restarts:** Start at the upstream boundary if the upstream boundary condition is supercritical and either beats a valid subcritical answer by specific force or has no valid subcritical answer. Otherwise, scan downstream for the first section without a valid subcritical answer and start a supercritical profile there from critical depth.
+3. **Specific force comparison:** Where both a valid subcritical answer and a supercritical answer exist, compare specific force with the HEC-RAS momentum coefficient $\beta$:
+$$SF = \frac{\beta Q^2}{g A_m} + A_t \bar{y}, \qquad \beta = \frac{A_m}{K_t^2} \sum_{j \in \{\text{LOB, CH, ROB}\}} \frac{K_j^2}{A_{m,j}}, \qquad A_t \bar{y} = \int_{Y_{\min}}^{WSEL} A_t(y)\,dy$$
+where $A_m$ is the active flow area and $A_t$ is the total submerged area including ineffective flow storage. If $SF_{\text{sub}} \ge SF_{\text{super}}$, a hydraulic jump occurs and the solver resumes scanning downstream (`MIX_NEXT`) for the next invalid subcritical section. At bridges, culverts and inline structures, supercritical flow can also start below a choked crossing or drop, and structure reporting uses the explicit per-section record of which profile was chosen. Reversed flow ($Q < 0$) mirrors the sweep directions and boundary roles.
 
 ### 4. Unsteady Flow
 

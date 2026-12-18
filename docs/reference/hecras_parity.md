@@ -78,7 +78,8 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Example 12, dam with 15 radial gates and an ogee spillway, seven flows | within 0.03 ft; gate flow within 1.2% |
 | Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
 | Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |
-| Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
+| Example 1, Critical Creek, steep reach (p01, 12 sections, subcritical) | 0.007 ft mean, 0.037 ft maximum |
+| Example 1, Critical Creek, modified geometry (p02, 63 sections, mixed flow) | 0.007 ft mean, 0.115 ft maximum (61 of 63 sections within 0.02 ft) |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 

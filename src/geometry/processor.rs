@@ -351,6 +351,24 @@ impl IneffectiveFlowAreas {
     }
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+/// HEC-RAS momentum coefficient beta = (A_m / K_t^2) * sum(K_j^2 / A_j) across LOB, CH, ROB.
+pub(crate) fn momentum_beta(k: [f64; 3], areas: [f64; 3], total_k: f64, total_area: f64) -> f64 {
+    if total_k <= 1e-9 || total_area <= 1e-9 {
+        return 1.0;
+    }
+    let sum: f64 = k
+        .iter()
+        .zip(&areas)
+        .filter(|(_, &a)| a > 1e-9)
+        .map(|(k, a)| k.powi(2) / a)
+        .sum();
+    (sum * total_area / total_k.powi(2)).max(1.0)
+}
+
 /// A single row in the hydraulic lookup table.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GeometryRow {
@@ -367,6 +385,9 @@ pub struct GeometryRow {
     pub active_channel_area: f64,
     /// Velocity distribution coefficient alpha.
     pub alpha: f64,
+    /// Momentum distribution coefficient beta.
+    #[serde(default = "default_one")]
+    pub beta: f64,
     /// Share of `conveyance` carried by the left overbank (0 when not subdivided).
     #[serde(default)]
     pub conveyance_left: f64,
@@ -673,6 +694,7 @@ impl CrossSection {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             };
@@ -1002,6 +1024,12 @@ impl CrossSection {
             1.0
         };
 
+        let beta = if is_subdivided {
+            momentum_beta([k_lob, k_ch, k_rob], [a_lob, a_ch, a_rob], conveyance, active_area)
+        } else {
+            1.0
+        };
+
         let zones = ZoneSplit {
             storage,
             active: [a_lob, a_ch, a_rob],
@@ -1017,6 +1045,7 @@ impl CrossSection {
             active_area,
             active_channel_area,
             alpha,
+            beta,
             conveyance_left: if is_subdivided { k_lob } else { 0.0 },
             conveyance_right: if is_subdivided { k_rob } else { 0.0 },
         };
@@ -1214,7 +1243,8 @@ pub fn conveyance_derivative_at_elevation(
     (k_plus - k_minus) / (2.0 * dy)
 }
 
-/// Specific force M = Q²/(g·A_flow) + ∫ A(y) dy (ineffective-aware when modifiers apply).
+/// Specific force SF = beta * Q^2 / (g * A_m) + A_t * y_bar (HEC-RAS Ch. 4 definition,
+/// using active flow area A_m and total submerged area moment A_t * y_bar including ineffective storage).
 pub fn specific_force_at_elevation(
     table: &GeometryTable,
     xs: Option<&CrossSection>,
@@ -1229,7 +1259,7 @@ pub fn specific_force_at_elevation(
         return f64::INFINITY;
     }
     let area_moment = area_moment_at_elevation(table, xs, elev, ineffective_override, guide_banks);
-    (q * q) / (G_METRIC * flow_area) + area_moment
+    (row.beta * q * q) / (G_METRIC * flow_area) + area_moment
 }
 
 impl CrossSection {
@@ -1367,6 +1397,7 @@ impl GeometryRow {
             active_area: mix(self.active_area, upper.active_area),
             active_channel_area: mix(self.active_channel_area, upper.active_channel_area),
             alpha: mix(self.alpha, upper.alpha),
+            beta: mix(self.beta, upper.beta),
             conveyance_left: mix(self.conveyance_left, upper.conveyance_left),
             conveyance_right: mix(self.conveyance_right, upper.conveyance_right),
         }
@@ -1389,6 +1420,7 @@ impl GeometryTable {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             };
@@ -1438,6 +1470,7 @@ impl GeometryTable {
                 active_area: last.active_area + last.top_width * dy,
                 active_channel_area: last.active_channel_area + last.top_width * dy,
                 alpha: last.alpha,
+                beta: last.beta,
                 conveyance_left: last.conveyance_left * conveyance_ratio,
                 conveyance_right: last.conveyance_right * conveyance_ratio,
             };
@@ -1567,6 +1600,7 @@ pub fn interpolate_geometry_table(
             active_area: mix(|r| r.active_area),
             active_channel_area: mix(|r| r.active_channel_area),
             alpha: mix(|r| r.alpha),
+            beta: mix(|r| r.beta),
             conveyance_left: mix(|r| r.conveyance_left),
             conveyance_right: mix(|r| r.conveyance_right),
         }
@@ -2315,6 +2349,7 @@ mod tests {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             }],

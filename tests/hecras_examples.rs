@@ -243,3 +243,46 @@ fn hecras_junction_momentum_suite() {
         }
     }
 }
+
+#[derive(serde::Deserialize)]
+struct CriticalCreekMixedFixture {
+    river_stations: Vec<String>,
+    payload: SteadyInputs,
+    hecras_wsel: Vec<f64>,
+    hecras_critical_wsel: Vec<f64>,
+}
+
+/// Example 1 (Critical Creek, plan p02 Modified Geometry Conditions, 63 sections, Mixed Flow).
+/// Multiple supercritical chutes, MIX_NEXT restarts from critical depth, hydraulic jumps selected
+/// with momentum coefficient beta, and varying discharge (9000 -> 9500 cfs).
+#[test]
+fn hecras_critical_creek_mixed() {
+    let json = include_str!("../verification/fixtures/hecras_critical_creek_mixed.json");
+    let fixture: CriticalCreekMixedFixture = serde_json::from_str(json).expect("fixture");
+    let result = solve_steady(&fixture.payload);
+    assert_eq!(result.wsel.len(), fixture.hecras_wsel.len());
+    assert_eq!(result.critical_wsel.len(), fixture.hecras_critical_wsel.len());
+
+    let diffs: Vec<f64> = result
+        .wsel
+        .iter()
+        .zip(&fixture.hecras_wsel)
+        .map(|(got, exp)| (got - exp).abs())
+        .collect();
+    let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+    let max = diffs.iter().copied().fold(0.0, f64::max);
+    println!("critical_creek_p02_mixed: mean {mean:.4} ft, max {max:.4} ft over {} sections", diffs.len());
+    assert!(mean <= 0.02, "mean diff {mean:.4} ft exceeds 0.02 ft");
+    assert!(max <= 0.15, "max diff {max:.4} ft exceeds 0.15 ft");
+
+    // Every section except RS 7.8 and 7.6 (where HEC-RAS hits 20 secant trials on a subcritical
+    // kink while bisection balances) must agree within 0.03 ft.
+    for (i, (&d, rm)) in diffs.iter().zip(&fixture.river_stations).enumerate() {
+        if rm != "7.8" && rm != "7.6" {
+            assert!(
+                d <= 0.03,
+                "Critical Creek p02 RS {rm} (idx {i}): diff {d:.4} ft exceeds 0.03 ft"
+            );
+        }
+    }
+}

@@ -1349,9 +1349,7 @@ fn integrate(
             .filter(|(_, &a)| a > 1e-9)
             .map(|(k, a)| k.powi(3) / a.powi(2))
             .sum();
-        let pressure: f64 =
-            k.iter().zip(&areas).filter(|(_, &a)| a > 1e-9).map(|(k, a)| k.powi(2) / a).sum();
-        out.beta = (pressure * out.area / out.conveyance.powi(2)).max(1.0);
+        out.beta = crate::geometry::momentum_beta(k, areas, out.conveyance, out.area);
         out.alpha = (sum * out.area.powi(2) / out.conveyance.powi(3)).max(1.0);
     }
     out
