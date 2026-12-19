@@ -788,9 +788,126 @@ def build_a16(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a02_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    boundaries: Sequence[BoundarySpec],
+    *,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build one A02 case: same A01 trapezoidal channel with explicit downstream BCs."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A02"
+
+    river = "TrapChan"
+    reach = "Main"
+    n_sections = 11
+    dx = 500.0
+    s0 = 0.0008
+    z_down = 100.0
+    manning_n = 0.035
+    bottom_width = 20.0
+    side_slope = 2.0
+    depth = 50.0
+    total_width = bottom_width + 2.0 * side_slope * depth  # 220.0 ft
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = z_down + s0 * dist_from_ds
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(
+            z0,
+            bottom_width=bottom_width,
+            side_slope=side_slope,
+            depth=depth,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[
+                    (0.0, manning_n),
+                    (side_slope * depth, manning_n),
+                    (side_slope * depth + bottom_width, manning_n),
+                ],
+                banks=(0.0, total_width),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5"]
+    flows = [150.0, 500.0, 1500.0, 3500.0, 7000.0]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A02: Engine downstream boundaries (normal depth, steep normal->critical, critical, known WS)."""
+    n_prof = 5
+    return [
+        build_a02_case(
+            "lad_A02_normal",
+            "A02 Downstream BC - Normal Depth (S=0.0008)",
+            "A02_Normal",
+            [BoundarySpec(up_type=0, dn_type=3, dn_val=0.0008) for _ in range(n_prof)],
+            work_root=work_root,
+        ),
+        build_a02_case(
+            "lad_A02_normal_steep",
+            "A02 Downstream BC - Steep Normal Depth (S=0.025 -> Critical)",
+            "A02_NormStp",
+            [BoundarySpec(up_type=0, dn_type=3, dn_val=0.025) for _ in range(n_prof)],
+            work_root=work_root,
+        ),
+        build_a02_case(
+            "lad_A02_critical",
+            "A02 Downstream BC - Critical Depth",
+            "A02_Crit",
+            [BoundarySpec(up_type=0, dn_type=2) for _ in range(n_prof)],
+            work_root=work_root,
+        ),
+        build_a02_case(
+            "lad_A02_known",
+            "A02 Downstream BC - Known WSEL (below yc, M2, M1)",
+            "A02_Known",
+            [
+                BoundarySpec(up_type=0, dn_type=1, dn_val=100.80),
+                BoundarySpec(up_type=0, dn_type=1, dn_val=104.00),
+                BoundarySpec(up_type=0, dn_type=1, dn_val=112.00),
+                BoundarySpec(up_type=0, dn_type=1, dn_val=111.00),
+                BoundarySpec(up_type=0, dn_type=1, dn_val=125.00),
+            ],
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
+    "A02": build_a02,
     "A16": build_a16,
 }
 

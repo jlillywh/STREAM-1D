@@ -1088,6 +1088,7 @@ fn solve_critical_depth_with_options(
     is_downstream_boundary: bool,
     prev_carry_depth: Option<f64>,
     crit_tol_m: f64,
+    parabolic_all_sections: bool,
 ) -> (f64, Option<f64>) {
     if table.rows.is_empty() || q.abs() <= 1e-9 {
         return (0.0, prev_carry_depth);
@@ -1105,7 +1106,10 @@ fn solve_critical_depth_with_options(
     // bypass parabolic CRIT_PAR and use slice/secant critical-depth search.
     let force_secant = has_levee || has_blocked;
     let needs_dynamic = xs_metric.is_some_and(|xs| section_needs_dynamic_geometry(xs, None));
-    // With α = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
+    // With alpha = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
+    // Steady profile runs with HEC-RAS Parabolic Critical Depth still execute CRIT_PAR on all
+    // sections (verified on level-6 lad_A02_critical logs, where CRIT_PAR's forward 3-point stencil
+    // stops 0.027 ft below the exact Froude root at Q = 7000 cfs).
     let needs_energy_min = needs_dynamic
         || has_levee
         || table
@@ -1114,45 +1118,45 @@ fn solve_critical_depth_with_options(
             .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area);
 
     let mut next_carry = prev_carry_depth;
-    if needs_energy_min {
-        if method == CriticalDepthMethod::Parabolic && !force_secant {
-            // HEC-RAS seeds CRIT_PAR from min(z_LB, z_RB); fall back to table top when no
-            // overbank subdivision is defined or banks sit at/below bed.
-            let bank_min = xs_metric
-                .and_then(|xs| xs.min_bank_elevation())
-                .or(table.bank_min)
-                .filter(|&b| b > y_min + 1e-6)
-                .unwrap_or(y_max);
-            let bank_height = (bank_min - y_min).max(0.0);
-            // Level-6 CRITCREK.LOG uses 0.2 * bank_height at the downstream boundary XS (STRWSE),
-            // and min(prev_yc_channel, 0.9 * bank_height) at interior cross sections (BCKWTR).
-            let start_depth = if is_downstream_boundary {
-                0.2 * bank_height
-            } else {
-                let cap = 0.9 * bank_height;
-                match prev_carry_depth {
-                    Some(prev) if prev > 1e-6 => prev.min(cap),
-                    _ => cap,
-                }
-            };
-            let energy = |elev: f64| {
-                let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
-                let area = flow_area_for_row(&row);
-                if area < 1e-6 {
-                    return f64::INFINITY;
-                }
-                elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
-            };
-            if let Some(depth) = parabolic_critical_depth(energy, y_min, start_depth, crit_tol_m) {
-                let yc_ch = ((y_min + depth) - ch_min).max(0.0);
-                return (depth, Some(yc_ch));
+    if method == CriticalDepthMethod::Parabolic && !force_secant && (parabolic_all_sections || needs_energy_min) {
+        // HEC-RAS seeds CRIT_PAR from min(z_LB, z_RB); fall back to table top when no
+        // overbank subdivision is defined or banks sit at/below bed.
+        let bank_min = xs_metric
+            .and_then(|xs| xs.min_bank_elevation())
+            .or(table.bank_min)
+            .filter(|&b| b > y_min + 1e-6)
+            .unwrap_or(y_max);
+        let bank_height = (bank_min - y_min).max(0.0);
+        // Level-6 CRITCREK.LOG uses 0.2 * bank_height at the downstream boundary XS (STRWSE),
+        // and min(prev_yc_channel, 0.9 * bank_height) at interior cross sections (BCKWTR).
+        let start_depth = if is_downstream_boundary {
+            0.2 * bank_height
+        } else {
+            let cap = 0.9 * bank_height;
+            match prev_carry_depth {
+                Some(prev) if prev > 1e-6 => prev.min(cap),
+                _ => cap,
             }
-            // Parabolic search did not converge: automatically fall back to global minimum energy
-            // scan (matching HEC-RAS's CRIT_PAR -> CRIT_SEC fallback) and keep start_depth as the
-            // carried depth for the next section.
-            next_carry = Some(start_depth);
+        };
+        let energy = |elev: f64| {
+            let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
+            let area = flow_area_for_row(&row);
+            if area < 1e-6 {
+                return f64::INFINITY;
+            }
+            elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
+        };
+        if let Some(depth) = parabolic_critical_depth(energy, y_min, start_depth, crit_tol_m) {
+            let yc_ch = ((y_min + depth) - ch_min).max(0.0);
+            return (depth, Some(yc_ch));
         }
+        // Parabolic search did not converge: automatically fall back to global minimum energy
+        // scan (matching HEC-RAS's CRIT_PAR -> CRIT_SEC fallback) and keep start_depth as the
+        // carried depth for the next section.
+        next_carry = Some(start_depth);
+    }
 
+    if needs_energy_min {
         let fallback_depth = if force_secant {
             smooth_minimum_energy_depth(table, xs_metric, q)
         } else {
@@ -1217,6 +1221,7 @@ pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
         false,
         None,
         HEC_STD_STEP_TOL,
+        false,
     )
     .0
 }
@@ -1232,53 +1237,130 @@ pub fn solve_critical_depth(xs: &CrossSection, table: &GeometryTable, q: f64) ->
         false,
         None,
         HEC_STD_STEP_TOL,
+        false,
     )
     .0
 }
 
 /// Solves normal depth (yn) using exact section properties when `xs_metric` is provided.
+/// Matches HEC-RAS `STRWSE` normal depth: brackets `[w_crit, y_max]` (or `[y_min, w_crit]` when
+/// `K(w_crit) > target_k`), bisects until `|K(mid) - target_k| / target_k <= 0.5`, then refines
+/// with regula falsi until `|K(w) - target_k| / target_k <= 0.001`.
 /// Returns absolute WSEL in metric.
 fn solve_normal_depth(
     xs_metric: Option<&CrossSection>,
     table: &GeometryTable,
     q: f64,
     slope: f64,
+    critical_wsel: Option<f64>,
 ) -> f64 {
     if table.rows.is_empty() {
         return 0.0;
     }
-    let slope_val = if slope <= 0.0 { 0.01 } else { slope };
-    let target_k = q.abs() / slope_val.sqrt();
-
     let y_min = table.rows[0].elevation;
     let y_max = table.rows[table.rows.len() - 1].elevation;
-    let survey_depth = (y_max - y_min).max(1.0);
-
-    let mut low = y_min;
-    // Allow the bisection to search above the top of the survey table.
-    // Previously clamped to y_max, which caused a snap when Q required normal
-    // depth above the surveyed section (the extrapolated conveyance now grows
-    // correctly, so we need to search there too).
-    let mut high = y_max + 3.0 * survey_depth;
-    let mut best_y = y_min;
-
-    for _ in 0..60 {
-        let mid = 0.5 * (low + high);
-        let row = geometry_row_at_elevation(table, xs_metric, mid, None, None);
-        if row.conveyance < target_k {
-            low = mid;
-        } else {
-            high = mid;
-        }
-        best_y = mid;
+    if q.abs() <= 1e-12 {
+        return y_min;
     }
-    best_y
+    let slope_val = if slope <= 0.0 { 0.01 } else { slope };
+    let target_k = q.abs() / slope_val.sqrt();
+    let survey_depth = (y_max - y_min).max(1.0);
+    let k_at = |elev: f64| geometry_row_at_elevation(table, xs_metric, elev, None, None).conveyance;
+
+    let (mut lo, mut klo, mut hi, mut khi) = match critical_wsel {
+        Some(wc) if wc.is_finite() && wc > y_min => {
+            let kc = k_at(wc);
+            if (kc - target_k).abs() <= 0.001 * target_k {
+                return wc;
+            }
+            if kc < target_k {
+                let mut h = if wc < y_max { y_max } else { wc + survey_depth };
+                let mut kh = k_at(h);
+                let mut l = wc;
+                let mut kl = kc;
+                for _ in 0..30 {
+                    if kh >= target_k {
+                        break;
+                    }
+                    l = h;
+                    kl = kh;
+                    h += survey_depth;
+                    kh = k_at(h);
+                }
+                (l, kl, h, kh)
+            } else {
+                (y_min, k_at(y_min), wc, kc)
+            }
+        }
+        _ => {
+            let mut l = y_min;
+            let mut kl = k_at(l);
+            let mut h = y_max;
+            let mut kh = k_at(h);
+            for _ in 0..30 {
+                if kh >= target_k {
+                    break;
+                }
+                l = h;
+                kl = kh;
+                h += survey_depth;
+                kh = k_at(h);
+            }
+            (l, kl, h, kh)
+        }
+    };
+
+    // Bisection phase: shrink bracket until midpoint conveyance is within 50% of target_k.
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        let km = k_at(mid);
+        let rel = (km - target_k).abs() / target_k;
+        if rel <= 0.001 || (hi - lo).abs() < 1e-9 {
+            return mid;
+        }
+        if km < target_k {
+            lo = mid;
+            klo = km;
+        } else {
+            hi = mid;
+            khi = km;
+        }
+        if rel <= 0.5 {
+            break;
+        }
+    }
+
+    // Regula falsi phase: linear interpolation in K until within 0.1% of target_k.
+    for _ in 0..100 {
+        let w = if (khi - klo).abs() > 1e-12 {
+            let cand = lo + (target_k - klo) / (khi - klo) * (hi - lo);
+            if cand > lo && cand < hi {
+                cand
+            } else {
+                0.5 * (lo + hi)
+            }
+        } else {
+            0.5 * (lo + hi)
+        };
+        let kw = k_at(w);
+        if (kw - target_k).abs() <= 0.001 * target_k || (hi - lo).abs() < 1e-9 {
+            return w;
+        }
+        if kw < target_k {
+            lo = w;
+            klo = kw;
+        } else {
+            hi = w;
+            khi = kw;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
-/// Solves normal depth (yn) for a given cross section lookup table using bisection search.
+/// Solves normal depth (yn) for a given cross section lookup table.
 /// Returns absolute WSEL in metric.
 pub fn solve_normal_depth_table(table: &GeometryTable, q: f64, slope: f64) -> f64 {
-    solve_normal_depth(None, table, q, slope)
+    solve_normal_depth(None, table, q, slope, None)
 }
 
 /// Interpolates stage-discharge coordinates to find boundary WSEL at flow rate Q (in user units).
@@ -3113,6 +3195,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 is_downstream_boundary,
                 carry_depth,
                 step_tols.critical_tol,
+                true,
             );
             ycs[idx] = yc;
             carry_depth = next_carry;
@@ -3147,6 +3230,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 false,
                 carry_depth,
                 step_tols.critical_tol,
+                true,
             );
             sycs[idx] = yc;
             carry_depth = next_carry;
@@ -3174,6 +3258,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 &densified_tables[dm - 1],
                 q_local,
                 slope,
+                Some(critical_wsels[dm - 1]),
             ))
         }
         3 => {
@@ -3218,6 +3303,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 &densified_tables[0],
                 q_local,
                 slope,
+                Some(sup_critical_wsels[0]),
             ))
         }
         3 => {
@@ -4546,6 +4632,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         out_eg_slope[orig_idx] = sf;
     }
 
+    let active_critical_wsels: Vec<f64> = (0..dm)
+        .map(|d| {
+            if chose_subcritical[d] {
+                critical_wsels[d]
+            } else {
+                sup_critical_wsels[d]
+            }
+        })
+        .collect();
     let mut warnings = layout_warnings;
     warnings.extend(structure_warnings);
     warnings.extend(bridge_method_warnings(inputs, &bridge_results));
@@ -4554,7 +4649,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         &xs_list,
         &original_to_densified,
         &wsel_metric,
-        &critical_wsels,
+        &active_critical_wsels,
         ds_wsel_metric,
         &unbalanced_nodes,
         &min_error_nodes,
@@ -7230,6 +7325,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            false,
         )
         .0;
         assert!(
@@ -7324,6 +7420,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            true,
         )
         .0;
         let global_yc = solve_critical_depth_with_options(
@@ -7334,6 +7431,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            false,
         )
         .0;
         assert!(
@@ -9778,6 +9876,7 @@ mod tests {
             true,
             None,
             HEC_STD_STEP_TOL,
+            true,
         );
         let ch_min = xs.channel_min_elevation().unwrap();
         let z_min = table.rows[0].elevation;
@@ -10070,6 +10169,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            true,
         );
         assert!(
             (yc_low - expected_yc).abs() < 0.02,
@@ -10084,6 +10184,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            true,
         );
         assert!(
             yc_high >= 4.0 && yc_high < 5.0,
@@ -10128,6 +10229,7 @@ mod tests {
             false,
             None,
             HEC_STD_STEP_TOL,
+            true,
         );
         let reach = StepReach {
             length_left: 50.0,
@@ -10261,6 +10363,48 @@ mod tests {
         assert!(
             yc > 3.70 && yc < 3.95,
             "expected first critical depth near 3.86 m below 3.9 m terrace, got {yc:.4} m"
+        );
+    }
+
+    #[test]
+    fn hecras_strwse_normal_depth_and_uniform_alpha_crit_par() {
+        // High-end 4-point trapezoid (A00_trapezoid RS 0: b=20 ft, 2H:1V, depth=100 ft, n=0.035).
+        // At Q = 50,000 cfs, S = 0.0020, HEC-RAS 7.0.2 STRWSE computes W_crit = 128.3881 ft and
+        // normal depth W_n = 138.0889 ft (bisect to 50% K, then regula falsi to 0.1% K; exact
+        // normal depth is 138.1045 ft, 0.0156 ft higher).
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 200.0, 220.0, 420.0],
+            y: vec![200.0, 100.0, 100.0, 200.0],
+            n_stations: vec![0.0, 200.0, 220.0],
+            n_values: vec![0.035, 0.035, 0.035],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![false, false, false, false]),
+            ..Default::default()
+        };
+        let xs_m = xs.to_metric();
+        let table = xs_m.generate_lookup_table(100);
+        let q_m = 50_000.0 * CFS_TO_CMS;
+        let (yc_m, _) = solve_critical_depth_with_options(
+            Some(&xs_m),
+            &table,
+            q_m,
+            CriticalDepthMethod::Parabolic,
+            true,
+            None,
+            0.0001 * FT_TO_M,
+            true,
+        );
+        let wc_ft = (100.0 * FT_TO_M + yc_m) / FT_TO_M;
+        assert!(
+            (wc_ft - 128.3881).abs() < 0.003,
+            "CRIT_PAR on uniform-alpha trapezoid got {wc_ft:.4} ft vs HEC-RAS 128.3881 ft"
+        );
+        let wn_m = solve_normal_depth(Some(&xs_m), &table, q_m, 0.0020, Some(100.0 * FT_TO_M + yc_m));
+        let wn_ft = wn_m / FT_TO_M;
+        assert!(
+            (wn_ft - 138.0889).abs() < 0.001,
+            "STRWSE normal depth got {wn_ft:.4} ft vs HEC-RAS 138.0889 ft"
         );
     }
 }

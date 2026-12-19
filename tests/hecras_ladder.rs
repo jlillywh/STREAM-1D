@@ -397,3 +397,113 @@ fn ladder_a16_trial_levels_and_stopping_rule() {
         flat_p2_top[1]
     );
 }
+
+/// Step A02: engine's own downstream boundary on the A01 prismatic trapezoidal channel
+/// (11 sections, 500 ft spacing, S0 = 0.0008, b = 20 ft, 2H:1V, n = 0.035, US units).
+/// Cases: normal depth (S = 0.0008), steep normal depth clamped to critical (S = 0.025),
+/// critical depth, and known WSEL (below yc, drawdown, and backwater), across 150 to 7000 cfs.
+#[test]
+fn ladder_a02_downstream_boundaries() {
+    let cross_sections: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let station = (10 - k) as f64 * 500.0;
+            let z0 = 100.0 + 0.0008 * station;
+            CrossSection {
+                station,
+                x: vec![0.0, 100.0, 120.0, 220.0],
+                y: vec![z0 + 50.0, z0, z0, z0 + 50.0],
+                n_stations: vec![0.0, 100.0, 120.0],
+                n_values: vec![0.035, 0.035, 0.035],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false, false, false, false]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let lengths: Vec<f64> = (0..11).map(|k| if k < 10 { 500.0 } else { 0.0 }).collect();
+
+    #[derive(Clone, Copy)]
+    enum Bc {
+        Normal(f64),
+        Critical,
+        Known(f64),
+    }
+
+    // HEC-RAS 7.0.2 A02.p01.hdf water surfaces (ft) for each downstream boundary type.
+    let crit_expected: &[(f64, [f64; 11])] = &[
+        (150.0, [106.8441, 106.4431, 106.0414, 105.6385, 105.2335, 104.8247, 104.4092, 103.9813, 103.5294, 103.0256, 101.1562]),
+        (500.0, [109.4578, 109.0440, 108.6250, 108.1989, 107.7625, 107.3113, 106.8379, 106.3295, 105.7611, 105.0723, 102.4596]),
+        (1500.0, [113.4107, 112.9612, 112.4998, 112.0227, 111.5251, 110.9993, 110.4339, 109.8089, 109.0861, 108.1714, 104.7341]),
+        (3500.0, [117.8763, 117.3811, 116.8676, 116.3310, 115.7646, 115.1587, 114.4982, 113.7573, 112.8863, 111.7632, 107.5969]),
+        (7000.0, [122.7431, 122.1982, 121.6294, 121.0310, 120.3948, 119.7090, 118.9553, 118.1031, 117.0928, 115.7790, 110.9400]),
+    ];
+
+    let normal_expected: &[(f64, [f64; 11])] = &[
+        (150.0, [106.8454, 106.4454, 106.0454, 105.6454, 105.2454, 104.8453, 104.4453, 104.0452, 103.6451, 103.2449, 102.8446]),
+        (500.0, [109.4966, 109.0965, 108.6965, 108.2965, 107.8965, 107.4964, 107.0964, 106.6963, 106.2962, 105.8961, 105.4959]),
+        (1500.0, [113.6357, 113.2356, 112.8356, 112.4356, 112.0356, 111.6355, 111.2355, 110.8354, 110.4354, 110.0353, 109.6352]),
+        (3500.0, [118.4635, 118.0633, 117.6631, 117.2628, 116.8625, 116.4622, 116.0618, 115.6614, 115.2609, 114.8603, 114.4597]),
+        (7000.0, [123.8583, 123.4583, 123.0583, 122.6583, 122.2583, 121.8583, 121.4583, 121.0583, 120.6582, 120.2582, 119.8582]),
+    ];
+
+    let known_expected: &[(f64, Bc, [f64; 11])] = &[
+        (150.0, Bc::Known(100.80), [106.8441, 106.4431, 106.0414, 105.6385, 105.2335, 104.8247, 104.4092, 103.9813, 103.5294, 103.0256, 101.1562]),
+        (500.0, Bc::Known(104.00), [109.4578, 109.0440, 108.6250, 108.1989, 107.7625, 107.3114, 106.8380, 106.3296, 105.7612, 105.0724, 104.0000]),
+        (1500.0, Bc::Known(112.00), [114.2968, 114.0022, 113.7208, 113.4534, 113.2006, 112.9628, 112.7402, 112.5330, 112.3407, 112.1633, 112.0000]),
+        (3500.0, Bc::Known(111.00), [117.9308, 117.4457, 116.9446, 116.4238, 115.8780, 115.2995, 114.6770, 113.9927, 113.2150, 112.2787, 111.0000]),
+        (7000.0, Bc::Known(125.00), [126.7186, 126.5111, 126.3120, 126.1209, 125.9379, 125.7628, 125.5955, 125.4357, 125.2834, 125.1382, 125.0000]),
+    ];
+
+    let run_case = |case_name: &str, p_idx: usize, flow: f64, bc: Bc, expected: &[f64; 11]| {
+        let mut inputs = SteadyInputs::default();
+        inputs.cross_sections = cross_sections.clone();
+        inputs.flow_rate = flow;
+        inputs.flow_rates = Some(vec![flow; 11]);
+        inputs.regime = 0;
+        inputs.reach_lengths_left = Some(lengths.clone());
+        inputs.reach_lengths_right = Some(lengths.clone());
+        inputs.friction_slope_method = Some(0);
+        inputs.std_step_tol = Some(0.0001);
+        inputs.critical_tol = Some(0.0001);
+        inputs.max_std_step_trials = Some(40);
+        inputs.calc_critical_always = Some(true);
+        match bc {
+            Bc::Normal(slope) => {
+                inputs.downstream_bc_type = Some(2);
+                inputs.downstream_bc_slope = Some(slope);
+            }
+            Bc::Critical => {
+                inputs.downstream_bc_type = Some(1);
+            }
+            Bc::Known(ws) => {
+                inputs.downstream_bc_type = Some(0);
+                inputs.downstream_wsel = Some(ws);
+            }
+        }
+        let result = solve_steady(&inputs);
+        let mut max_diff = 0.0_f64;
+        for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            max_diff = max_diff.max(diff);
+            assert!(
+                diff <= 0.01,
+                "{case_name} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft > 0.01 ft)",
+                p_idx + 1
+            );
+        }
+        println!("{case_name} P{} (Q={flow}): max diff {max_diff:.5} ft", p_idx + 1);
+    };
+
+    for (p_idx, &(flow, ref exp)) in normal_expected.iter().enumerate() {
+        run_case("lad_A02_normal", p_idx, flow, Bc::Normal(0.0008), exp);
+    }
+    for (p_idx, &(flow, ref exp)) in crit_expected.iter().enumerate() {
+        run_case("lad_A02_normal_steep", p_idx, flow, Bc::Normal(0.025), exp);
+        run_case("lad_A02_critical", p_idx, flow, Bc::Critical, exp);
+    }
+    for (p_idx, &(flow, bc, ref exp)) in known_expected.iter().enumerate() {
+        run_case("lad_A02_known", p_idx, flow, bc, exp);
+    }
+}

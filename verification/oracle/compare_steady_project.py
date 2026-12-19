@@ -260,6 +260,66 @@ def read_gate_openings(path):
     return out
 
 
+def read_boundaries(path):
+    """`{(river, reach, profile_1based): {"up_type": int, ...}}` from a steady flow file."""
+    g, out = Lines(path), {}
+    for i, line in enumerate(g.lines):
+        if line.startswith("Boundary for River Rch & Prof#="):
+            f = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            key = (f[0], f[1], int(number(f[2], 0)))
+            bc = {}
+            j = i + 1
+            while j < len(g.lines) and not g.lines[j].startswith((
+                "Boundary for River", "DSS Import", "Observed WS", "Gate Openings",
+                "Storage Area", "River Rch & RM",
+            )):
+                k, _, rest = g.lines[j].partition("=")
+                k = k.strip()
+                if k == "Up Type":
+                    bc["up_type"] = int(number(rest, 0))
+                elif k == "Up Known WS":
+                    bc["up_ws"] = number(rest)
+                elif k == "Up Slope":
+                    bc["up_slope"] = number(rest)
+                elif k == "Dn Type":
+                    bc["dn_type"] = int(number(rest, 0))
+                elif k == "Dn Known WS":
+                    bc["dn_ws"] = number(rest)
+                elif k == "Dn Slope":
+                    bc["dn_slope"] = number(rest)
+                j += 1
+            out[key] = bc
+    return out
+
+
+def apply_flow_boundary(p, bc, regime):
+    """Apply HEC-RAS steady flow file boundary conditions (1=Known WS, 2=Critical, 3=Normal)."""
+    dn_type = bc.get("dn_type", 0)
+    if dn_type == 1 and bc.get("dn_ws") is not None:
+        p["downstream_bc_type"] = 0
+        p["downstream_wsel"] = bc["dn_ws"]
+    elif dn_type == 2:
+        p["downstream_bc_type"] = 1
+        p.pop("downstream_wsel", None)
+    elif dn_type == 3 and bc.get("dn_slope") is not None:
+        p["downstream_bc_type"] = 2
+        p["downstream_bc_slope"] = bc["dn_slope"]
+        p.pop("downstream_wsel", None)
+
+    if regime in (1, 2):
+        up_type = bc.get("up_type", 0)
+        if up_type == 1 and bc.get("up_ws") is not None:
+            p["upstream_bc_type"] = 0
+            p["upstream_wsel"] = bc["up_ws"]
+        elif up_type == 2:
+            p["upstream_bc_type"] = 1
+            p.pop("upstream_wsel", None)
+        elif up_type == 3 and bc.get("up_slope") is not None:
+            p["upstream_bc_type"] = 2
+            p["upstream_bc_slope"] = bc["up_slope"]
+            p.pop("upstream_wsel", None)
+
+
 def inline_fields(structures, station, openings, profile):
     b = [w for _, w in structures]
     gates = []
@@ -492,6 +552,7 @@ def main():
     reaches = read_geometry(args.geometry)
     names, ras = hecras_results(args.results)
     openings = read_gate_openings(args.flow) if args.flow else None
+    boundaries = read_boundaries(args.flow) if args.flow else {}
     plan = args.results.removesuffix(".hdf")
     friction = friction_method(plan) if os.path.exists(plan) else 0
     regime = flow_regime(plan) if os.path.exists(plan) else 0
@@ -511,6 +572,9 @@ def main():
             p.update(tolerances)
             if regime in (1, 2):
                 p["upstream_wsel"] = float(levels[0])
+            bc = boundaries.get((river, name, profile + 1)) or boundaries.get((river, name, 0))
+            if bc:
+                apply_flow_boundary(p, bc, regime)
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0
