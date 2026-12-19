@@ -1087,6 +1087,8 @@ fn smooth_minimum_energy_depth(
 
     let cliff_h = 0.01 * FT_TO_M;
     let cliff_tol = 4.0 * crit_tol_m;
+    let multi_min_energy_margin = 1.0 * FT_TO_M;
+    let mut valid_minima: Vec<(f64, f64)> = Vec::new();
     let mut cliff_fallback: Option<(f64, f64)> = None;
 
     for (grid, break_after) in regions {
@@ -1110,8 +1112,9 @@ fn smooth_minimum_energy_depth(
                 && samples[0].1 < samples[1].1
             {
                 let w_min = refine_interval(samples[0].0, samples[1].0);
-                if w_min > samples[0].0 + 1e-4 && energy(w_min) < samples[0].1 {
-                    return Some(w_min - z_min);
+                let e_min = energy(w_min);
+                if w_min > samples[0].0 + 1e-4 && e_min < samples[0].1 {
+                    valid_minima.push((w_min, e_min));
                 }
             }
             for k in 1..samples.len() - 1 {
@@ -1124,7 +1127,11 @@ fn smooth_minimum_energy_depth(
                     && e_curr <= e_prev
                     && e_curr < e_next
                 {
-                    return Some(refine_interval(samples[k - 1].0, samples[k + 1].0) - z_min);
+                    let w_min = refine_interval(samples[k - 1].0, samples[k + 1].0);
+                    let e_min = energy(w_min);
+                    if e_min.is_finite() {
+                        valid_minima.push((w_min, e_min));
+                    }
                 }
             }
         }
@@ -1146,18 +1153,34 @@ fn smooth_minimum_energy_depth(
                 if s1 < 0.0 && s2 > 0.0 {
                     let dw = cliff_h * s2 / (s2 - s1);
                     let w_cand = zl + dw;
-                    if dw > cliff_tol {
-                        return Some(w_cand - z_min);
-                    }
                     let e_cand = energy(w_cand);
-                    if e_cand.is_finite()
-                        && cliff_fallback.is_none_or(|(_, best_e)| e_cand < best_e)
-                    {
-                        cliff_fallback = Some((w_cand, e_cand));
+                    let activates_dry_overbank = crit_tol_m < 0.003 * FT_TO_M && {
+                        let row_lo = geometry_row_at_elevation(table, xs_metric, zl - 1e-7, None, None);
+                        let row_hi = geometry_row_at_elevation(table, xs_metric, zl + 1e-7, None, None);
+                        (row_lo.conveyance_left <= 1e-9 && row_hi.conveyance_left > 1e-9)
+                            || (row_lo.conveyance_right <= 1e-9 && row_hi.conveyance_right > 1e-9)
+                    };
+                    if e_cand.is_finite() {
+                        if dw > cliff_tol || activates_dry_overbank {
+                            valid_minima.push((w_cand, e_cand));
+                        } else if cliff_fallback.is_none_or(|(_, best_e)| e_cand < best_e) {
+                            cliff_fallback = Some((w_cand, e_cand));
+                        }
                     }
                 }
             }
         }
+    }
+    if let Some(&(mut best_w, mut best_e)) = valid_minima.first() {
+        // HEC-RAS CRIT_SEC retains the lowest-elevation valid minimum unless a higher valid
+        // minimum reduces total energy by more than 1.0 ft.
+        for &(w, e) in &valid_minima[1..] {
+            if e < best_e - multi_min_energy_margin {
+                best_w = w;
+                best_e = e;
+            }
+        }
+        return Some(best_w - z_min);
     }
     if let Some((w_cliff, _)) = cliff_fallback {
         return Some(w_cliff - z_min);
@@ -1215,17 +1238,16 @@ fn solve_critical_depth_with_options(
         .filter(|&c| c.is_finite() && c >= y_min)
         .unwrap_or(y_min);
     let has_levee = table.levee_left.is_some() || table.levee_right.is_some();
-    let has_blocked = xs_metric
-        .is_some_and(|xs| xs.blocked_obstructions.as_ref().is_some_and(|b| !b.is_empty()));
     let has_nonperm_ineff = xs_metric.is_some_and(|xs| {
         xs.ineffective_flow_areas
             .as_ref()
             .is_some_and(|i| i.has_non_permanent())
     });
-    // Per HEC-RAS Ch. 2 and Level-6 logs (Wailupe and A08), sections with levees, blocked
-    // obstructions, or non-permanent ineffective areas bypass parabolic CRIT_PAR and use
-    // slice/secant critical-depth search; permanent-only ineffective areas stay on CRIT_PAR.
-    let force_secant = has_levee || has_blocked || has_nonperm_ineff;
+    // Per HEC-RAS Ch. 2 and Level-6 logs (Wailupe, A08, A09), sections with levees or
+    // non-permanent ineffective areas bypass parabolic CRIT_PAR and use slice/secant
+    // critical-depth search; blocked-obstruction-only and permanent-ineffective-only sections
+    // stay on CRIT_PAR.
+    let force_secant = has_levee || has_nonperm_ineff;
     let needs_dynamic = xs_metric.is_some_and(|xs| section_needs_dynamic_geometry(xs, None));
     // With alpha = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
     // Steady profile runs with HEC-RAS Parabolic Critical Depth still execute CRIT_PAR on all
@@ -1984,11 +2006,26 @@ fn solve_step_varying_flow_outcome_with_options(
     let h1 = step_alpha(&row1, use_channel1) * (q1 * q1) / (2.0 * G_METRIC * a1 * a1);
 
     // Evaluate HEC-RAS error = WS_computed - WS_assumed and reach friction slope at trial `y2`.
-    let eval_step_with = |xs_opt: Option<&CrossSection>,
+    let eval_step_with = |tbl_opt: &GeometryTable,
+                          xs_opt: Option<&CrossSection>,
                           ineff_opt: Option<&IneffectiveFlowAreas>,
+                          left_confined: bool,
+                          right_confined: bool,
                           y2: f64|
      -> Option<(f64, f64)> {
-        let row2 = interpolate_step_row(table2, xs_opt, ineff_opt, y2);
+        let row2 = if left_confined && right_confined {
+            interpolate_step_row(tbl_opt, xs_opt, ineff_opt, y2)
+        } else {
+            crate::geometry::processor::geometry_row_at_elevation_with_confinement(
+                tbl_opt,
+                xs_opt,
+                y2,
+                ineff_opt,
+                None,
+                left_confined,
+                right_confined,
+            )
+        };
         let a2 = step_flow_area(&row2, use_channel2, ineff_opt);
         if a2 < 1e-6 {
             return None;
@@ -2013,7 +2050,7 @@ fn solve_step_varying_flow_outcome_with_options(
         let ws_calc = eg_req - h2;
         Some((ws_calc - y2, sf))
     };
-    let eval_step = |y2: f64| eval_step_with(xs2, ineffective2, y2);
+    let eval_step = |y2: f64| eval_step_with(table2, xs2, ineffective2, true, true, y2);
 
     let ws_crit = z2_min + yc2;
     let z1_min = table1.rows.first().map_or(z2_min, |r| r.elevation);
@@ -2101,13 +2138,19 @@ fn solve_step_varying_flow_outcome_with_options(
     // at 0.14 * d_prev), then secant (falling back to 70% when |de| < 0.01 ft for iter < 10, with
     // 0.7x damping on same-sign reversals, bracket bisection on overshoot, subcritical +0.20/+0.40
     // yc probes above critical depth, and supercritical midpoint approach to ws_crit).
-    let run_std_real_with = |xs_opt: Option<&CrossSection>,
+    let run_std_real_with = |tbl_opt: &GeometryTable,
+                             xs_opt: Option<&CrossSection>,
                              ineff_opt: Option<&IneffectiveFlowAreas>,
+                             left_confined: bool,
+                             right_confined: bool,
                              w_start: f64,
                              lower_bound: f64,
-                             upper_bound: Option<f64>|
+                             upper_bound: Option<f64>,
+                             ws_crit_b: f64|
      -> Option<StepOutcome> {
-        let eval_branch = |y2: f64| eval_step_with(xs_opt, ineff_opt, y2);
+        let eval_branch =
+            |y2: f64| eval_step_with(tbl_opt, xs_opt, ineff_opt, left_confined, right_confined, y2);
+        let yc_b = (ws_crit_b - z2_min).max(0.0);
         // Hardcoded 0.01 ft secant denominator guard verified in both default (0.01 ft) and tight
         // (0.0001 ft) HEC-RAS 7.0.2 level-6 logs.
         const SECANT_DE_GUARD: f64 = 0.01 * FT_TO_M;
@@ -2136,7 +2179,7 @@ fn solve_step_varying_flow_outcome_with_options(
                             w_wet += 0.05;
                         } else {
                             let d = (w_wet - z2_min).max(1e-5);
-                            w_wet = (z2_min + d * 10.0).min(ws_crit - 1e-5);
+                            w_wet = (z2_min + d * 10.0).min(ws_crit_b - 1e-5);
                         }
                         if let Some(v) = eval_branch(w_wet) {
                             w = w_wet;
@@ -2178,9 +2221,9 @@ fn solve_step_varying_flow_outcome_with_options(
             if err.abs() <= tols.std_step_tol {
                 if !is_subcritical {
                     // Supercritical stops immediately and reports WS_assumed, provided the
-                    // trial is strictly below critical depth (or computed WSEL <= ws_crit).
-                    if (w < ws_crit - 1e-5 || ws_comp <= ws_crit + 1e-6)
-                        && w <= ws_crit + 1e-6
+                    // trial is strictly below critical depth (or computed WSEL <= ws_crit_b).
+                    if (w < ws_crit_b - 1e-5 || ws_comp <= ws_crit_b + 1e-6)
+                        && w <= ws_crit_b + 1e-6
                         && w > z2_min + 1e-5
                     {
                         return Some(StepOutcome {
@@ -2255,7 +2298,7 @@ fn solve_step_varying_flow_outcome_with_options(
                         }
                         probe_stage = 1;
                         prev_trial = None;
-                        let delta = (0.20 * yc2).max(0.2 * FT_TO_M);
+                        let delta = (0.20 * yc_b).max(0.2 * FT_TO_M);
                         w = lower_bound + delta;
                         if let Some(cap) = upper_bound {
                             w = w.min(cap);
@@ -2268,7 +2311,7 @@ fn solve_step_varying_flow_outcome_with_options(
                     } else {
                         probe_stage = 2;
                         prev_trial = None;
-                        let delta = (0.40 * yc2).max(0.4 * FT_TO_M);
+                        let delta = (0.40 * yc_b).max(0.4 * FT_TO_M);
                         w = lower_bound + delta;
                         if let Some(cap) = upper_bound {
                             w = w.min(cap);
@@ -2280,9 +2323,9 @@ fn solve_step_varying_flow_outcome_with_options(
                         probe_stage = 3;
                     } else {
                         return Some(StepOutcome {
-                            wsel: ws_crit,
+                            wsel: ws_crit_b,
                             case: StandardStepCase::CriticalDepth,
-                            sf: eval_branch(ws_crit).map(|(_, sf)| sf),
+                            sf: eval_branch(ws_crit_b).map(|(_, sf)| sf),
                             err: err.abs(),
                         });
                     }
@@ -2299,20 +2342,29 @@ fn solve_step_varying_flow_outcome_with_options(
                 }
             }
 
+            let valid_bracket = match (neg_bracket, pos_bracket) {
+                (Some((wn, _)), Some((wp, _))) if is_subcritical && wp < wn => Some((wp, wn)),
+                (Some((wn, _)), Some((wp, _))) if !is_subcritical && wn < wp => Some((wn, wp)),
+                _ => None,
+            };
+
             // Supercritical below-bed computed WSEL (`ws_comp < z2_min`, physically impossible
-            // negative depth): HEC-RAS discards the blow-up secant slope. On the first downward
-            // excursions (iter <= 3) it backs up 70% toward the previous trial; otherwise it
-            // climbs upward by 10% of current depth, resetting secant history (verified in
-            // CRITCREK.LOG RS 9, 8.6, 8.4, 8, 7.4, 7).
+            // negative depth): HEC-RAS discards the blow-up secant slope and resets secant
+            // history. On the first downward excursions (iter <= 3) it backs up 70% toward the
+            // previous trial (verified in CRITCREK.LOG and WAILUPE.LOG RS .475714* Pass 2 I=3);
+            // for iter > 3 it bisects the bracket when bracketed (WAILUPE.LOG Pass 3 I=4) or
+            // climbs upward by 10% of current depth when unbracketed.
             if !is_subcritical && iter < 10 && ws_comp < z2_min {
                 let w_next = if iter <= 3 && prev_trial.is_some_and(|(w_p, _)| w < w_p) {
                     let (w_p, _) = prev_trial.unwrap();
                     w + 0.7 * (w_p - w)
+                } else if let Some((b_lo, b_hi)) = valid_bracket {
+                    0.5 * (b_lo + b_hi)
                 } else {
-                    (w + 0.10 * (w - z2_min)).min(ws_crit)
+                    (w + 0.10 * (w - z2_min)).min(ws_crit_b)
                 };
                 prev_trial = None;
-                w = w_next.clamp(z2_min + 1e-5, ws_crit);
+                w = w_next.clamp(z2_min + 1e-5, ws_crit_b);
                 continue;
             }
 
@@ -2332,7 +2384,7 @@ fn solve_step_varying_flow_outcome_with_options(
                         w = if err > 0.0 {
                             (z2_min + 0.70 * (best_w - z2_min)).max(z2_min + 1e-5)
                         } else {
-                            0.5 * (best_w + ws_crit)
+                            0.5 * (best_w + ws_crit_b)
                         };
                         continue;
                     }
@@ -2349,27 +2401,22 @@ fn solve_step_varying_flow_outcome_with_options(
                 && (neg_bracket.is_none() || pos_bracket.is_none())
                 && iter >= 10
             {
-                if iter > 10 && (w - ws_crit).abs() <= 1e-5 {
+                if iter > 10 && (w - ws_crit_b).abs() <= 1e-5 {
                     break;
                 }
                 let base_w = if iter == 10 {
-                    best.map_or(w, |b| b.0).max(w).min(ws_crit)
+                    best.map_or(w, |b| b.0).max(w).min(ws_crit_b)
                 } else {
                     w
                 };
                 prev_trial = Some((w, err));
-                w = 0.5 * (base_w + ws_crit);
+                w = 0.5 * (base_w + ws_crit_b);
                 continue;
             }
 
             // Compute next trial step: 70% on Trial 0 (or after reset), secant thereafter.
             // In supercritical, after the iter == 10 jump brackets the root, HEC-RAS alternates
             // bisection on even trials (iter = 12, 14, ...) and secant on odd trials (13, 15, ...).
-            let valid_bracket = match (neg_bracket, pos_bracket) {
-                (Some((wn, _)), Some((wp, _))) if is_subcritical && wp < wn => Some((wp, wn)),
-                (Some((wn, _)), Some((wp, _))) if !is_subcritical && wn < wp => Some((wn, wp)),
-                _ => None,
-            };
             let dw = if !is_subcritical
                 && iter >= 12
                 && iter % 2 == 0
@@ -2380,21 +2427,47 @@ fn solve_step_varying_flow_outcome_with_options(
             } else if let Some((w_p, err_p)) = prev_trial {
                 let dw_prev = w - w_p;
                 let de = err - err_p;
-                let de_min = if iter < 10 || (iter == 10 && valid_bracket.is_none()) {
+                let de_min = if iter < 10
+                    || (valid_bracket.is_none() && iter == 10)
+                {
                     SECANT_DE_GUARD
                 } else {
                     1e-7
                 };
-                let mut step = if de.abs() >= de_min && dw_prev.abs() >= 1e-9 {
+                let mut step = if is_subcritical
+                    && iter >= 10
+                    && valid_bracket.is_none()
+                    && de.abs() < SECANT_DE_GUARD
+                {
+                    // HEC-RAS Phase 2 subcritical probe (iter >= 10, unbracketed, |de| < 0.01 ft;
+                    // verified in WAILUPE.LOG RS 0.09, .322857*, .433333*, and new_w0_68 0.45):
+                    // step to ws_comp +/- 0.10 ft to escape flat-residual stalls.
+                    err + err.signum() * (0.10 * FT_TO_M)
+                } else if is_subcritical
+                    && iter >= 11
+                    && valid_bracket.is_none()
+                    && ws_comp < lower_bound
+                    && dw_prev * de > 0.0
+                {
+                    // Computed WSEL dropped below critical depth across a levee/hump with
+                    // wrong-sign secant slope (verified in WAILUPE.LOG RS .433333* I=11 -> 20.55):
+                    // step downward toward critical depth instead of bouncing back upward.
+                    0.5 * (lower_bound - w)
+                } else if de.abs() >= de_min && dw_prev.abs() >= 1e-9 {
                     -err * dw_prev / de
                 } else {
                     0.7 * err
                 };
                 // If a sign-change bracket is known and the step jumps outside it, bisect.
-                if let Some((b_lo, b_hi)) = valid_bracket {
-                    let cand = w + step;
-                    if (b_hi - b_lo) > 1e-9 && (cand <= b_lo || cand >= b_hi) {
-                        step = 0.5 * (b_lo + b_hi) - w;
+                // At the Phase 1 -> Phase 2 handoff (iter == 10 in supercritical), HEC-RAS takes
+                // the secant step before starting bracketed alternation at iter >= 11 (verified in
+                // WAILUPE.LOG RS .475714* I=10 -> 23.88).
+                if is_subcritical || iter != 10 {
+                    if let Some((b_lo, b_hi)) = valid_bracket {
+                        let cand = w + step;
+                        if (b_hi - b_lo) > 1e-9 && (cand <= b_lo || cand >= b_hi) {
+                            step = 0.5 * (b_lo + b_hi) - w;
+                        }
                     }
                 }
                 let max_jump = (2.0 * d_prev).max(5.0);
@@ -2422,21 +2495,21 @@ fn solve_step_varying_flow_outcome_with_options(
                     }
                 }
             } else {
-                if w_next >= ws_crit {
-                    if iter <= 10 && (w - ws_crit).abs() <= 1e-5 {
+                if w_next >= ws_crit_b {
+                    if iter <= 10 && (w - ws_crit_b).abs() <= 1e-5 {
                         sup_crit_hits += 1;
                         if sup_crit_hits <= 4 {
-                            // Probe progressively below ws_crit (ws_crit + std_step_tol - 0.05*k*yc2,
+                            // Probe progressively below ws_crit (ws_crit + std_step_tol - 0.05*k*yc,
                             // k=1..4), verified across WAILUPE and CRITCREK level-6 logs to 0.0001 ft.
-                            let probe_d = if yc2 > 1e-6 { yc2 } else { d_prev };
-                            w_next = (ws_crit + tols.std_step_tol
+                            let probe_d = if yc_b > 1e-6 { yc_b } else { d_prev };
+                            w_next = (ws_crit_b + tols.std_step_tol
                                 - 0.05 * (sup_crit_hits as f64) * probe_d)
                                 .max(z2_min + 1e-5);
                         } else {
-                            w_next = ws_crit;
+                            w_next = ws_crit_b;
                         }
                     } else {
-                        w_next = ws_crit;
+                        w_next = ws_crit_b;
                     }
                 }
                 // Supercritical iter == 10 escape when err > 0 and unbracketed: reduce trial
@@ -2449,7 +2522,9 @@ fn solve_step_varying_flow_outcome_with_options(
                     w_next = (z2_min + 0.70 * (w_next - z2_min)).max(z2_min + 1e-5);
                 }
                 if w_next <= z2_min + 1e-5 {
-                    w_next = (0.5 * (w + z2_min)).max(z2_min + 1e-5);
+                    // HEC-RAS clamps below-bed supercritical trials to halfway between bed and
+                    // critical depth (verified in WAILUPE.LOG RS .58 I=3 and RS .475714* I=3/4).
+                    w_next = (0.5 * (ws_crit_b + z2_min)).max(z2_min + 1e-5);
                 }
             }
 
@@ -2467,7 +2542,17 @@ fn solve_step_varying_flow_outcome_with_options(
         ))
     };
     let run_std_real = |w_start: f64, lower_bound: f64, upper_bound: Option<f64>| -> Option<StepOutcome> {
-        run_std_real_with(xs2, ineffective2, w_start, lower_bound, upper_bound)
+        run_std_real_with(
+            table2,
+            xs2,
+            ineffective2,
+            true,
+            true,
+            w_start,
+            lower_bound,
+            upper_bound,
+            ws_crit,
+        )
     };
 
     // Initial Trial 0 water surface elevation (HEC-RAS Ch. 2 / level-6 STD_REAL logs):
@@ -2528,7 +2613,7 @@ fn solve_step_varying_flow_outcome_with_options(
     // minimizing the change in main-channel velocity head |V_ch^2/(2g) - V_ch_dn^2/(2g)| (and on
     // the topmost branch above all non-permanent triggers, also adopts the top branch when its
     // final balance error is smaller than the lower branch's).
-    if is_subcritical && sub_levee_cap.is_none() {
+    if is_subcritical {
         let ineff_opt = ineffective2
             .filter(|i| i.is_configured())
             .or_else(|| xs2.and_then(|xs| xs.ineffective_flow_areas.as_ref()));
@@ -2565,7 +2650,7 @@ fn solve_step_varying_flow_outcome_with_options(
             const BRANCH_EPS: f64 = 1e-6;
             let hv_ch_dn = channel_hv(&row1, q1, use_channel1, ineffective1);
             let n_branches = triggers.len() + 1;
-            let can_lock_ineff = !has_levee && xs2.is_some();
+            let can_lock_branch = xs2.is_some();
             let mut candidates: Vec<(usize, StepOutcome)> = Vec::new();
             let mut prev_branch_sf: Option<f64> = prev_sf;
             for b in 0..n_branches {
@@ -2590,7 +2675,7 @@ fn solve_step_varying_flow_outcome_with_options(
                 if !lo_ok || !hi_ok {
                     continue;
                 }
-                let start_b = if can_lock_ineff {
+                let start_b = if can_lock_branch {
                     let sf_p = prev_branch_sf.map(|sf| y1 + sf * reach.length_channel);
                     let mut ws0 = sf_p.map_or(depth_proj, |sp| depth_proj.max(sp));
                     if !has_ineff_override
@@ -2603,20 +2688,64 @@ fn solve_step_varying_flow_outcome_with_options(
                 } else {
                     w0.clamp(lo_b, hi_b.unwrap_or(f64::INFINITY))
                 };
-                let solved = if can_lock_ineff {
+                let solved = if can_lock_branch {
                     let ref_wsel = hi_b.map_or(lo_b + 1e-3, |u| 0.5 * (lo_b + u));
                     let mut xs_locked = xs2.unwrap().clone();
                     if let Some(ref mut ineff) = xs_locked.ineffective_flow_areas {
                         *ineff = ineff.locked_for_branch(ref_wsel);
                     }
                     let ineff_locked = ineffective2.map(|i| i.locked_for_branch(ref_wsel));
-                    run_std_real_with(
-                        Some(&xs_locked),
-                        ineff_locked.as_ref(),
-                        start_b,
-                        subcritical_floor,
-                        None,
-                    )
+                    let lock_levee =
+                        |lev: Option<(f64, Option<f64>)>| -> (Option<(f64, Option<f64>)>, bool) {
+                            match lev {
+                                Some((sta, top)) => {
+                                    let z = top.or_else(|| xs_locked.ground_elevation_at(sta));
+                                    if z.is_some_and(|zl| ref_wsel <= zl) {
+                                        (Some((sta, Some(1e9))), true)
+                                    } else {
+                                        // Overtopped branch: disable landward cutoff at all trial
+                                        // elevations while keeping the physical vertical levee
+                                        // wall (verified in A09 and WAILUPE level-6 STDSTPBR logs).
+                                        (Some((sta, top)), false)
+                                    }
+                                }
+                                None => (None, true),
+                            }
+                        };
+                    let (lev_l, conf_l) = lock_levee(table2.levee_left);
+                    let (lev_r, conf_r) = lock_levee(table2.levee_right);
+                    if lev_l == table2.levee_left && lev_r == table2.levee_right {
+                        run_std_real_with(
+                            table2,
+                            Some(&xs_locked),
+                            ineff_locked.as_ref(),
+                            conf_l,
+                            conf_r,
+                            start_b,
+                            subcritical_floor,
+                            None,
+                            ws_crit,
+                        )
+                    } else {
+                        let tbl_locked = GeometryTable {
+                            rows: table2.rows.clone(),
+                            above: Vec::new(),
+                            levee_left: lev_l,
+                            levee_right: lev_r,
+                            bank_min: table2.bank_min,
+                        };
+                        run_std_real_with(
+                            &tbl_locked,
+                            Some(&xs_locked),
+                            ineff_locked.as_ref(),
+                            conf_l,
+                            conf_r,
+                            start_b,
+                            subcritical_floor,
+                            None,
+                            ws_crit,
+                        )
+                    }
                 } else if primary.case == StandardStepCase::Balanced
                     && primary.wsel >= lo_b - 1e-6
                     && hi_b.is_none_or(|u| primary.wsel <= u + 1e-6)
@@ -2668,6 +2797,118 @@ fn solve_step_varying_flow_outcome_with_options(
                     }
                 }
                 return Some(best.1);
+            }
+        }
+    } else if has_levee && xs2.is_some() {
+        // Supercritical STDSTPBR for leveed sections (verified in WAILUPE.LOG RS .484286* to 0.45):
+        // test each levee-partitioned branch below ws_crit (levees above ref_wsel locked ON, below
+        // unconfined with the physical vertical wall kept). If no branch yields a valid balanced
+        // root inside its elevation range, fall back to the primary unlocked STD_REAL result.
+        let mut triggers: Vec<f64> = Vec::new();
+        for lev in [table2.levee_left, table2.levee_right].into_iter().flatten() {
+            if let Some(z_lev) = lev.1.or_else(|| xs2.and_then(|xs| xs.ground_elevation_at(lev.0))) {
+                if z_lev > z2_min + JUMP_PROBE && z_lev < ws_crit - JUMP_PROBE {
+                    triggers.push(z_lev);
+                }
+            }
+        }
+        triggers.sort_by(|a, b| a.total_cmp(b));
+        triggers.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        if !triggers.is_empty() {
+            const BRANCH_EPS: f64 = 1e-6;
+            let n_branches = triggers.len() + 1;
+            let mut prev_branch_sf: Option<f64> = prev_sf;
+            let mut candidates: Vec<StepOutcome> = Vec::new();
+            for b in 0..n_branches {
+                let lo_b = if b == 0 {
+                    z2_min + 1e-5
+                } else {
+                    triggers[b - 1] + BRANCH_EPS
+                };
+                let hi_b = if b < triggers.len() {
+                    triggers[b] - BRANCH_EPS
+                } else {
+                    ws_crit
+                };
+                if hi_b <= lo_b {
+                    continue;
+                }
+                let ref_wsel = 0.5 * (lo_b + hi_b);
+                let lock_levee = |lev: Option<(f64, Option<f64>)>| -> (Option<(f64, Option<f64>)>, bool) {
+                    match lev {
+                        Some((sta, top)) => {
+                            let z = top.or_else(|| xs2.and_then(|xs| xs.ground_elevation_at(sta)));
+                            if z.is_some_and(|zl| ref_wsel <= zl) {
+                                (Some((sta, Some(1e9))), true)
+                            } else {
+                                // Overtopped branch: disable landward cutoff while keeping the
+                                // physical vertical levee wall (verified in WAILUPE.LOG .475714*
+                                // Branch 2 WP_L).
+                                (Some((sta, top)), false)
+                            }
+                        }
+                        None => (None, true),
+                    }
+                };
+                let (lev_l, conf_l) = lock_levee(table2.levee_left);
+                let (lev_r, conf_r) = lock_levee(table2.levee_right);
+                let tbl_locked = GeometryTable {
+                    rows: table2.rows.clone(),
+                    above: Vec::new(),
+                    levee_left: lev_l,
+                    levee_right: lev_r,
+                    bank_min: table2.bank_min,
+                };
+                let yc_b = if tbl_locked.levee_left == table2.levee_left
+                    && tbl_locked.levee_right == table2.levee_right
+                {
+                    yc2
+                } else {
+                    solve_critical_depth_with_options(
+                        xs2,
+                        &tbl_locked,
+                        q2,
+                        CriticalDepthMethod::Parabolic,
+                        false,
+                        None,
+                        tols.critical_tol,
+                        false,
+                    )
+                    .0
+                };
+                let ws_crit_b = z2_min + yc_b;
+                let w_b = {
+                    let sf_p = prev_branch_sf.map(|sf| y1 - sf * reach.length_channel);
+                    let mut ws0 = sf_p.map_or(depth_proj, |sp| depth_proj.max(sp));
+                    if ws0 >= ws_crit_b - 1e-5 || ws0 <= z2_min + 1e-5 {
+                        ws0 = ws_crit_b - 0.10 * yc_b;
+                    }
+                    ws0.clamp(z2_min + 1e-5, (ws_crit_b - 1e-5).max(z2_min + 1e-5))
+                };
+                if let Some(cand) = run_std_real_with(
+                    &tbl_locked,
+                    xs2,
+                    ineffective2,
+                    conf_l,
+                    conf_r,
+                    w_b,
+                    subcritical_floor,
+                    None,
+                    ws_crit_b,
+                ) {
+                    if let Some(sf) = cand.sf {
+                        prev_branch_sf = Some(sf);
+                    }
+                    if cand.case == StandardStepCase::Balanced
+                        && cand.wsel >= lo_b - tols.std_step_tol.max(1e-5)
+                        && cand.wsel <= hi_b + tols.std_step_tol.max(1e-5)
+                    {
+                        candidates.push(cand);
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                return Some(candidates[0]);
             }
         }
     }

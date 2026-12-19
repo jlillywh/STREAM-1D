@@ -69,6 +69,21 @@ class IneffectiveArea:
 
 
 @dataclass(frozen=True)
+class BlockedObstruction:
+    left_sta: float | None
+    right_sta: float | None
+    elev: float | None
+
+
+@dataclass(frozen=True)
+class LeveeSpec:
+    left_sta: float | None = None
+    left_elev: float | None = None
+    right_sta: float | None = None
+    right_elev: float | None = None
+
+
+@dataclass(frozen=True)
 class CrossSection:
     rm: str
     lengths: tuple[float, float, float]
@@ -80,6 +95,9 @@ class CrossSection:
     horiz_n: bool = False
     ineff: tuple[IneffectiveArea, ...] = ()
     ineff_blocks_mode: bool = False
+    blocked: tuple[BlockedObstruction, ...] = ()
+    blocked_blocks_mode: bool = False
+    levee: LeveeSpec | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +194,27 @@ def write_geometry(
             perm_flags = [f"{('T' if blk.permanent else 'F'):>8s}" for blk in xs.ineff]
             for i in range(0, len(perm_flags), 10):
                 lines.append("".join(perm_flags[i : i + 10]))
+
+        if xs.blocked:
+            mode_flag = -1 if xs.blocked_blocks_mode else 0
+            lines.append(f"#Block Obstruct= {len(xs.blocked)} ,{mode_flag:2d} ")
+            flat_blk: list[float | None] = []
+            for blk in xs.blocked:
+                flat_blk.extend((blk.left_sta, blk.right_sta, blk.elev))
+            lines.extend(format_fixed8_opt_lines(flat_blk, per_line=9))
+
+        if xs.levee is not None:
+            lv = xs.levee
+            l_on = lv.left_sta is not None
+            r_on = lv.right_sta is not None
+            if l_on or r_on:
+                l_flag = "-1" if l_on else "0"
+                l_sta = f"{lv.left_sta:g}" if lv.left_sta is not None else ""
+                l_el = f"{lv.left_elev:g}" if lv.left_elev is not None else ""
+                r_flag = "-1" if r_on else "0"
+                r_sta = f"{lv.right_sta:g}" if lv.right_sta is not None else ""
+                r_el = f"{lv.right_elev:g}" if lv.right_elev is not None else ""
+                lines.append(f"Levee={l_flag},{l_sta},{l_el},{r_flag},{r_sta},{r_el}")
 
         lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
         lines.append("XS Rating Curve= 0 ,0")
@@ -2535,6 +2574,445 @@ def build_a08(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _a09_depressed_levee_section(
+    z0: float,
+    *,
+    x_offset: float = 0.0,
+    lob_floor: float = 3.5,
+    rob_floor: float = 3.5,
+    bank_height: float = 5.0,
+) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    """12-point compound section with depressed floodplain pockets behind banks (classic levee geometry)."""
+    pts = [
+        (x_offset + 0.0, round(z0 + 50.0, 4)),
+        (x_offset + 20.0, round(z0 + lob_floor + 1.5, 4)),
+        (x_offset + 100.0, round(z0 + lob_floor, 4)),
+        (x_offset + 180.0, round(z0 + lob_floor + 0.5, 4)),
+        (x_offset + 220.0, round(z0 + bank_height, 4)),
+        (x_offset + 230.0, round(z0, 4)),
+        (x_offset + 260.0, round(z0, 4)),
+        (x_offset + 270.0, round(z0 + bank_height, 4)),
+        (x_offset + 310.0, round(z0 + rob_floor + 0.5, 4)),
+        (x_offset + 390.0, round(z0 + rob_floor, 4)),
+        (x_offset + 470.0, round(z0 + rob_floor + 1.5, 4)),
+        (x_offset + 490.0, round(z0 + 50.0, 4)),
+    ]
+    return pts, (x_offset + 220.0, x_offset + 270.0)
+
+
+def _write_a09_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    dn_slope: float,
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A09"
+    river = "LevObsChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a09_levees_both(work_root: Path = WORK_ROOT) -> Path:
+    """A09 case 1: Left, right, and both levees on sloping compound overbanks; water below, between, and above crests."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (460.0, 400.0, 340.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (340.0, 400.0, 460.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        pts, banks = _a08_compound_section(z0)
+        mann = [(0.0, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        levee: LeveeSpec | None = None
+        if k in (1, 2):
+            # Both levees at banks, left lower than right
+            levee = LeveeSpec(220.0, round(z0 + 8.5, 4), 270.0, round(z0 + 11.0, 4))
+        elif k in (3, 4):
+            # Both levees mid-overbank, right lower than left
+            levee = LeveeSpec(140.0, round(z0 + 10.5, 4), 350.0, round(z0 + 8.5, 4))
+        elif k == 5:
+            # Left levee only
+            levee = LeveeSpec(200.0, round(z0 + 9.5, 4), None, None)
+        elif k == 6:
+            # Right levee only
+            levee = LeveeSpec(None, None, 290.0, round(z0 + 9.5, 4))
+        elif k in (7, 8):
+            # Both levees at equal crest near banks
+            levee = LeveeSpec(210.0, round(z0 + 9.0, 4), 280.0, round(z0 + 9.0, 4))
+        elif k == 9:
+            # Both levees with asymmetric placement
+            levee = LeveeSpec(160.0, round(z0 + 8.5, 4), 310.0, round(z0 + 10.5, 4))
+        elif k == 10:
+            # Downstream boundary section with both levees
+            levee = LeveeSpec(180.0, round(z0 + 8.5, 4), 310.0, round(z0 + 10.5, 4))
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                levee=levee,
+            )
+        )
+    return _write_a09_project(
+        work_root / "lad_A09_levees_both",
+        "A09 Levees - Left, Right, and Both on Sloping Overbanks",
+        "A09_LevBoth",
+        sections,
+        flows=[300.0, 1200.0, 2000.0, 2800.0, 4500.0, 9000.0, 18000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a09_levees_low_ground(work_root: Path = WORK_ROOT) -> Path:
+    """A09 case 2: Depressed behind-levee floodplains (ground lower than levee crest), shifted stations, off-vertex levees."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (480.0, 400.0, 320.0),
+        (480.0, 400.0, 320.0),
+        (320.0, 400.0, 480.0),
+        (320.0, 400.0, 480.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (430.0, 400.0, 370.0),
+        (370.0, 400.0, 430.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        if k in (0, 1, 2):
+            x_off = -100.0
+        elif k in (3, 4):
+            x_off = 100.0
+        else:
+            x_off = 0.0
+        pts, banks = _a09_depressed_levee_section(z0, x_offset=x_off, lob_floor=3.0, rob_floor=3.0)
+        mann = [(x_off, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        levee: LeveeSpec | None = None
+        if k in (1, 2):
+            # Negative-offset section with both levees at bank tops (crest = bank + 3 ft and + 5 ft)
+            levee = LeveeSpec(x_off + 220.0, round(z0 + 8.0, 4), x_off + 270.0, round(z0 + 10.0, 4))
+        elif k in (3, 4):
+            # Positive-offset section with levees mid-overbank (off-vertex stations 150, 340)
+            levee = LeveeSpec(x_off + 150.0, round(z0 + 8.5, 4), x_off + 340.0, round(z0 + 9.5, 4))
+        elif k == 5:
+            # Left levee only at bank crest (elevation = bank ground = z0 + 5.0 -> water stays out until > 5.0)
+            levee = LeveeSpec(220.0, round(z0 + 7.5, 4), None, None)
+        elif k == 6:
+            # Right levee only at bank crest
+            levee = LeveeSpec(None, None, 270.0, round(z0 + 7.5, 4))
+        elif k in (7, 8):
+            # Both levees protecting deep pockets with crest = z0 + 9.0
+            levee = LeveeSpec(220.0, round(z0 + 9.0, 4), 270.0, round(z0 + 9.0, 4))
+        elif k == 9:
+            # Off-vertex levees near banks
+            levee = LeveeSpec(205.0, round(z0 + 8.0, 4), 285.0, round(z0 + 9.5, 4))
+        elif k == 10:
+            # Downstream boundary with depressed pockets and levees
+            levee = LeveeSpec(220.0, round(z0 + 8.0, 4), 270.0, round(z0 + 9.5, 4))
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                levee=levee,
+            )
+        )
+    return _write_a09_project(
+        work_root / "lad_A09_levees_low_ground",
+        "A09 Levees - Depressed Behind-Levee Floodplains",
+        "A09_LevLow",
+        sections,
+        flows=[300.0, 900.0, 1800.0, 2600.0, 4000.0, 8000.0, 16000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a09_blocked_single(work_root: Path = WORK_ROOT) -> Path:
+    """A09 case 3: Single blocked obstructions (normal left/right/both, interior LOB/ROB/channel/bank-straddling)."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (350.0, 400.0, 450.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        pts, banks = _a08_compound_section(
+            z0,
+            lob_mid_rise=1.5,
+            lob_outer_rise=3.5,
+            rob_mid_rise=1.5,
+            rob_outer_rise=3.5,
+        )
+        mann = [(0.0, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        blocked: tuple[BlockedObstruction, ...] = ()
+        blocks_mode = True
+        if k == 1:
+            # Normal mode: left outer block only (blank start -> extends to left end)
+            blocked = (
+                BlockedObstruction(None, 180.0, round(z0 + 10.0, 4)),
+                BlockedObstruction(None, None, None),
+            )
+            blocks_mode = False
+        elif k == 2:
+            # Normal mode: right outer block only (blank end -> extends to right end)
+            blocked = (
+                BlockedObstruction(None, None, None),
+                BlockedObstruction(310.0, None, round(z0 + 10.5, 4)),
+            )
+            blocks_mode = False
+        elif k == 3:
+            # Normal mode: both left and right outer blocks (different heights, one low enough to submerge)
+            blocked = (
+                BlockedObstruction(None, 170.0, round(z0 + 9.0, 4)),
+                BlockedObstruction(320.0, None, round(z0 + 14.0, 4)),
+            )
+            blocks_mode = False
+        elif k == 4:
+            # Single interior block in LOB (submerged at high flows, emergent at mid flows)
+            blocked = (BlockedObstruction(80.0, 160.0, round(z0 + 10.0, 4)),)
+            blocks_mode = True
+        elif k == 5:
+            # Single interior block in ROB, top crosses sloping ground
+            blocked = (BlockedObstruction(340.0, 460.0, round(z0 + 7.5, 4)),)
+            blocks_mode = True
+        elif k == 6:
+            # Single tall emergent block in LOB (stays above all flows)
+            blocked = (BlockedObstruction(100.0, 190.0, round(z0 + 30.0, 4)),)
+            blocks_mode = True
+        elif k == 7:
+            # Single block strictly inside main channel (pier/island fill; low top submerges at mid/high Q)
+            blocked = (BlockedObstruction(238.0, 252.0, round(z0 + 7.0, 4)),)
+            blocks_mode = True
+        elif k == 8:
+            # Single block straddling left bank into channel
+            blocked = (BlockedObstruction(190.0, 226.0, round(z0 + 9.5, 4)),)
+            blocks_mode = True
+        elif k == 9:
+            # Single block straddling right bank into channel, tall
+            blocked = (BlockedObstruction(264.0, 310.0, round(z0 + 25.0, 4)),)
+            blocks_mode = True
+        elif k == 10:
+            # Downstream boundary with a single interior ROB block
+            blocked = (BlockedObstruction(310.0, 390.0, round(z0 + 10.0, 4)),)
+            blocks_mode = True
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                blocked=blocked,
+                blocked_blocks_mode=blocks_mode,
+            )
+        )
+    return _write_a09_project(
+        work_root / "lad_A09_blocked_single",
+        "A09 Single Blocked Obstructions",
+        "A09_BlkSng",
+        sections,
+        flows=[300.0, 1200.0, 2600.0, 5000.0, 10000.0, 20000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a09_blocked_multi(work_root: Path = WORK_ROOT) -> Path:
+    """A09 case 4: Multiple blocked obstructions, stepped/overlapping, channel multi-n, shifted stations, combined with levees."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (350.0, 400.0, 450.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        if k in (0, 1, 2):
+            x_off = -100.0
+        elif k in (3, 4):
+            x_off = 100.0
+        else:
+            x_off = 0.0
+        pts, banks = _a08_compound_section(
+            z0,
+            x_offset=x_off,
+            lob_mid_rise=1.5,
+            lob_outer_rise=3.5,
+            rob_mid_rise=1.5,
+            rob_outer_rise=3.5,
+        )
+        # Include an overbank n-change in LOB/ROB on several sections to test n interaction with blocks
+        if k in (5, 6):
+            mann = [
+                (x_off, 0.075),
+                (x_off + 120.0, 0.050),
+                (banks[0], 0.030),
+                (banks[1], 0.055),
+                (x_off + 370.0, 0.080),
+            ]
+        else:
+            mann = [(x_off, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        blocked: tuple[BlockedObstruction, ...] = ()
+        levee: LeveeSpec | None = None
+        if k in (1, 2):
+            # Shifted negative stations including a block starting at exact station 0.0!
+            blocked = (
+                BlockedObstruction(-60.0, -20.0, round(z0 + 10.0, 4)),
+                BlockedObstruction(0.0, 60.0, round(z0 + 12.0, 4)),
+                BlockedObstruction(200.0, 270.0, round(z0 + 9.5, 4)),
+            )
+        elif k in (3, 4):
+            # Shifted positive stations: 4 separate blocks (2 in LOB, 2 in ROB)
+            blocked = (
+                BlockedObstruction(140.0, 190.0, round(z0 + 14.0, 4)),
+                BlockedObstruction(230.0, 280.0, round(z0 + 9.0, 4)),
+                BlockedObstruction(400.0, 450.0, round(z0 + 9.5, 4)),
+                BlockedObstruction(490.0, 540.0, round(z0 + 15.0, 4)),
+            )
+        elif k in (5, 6):
+            # Adjacent stepped blocks straddling n-changes in LOB and ROB
+            blocked = (
+                BlockedObstruction(40.0, 120.0, round(z0 + 9.5, 4)),
+                BlockedObstruction(120.0, 190.0, round(z0 + 13.0, 4)),
+                BlockedObstruction(300.0, 370.0, round(z0 + 12.5, 4)),
+                BlockedObstruction(370.0, 450.0, round(z0 + 9.0, 4)),
+            )
+        elif k in (7, 8):
+            # Combined levees + multiple blocked obstructions (both inside and behind levees)
+            levee = LeveeSpec(170.0, round(z0 + 9.5, 4), 320.0, round(z0 + 10.5, 4))
+            blocked = (
+                BlockedObstruction(60.0, 130.0, round(z0 + 13.0, 4)),
+                BlockedObstruction(185.0, 210.0, round(z0 + 8.5, 4)),
+                BlockedObstruction(280.0, 305.0, round(z0 + 9.0, 4)),
+                BlockedObstruction(360.0, 430.0, round(z0 + 13.5, 4)),
+            )
+        elif k == 9:
+            # Two blocks inside channel + one in LOB
+            blocked = (
+                BlockedObstruction(80.0, 150.0, round(z0 + 11.0, 4)),
+                BlockedObstruction(232.0, 240.0, round(z0 + 8.0, 4)),
+                BlockedObstruction(250.0, 258.0, round(z0 + 11.0, 4)),
+            )
+        elif k == 10:
+            # Downstream boundary with multiple blocks + levees
+            levee = LeveeSpec(180.0, round(z0 + 9.0, 4), 310.0, round(z0 + 10.0, 4))
+            blocked = (
+                BlockedObstruction(70.0, 140.0, round(z0 + 12.0, 4)),
+                BlockedObstruction(350.0, 420.0, round(z0 + 12.0, 4)),
+            )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                blocked=blocked,
+                blocked_blocks_mode=True,
+                levee=levee,
+            )
+        )
+    return _write_a09_project(
+        work_root / "lad_A09_blocked_multi",
+        "A09 Multiple Blocked Obstructions and Levees",
+        "A09_BlkMul",
+        sections,
+        flows=[300.0, 1200.0, 2400.0, 4000.0, 7500.0, 13000.0, 22000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a09(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A09: Levees and blocked obstructions (left/right levees below/above, single and multiple blocks)."""
+    return [
+        build_a09_levees_both(work_root=work_root),
+        build_a09_levees_low_ground(work_root=work_root),
+        build_a09_blocked_single(work_root=work_root),
+        build_a09_blocked_multi(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -2545,6 +3023,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A06": build_a06,
     "A07": build_a07,
     "A08": build_a08,
+    "A09": build_a09,
     "A16": build_a16,
 }
 

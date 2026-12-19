@@ -760,6 +760,32 @@ impl CrossSection {
         levee_left: Option<(f64, Option<f64>)>,
         levee_right: Option<(f64, Option<f64>)>,
     ) -> (GeometryRow, ZoneSplit) {
+        self.properties_and_zones_with_confinement(
+            elev,
+            ineffective,
+            blocked,
+            guide_banks,
+            levee_left,
+            levee_right,
+            true,
+            true,
+        )
+    }
+
+    /// Hydraulic properties with explicit levee-confinement toggles so HEC-RAS STDSTPBR can solve
+    /// an overtopped branch without landward cutoff while keeping the physical vertical levee wall.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn properties_and_zones_with_confinement(
+        &self,
+        elev: f64,
+        ineffective: Option<&IneffectiveFlowAreas>,
+        blocked: Option<&[BlockedObstruction]>,
+        guide_banks: Option<&crate::geometry::GuideBanks>,
+        levee_left: Option<(f64, Option<f64>)>,
+        levee_right: Option<(f64, Option<f64>)>,
+        left_levee_confined: bool,
+        right_levee_confined: bool,
+    ) -> (GeometryRow, ZoneSplit) {
         let n_pts = self.x.len();
         if n_pts < 2 || elev <= self.y.iter().cloned().fold(f64::INFINITY, f64::min) {
             let empty = GeometryRow {
@@ -895,14 +921,18 @@ impl CrossSection {
         let guide_limits = guide_banks
             .filter(|g| g.is_configured())
             .and_then(|gb| crate::geometry::lateral_limits_at_wsel(gb, elev));
-        let left_levee_active = levee_left.and_then(|(sta, top)| {
+        let left_levee_crest = levee_left.map(|(sta, top)| {
             let z = top.unwrap_or_else(|| self.ground_elevation_at(sta).unwrap_or(0.0));
-            (elev <= z).then_some(sta)
+            (sta, z)
         });
-        let right_levee_active = levee_right.and_then(|(sta, top)| {
+        let right_levee_crest = levee_right.map(|(sta, top)| {
             let z = top.unwrap_or_else(|| self.ground_elevation_at(sta).unwrap_or(0.0));
-            (elev <= z).then_some(sta)
+            (sta, z)
         });
+        let left_levee_active =
+            left_levee_crest.and_then(|(sta, z)| (left_levee_confined && elev <= z).then_some(sta));
+        let right_levee_active = right_levee_crest
+            .and_then(|(sta, z)| (right_levee_confined && elev <= z).then_some(sta));
 
         // --- Vertical boundary walls at the survey edge points ---
         // When WSE rises above the leftmost or rightmost survey point, the channel
@@ -912,8 +942,18 @@ impl CrossSection {
         // conveyance jumped discontinuously as WSE crossed an edge elevation,
         // causing the solver to snap WSE downward to compensate.
         // Left edge wall  (x[0], y[0]), which belongs to the first subarea.
-        if elev > self.y[0] {
-            let wall_h = elev - self.y[0];
+        let y0_eff = if has_blocked {
+            let eps = if self.x[1] > self.x[0] {
+                SPLIT_INSET * (self.x[1] - self.x[0])
+            } else {
+                1e-9
+            };
+            effective_bed_elevation(self.y[0], obstruction_top_at(self.x[0] + eps, blocked))
+        } else {
+            self.y[0]
+        };
+        if elev > y0_eff {
+            let wall_h = elev - y0_eff;
             let n_left = self.get_manning_n(self.x[0]);
             let (zone, zone_active) = if is_subdivided && self.x[0] >= left_bank_x {
                 // Edge is inside or right of channel bank — assign to ch or rob
@@ -935,37 +975,12 @@ impl CrossSection {
             }
         }
 
+        let mut left_levee_emitted = false;
+        let mut right_levee_emitted = false;
+        let mut prev_eff_y = y0_eff;
         let mut splits: Vec<f64> = Vec::new();
-        for i in 0..n_pts - 1 {
-            let x1 = self.x[i];
-            let y1 = self.y[i];
-            let x2 = self.x[i + 1];
-            let y2 = self.y[i + 1];
-
-            // Blocked obstructions can only raise the bed, so any segment with both ends at or
-            // above `elev` is guaranteed dry.
-            if elev <= y1.min(y2) {
-                continue;
-            }
-
-            let dx_seg = x2 - x1;
-            let dy_seg = y2 - y1;
-            let mut process_sub = |t1: f64, t2: f64| {
-                let sx1 = x1 + t1 * dx_seg;
-                let sy1 = y1 + t1 * dy_seg;
-                let sx2 = x1 + t2 * dx_seg;
-                let sy2 = y1 + t2 * dy_seg;
-
-                let (eff_y1, eff_y2) = if has_blocked {
-                    let eps = SPLIT_INSET * (sx2 - sx1);
-                    (
-                        effective_bed_elevation(sy1, obstruction_top_at(sx1 + eps, blocked)),
-                        effective_bed_elevation(sy2, obstruction_top_at(sx2 - eps, blocked)),
-                    )
-                } else {
-                    (sy1, sy2)
-                };
-
+        {
+            let mut add_piece = |sx1: f64, eff_y1: f64, sx2: f64, eff_y2: f64| {
                 let y_min_seg = eff_y1.min(eff_y2);
                 let y_max_seg = eff_y1.max(eff_y2);
 
@@ -994,6 +1009,9 @@ impl CrossSection {
 
                 let seg_wetted_len =
                     (seg_width * seg_width + (yb - ya) * (yb - ya)).sqrt();
+                if seg_wetted_len <= 1e-12 {
+                    return;
+                }
                 let seg_area = 0.5 * (seg_height_a + seg_height_b) * seg_width;
                 let x_mid = 0.5 * (xa + xb);
                 // A vertical wall bounds the flow on its wetted side: rising (yb > ya) faces left,
@@ -1062,49 +1080,160 @@ impl CrossSection {
                 }
             };
 
-            let has_edge_split = dx_seg > 1e-9
-                && (self.n_stations.iter().any(|&x| x > x1 + 1e-9 && x < x2 - 1e-9)
-                    || levee_left.is_some_and(|(x, _)| x > x1 + 1e-9 && x < x2 - 1e-9)
-                    || levee_right.is_some_and(|(x, _)| x > x1 + 1e-9 && x < x2 - 1e-9)
-                    || ineffective_active
-                        .is_some_and(|inf| inf.edges().any(|x| x > x1 + 1e-9 && x < x2 - 1e-9)));
-
-            if !has_blocked && !has_edge_split {
-                process_sub(0.0, 1.0);
-            } else {
-                if has_blocked {
-                    fill_segment_blocked_t_splits(&mut splits, x1, y1, x2, y2, blocked);
-                } else {
-                    splits.clear();
-                    splits.push(0.0);
-                    splits.push(1.0);
-                }
-                if dx_seg > 1e-9 {
-                    let edges = ineffective_active
-                        .into_iter()
-                        .flat_map(|inf| inf.edges())
-                        .chain(levee_left.into_iter().chain(levee_right).map(|(x, _)| x))
-                        .chain(self.n_stations.iter().copied());
-                    let before = splits.len();
-                    splits.extend(
-                        edges
-                            .map(|x| (x - x1) / dx_seg)
-                            .filter(|t| *t > 1e-9 && *t < 1.0 - 1e-9),
-                    );
-                    if splits.len() > before {
-                        splits.sort_by(f64::total_cmp);
-                        splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+            let mut transition_peak = |x_at: f64, y_from: f64, y_to: f64| -> f64 {
+                let mut peak = y_from.max(y_to);
+                if !left_levee_emitted {
+                    if let Some((sta, z)) = left_levee_crest {
+                        if (x_at - sta).abs() <= 1e-7 {
+                            peak = peak.max(z);
+                            left_levee_emitted = true;
+                        }
                     }
                 }
-                for split in splits.windows(2) {
-                    process_sub(split[0], split[1]);
+                if !right_levee_emitted {
+                    if let Some((sta, z)) = right_levee_crest {
+                        if (x_at - sta).abs() <= 1e-7 {
+                            peak = peak.max(z);
+                            right_levee_emitted = true;
+                        }
+                    }
+                }
+                peak
+            };
+
+            for i in 0..n_pts - 1 {
+                let x1 = self.x[i];
+                let y1 = self.y[i];
+                let x2 = self.x[i + 1];
+                let y2 = self.y[i + 1];
+
+                let dx_seg = x2 - x1;
+                let dy_seg = y2 - y1;
+
+                if dx_seg <= 1e-12 {
+                    let y2_eff = if has_blocked {
+                        let x_side = if i + 2 < n_pts && self.x[i + 2] > x1 {
+                            x1 + SPLIT_INSET * (self.x[i + 2] - x1)
+                        } else if i > 0 && self.x[i - 1] < x1 {
+                            x1 - SPLIT_INSET * (x1 - self.x[i - 1])
+                        } else {
+                            x1
+                        };
+                        effective_bed_elevation(y2, obstruction_top_at(x_side, blocked))
+                    } else {
+                        y2
+                    };
+                    let peak = transition_peak(x1, prev_eff_y, y2_eff);
+                    if peak > prev_eff_y + 1e-9 {
+                        add_piece(x1, prev_eff_y, x1, peak);
+                    }
+                    if peak > y2_eff + 1e-9 {
+                        add_piece(x1, peak, x1, y2_eff);
+                    }
+                    prev_eff_y = y2_eff;
+                    continue;
+                }
+
+                // Blocked obstructions can only raise the bed, so any segment with both ends at or
+                // above `elev` is guaranteed dry.
+                if elev <= y1.min(y2) {
+                    prev_eff_y = y2;
+                    continue;
+                }
+
+                let has_edge_split = dx_seg > 1e-9
+                    && (self.n_stations.iter().any(|&x| x > x1 + 1e-9 && x < x2 - 1e-9)
+                        || levee_left.is_some_and(|(x, _)| x > x1 + 1e-9 && x < x2 - 1e-9)
+                        || levee_right.is_some_and(|(x, _)| x > x1 + 1e-9 && x < x2 - 1e-9)
+                        || ineffective_active
+                            .is_some_and(|inf| inf.edges().any(|x| x > x1 + 1e-9 && x < x2 - 1e-9)));
+
+                let mut process_sub = |t1: f64, t2: f64| {
+                    let sx1 = x1 + t1 * dx_seg;
+                    let sy1 = y1 + t1 * dy_seg;
+                    let sx2 = x1 + t2 * dx_seg;
+                    let sy2 = y1 + t2 * dy_seg;
+
+                    let (eff_y1, eff_y2) = if has_blocked {
+                        let eps = SPLIT_INSET * (sx2 - sx1);
+                        (
+                            effective_bed_elevation(sy1, obstruction_top_at(sx1 + eps, blocked)),
+                            effective_bed_elevation(sy2, obstruction_top_at(sx2 - eps, blocked)),
+                        )
+                    } else {
+                        (sy1, sy2)
+                    };
+
+                    let peak = transition_peak(sx1, prev_eff_y, eff_y1);
+                    if peak > prev_eff_y + 1e-9 {
+                        add_piece(sx1, prev_eff_y, sx1, peak);
+                    }
+                    if peak > eff_y1 + 1e-9 {
+                        add_piece(sx1, peak, sx1, eff_y1);
+                    }
+                    add_piece(sx1, eff_y1, sx2, eff_y2);
+                    prev_eff_y = eff_y2;
+                };
+
+                if !has_blocked && !has_edge_split {
+                    process_sub(0.0, 1.0);
+                } else {
+                    if has_blocked {
+                        fill_segment_blocked_t_splits(&mut splits, x1, y1, x2, y2, blocked);
+                    } else {
+                        splits.clear();
+                        splits.push(0.0);
+                        splits.push(1.0);
+                    }
+                    if dx_seg > 1e-9 {
+                        let edges = ineffective_active
+                            .into_iter()
+                            .flat_map(|inf| inf.edges())
+                            .chain(levee_left.into_iter().chain(levee_right).map(|(x, _)| x))
+                            .chain(self.n_stations.iter().copied());
+                        let before = splits.len();
+                        splits.extend(
+                            edges
+                                .map(|x| (x - x1) / dx_seg)
+                                .filter(|t| *t > 1e-9 && *t < 1.0 - 1e-9),
+                        );
+                        if splits.len() > before {
+                            splits.sort_by(f64::total_cmp);
+                            splits.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                        }
+                    }
+                    for split in splits.windows(2) {
+                        process_sub(split[0], split[1]);
+                    }
                 }
             }
+
+            let yn_eff = if has_blocked {
+                let eps = if self.x[n_pts - 1] > self.x[n_pts - 2] {
+                    SPLIT_INSET * (self.x[n_pts - 1] - self.x[n_pts - 2])
+                } else {
+                    1e-9
+                };
+                effective_bed_elevation(
+                    self.y[n_pts - 1],
+                    obstruction_top_at(self.x[n_pts - 1] - eps, blocked),
+                )
+            } else {
+                self.y[n_pts - 1]
+            };
+            let peak = transition_peak(self.x[n_pts - 1], prev_eff_y, yn_eff);
+            if peak > prev_eff_y + 1e-9 {
+                add_piece(self.x[n_pts - 1], prev_eff_y, self.x[n_pts - 1], peak);
+            }
+            if peak > yn_eff + 1e-9 {
+                add_piece(self.x[n_pts - 1], peak, self.x[n_pts - 1], yn_eff);
+            }
+            prev_eff_y = yn_eff;
         }
 
         // Right edge wall  (x[n-1], y[n-1]), which belongs to the last subarea.
-        if elev > self.y[n_pts - 1] {
-            let wall_h = elev - self.y[n_pts - 1];
+        if elev > prev_eff_y {
+            let wall_h = elev - prev_eff_y;
             let n_right = self.get_manning_n_left(self.x[n_pts - 1]);
             let (zone, zone_active) = if is_subdivided && self.x[n_pts - 1] <= right_bank_x {
                 // Edge is inside or left of channel bank — assign to ch or lob
@@ -1330,6 +1459,36 @@ pub fn row_at_elevation(
     guide_banks: Option<&crate::geometry::GuideBanks>,
 ) -> GeometryRow {
     exact_properties_and_zones(table, xs, elev, ineffective, guide_banks).0
+}
+
+/// Row lookup with explicit levee-confinement flags for STDSTPBR overtopped branches.
+pub(crate) fn geometry_row_at_elevation_with_confinement(
+    table: &GeometryTable,
+    xs: Option<&CrossSection>,
+    elev: f64,
+    ineffective_override: Option<&IneffectiveFlowAreas>,
+    guide_banks: Option<&crate::geometry::GuideBanks>,
+    left_levee_confined: bool,
+    right_levee_confined: bool,
+) -> GeometryRow {
+    if let Some(xs) = xs {
+        let xs_m = as_metric(xs);
+        let merged_ineffective = resolve_ineffective_for_section(&xs_m, ineffective_override);
+        let guide = resolved_guide_banks(&xs_m, guide_banks);
+        return xs_m
+            .properties_and_zones_with_confinement(
+                elev,
+                merged_ineffective.as_ref(),
+                xs_m.blocked_obstructions.as_deref(),
+                guide,
+                table.levee_left,
+                table.levee_right,
+                left_levee_confined,
+                right_levee_confined,
+            )
+            .0;
+    }
+    table.interpolate(elev)
 }
 
 /// Row lookup for steady solvers: exact evaluation from ground points whenever `xs` is present,

@@ -460,14 +460,21 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
             if start is not None:
                 blk["start"] = start
             blocks.append(blk)
+        blocked = []
+        for b in xs.get("blocked", []):
+            if (b[0] is None and b[1] is None) or b[2] is None:
+                continue
+            start = xs["x"][0] if b[0] is None else b[0]
+            end = xs["x"][-1] if b[1] is None else b[1]
+            if end > start:
+                blocked.append({"stations": [start, end], "elevations": [b[2], b[2]]})
         out.append({
             "station": s, "x": xs["x"], "y": xs["y"], "unit_system": units,
             "n_stations": xs["n_stations"], "n_values": xs["n_values"],
             "is_overbank": [not left <= x <= right for x in xs["x"]],
             "coeff_contraction": xs["contraction"], "coeff_expansion": xs["expansion"],
             "ineffective_flow_areas": {"left_blocks": blocks, "right_blocks": []} if blocks else None,
-            "blocked_obstructions": [{"stations": [b[0] or xs["x"][0], b[1]], "elevations": [b[2], b[2]]}
-                                     for b in xs.get("blocked", [])] or None,
+            "blocked_obstructions": blocked or None,
         })
         levees.append(xs.get("levee", [0.0] * 6))
     p = {
