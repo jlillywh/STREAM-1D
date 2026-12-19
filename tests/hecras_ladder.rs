@@ -203,3 +203,197 @@ fn ladder_a00_exact_section_properties() {
         }
     }
 }
+
+/// Step A16: HEC-RAS trial-level sequence (Trial 0, 70% step, then secant) and stopping rule
+/// (accept within `std_step_tol`, keep best of `max_std_step_trials`) on:
+/// (1) the A00 compound channel (`lad_A16_compound_default` / `lad_A16_compound_tight`), and
+/// (2) a flat-residual wide-overbank channel (`lad_A16_flat_default` / `lad_A16_flat_tight`),
+/// where HEC-RAS's default 0.01 ft tolerance stops 0.0160 ft above the tight 0.0001 ft balance
+/// on P2 (600 cfs) at RS 840.
+#[test]
+fn ladder_a16_trial_levels_and_stopping_rule() {
+    let comp_sections: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let station = (10 - k) as f64 * 500.0;
+            let z0 = 100.0 + 0.0006 * station;
+            CrossSection {
+                station,
+                x: vec![0.0, 20.0, 120.0, 130.0, 150.0, 160.0, 260.0, 280.0],
+                y: vec![
+                    z0 + 100.0,
+                    z0 + 6.0,
+                    z0 + 5.0,
+                    z0,
+                    z0,
+                    z0 + 5.0,
+                    z0 + 6.0,
+                    z0 + 100.0,
+                ],
+                n_stations: vec![0.0, 120.0, 160.0],
+                n_values: vec![0.070, 0.035, 0.060],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let comp_lengths: Vec<f64> = (0..11).map(|k| if k < 10 { 500.0 } else { 0.0 }).collect();
+
+    let flat_sections: Vec<CrossSection> = (0..15)
+        .map(|k| {
+            let station = (14 - k) as f64 * 60.0;
+            let z0 = 100.0 + 0.0012 * station;
+            CrossSection {
+                station,
+                x: vec![0.0, 20.0, 620.0, 626.0, 642.0, 648.0, 1248.0, 1268.0],
+                y: vec![
+                    z0 + 50.0,
+                    z0 + 4.4,
+                    z0 + 4.0,
+                    z0,
+                    z0,
+                    z0 + 4.0,
+                    z0 + 4.4,
+                    z0 + 50.0,
+                ],
+                n_stations: vec![0.0, 620.0, 648.0],
+                n_values: vec![0.080, 0.025, 0.080],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let flat_lengths: Vec<f64> = (0..15).map(|k| if k < 14 { 60.0 } else { 0.0 }).collect();
+
+    // HEC-RAS 7.0.2 water surfaces (ft) from lad_A16_*/*.p01.hdf.
+    let comp_cases: &[(&str, bool, &[(f64, [f64; 11])])] = &[
+        (
+            "lad_A16_compound_default",
+            false,
+            &[
+                (10.0, [103.6392, 103.3385, 103.0394, 102.7382, 102.4398, 102.1376, 101.8403, 101.5367, 101.2431, 100.9431, 100.4864]),
+                (150.0, [106.0732, 105.7684, 105.4615, 105.1517, 104.8376, 104.5157, 104.1830, 103.8328, 103.4503, 103.0053, 102.3812]),
+                (450.0, [108.4498, 108.1360, 107.8173, 107.4920, 107.1568, 106.8080, 106.4397, 106.0421, 105.5957, 105.0710, 104.3887]),
+                (1000.0, [110.0687, 109.7611, 109.4506, 109.1357, 108.8147, 108.4846, 108.1406, 107.7747, 107.3705, 106.8901, 106.1836]),
+                (8000.0, [117.5107, 117.1279, 116.7332, 116.3240, 115.8972, 115.4487, 114.9723, 114.4593, 113.8959, 113.2589, 112.5008]),
+                (50000.0, [136.3197, 135.7861, 135.2365, 134.6691, 134.0808, 133.4697, 132.8323, 132.1646, 131.4612, 130.7156, 129.9178]),
+            ],
+        ),
+        (
+            "lad_A16_compound_tight",
+            true,
+            &[
+                (10.0, [103.6390, 103.3390, 103.0390, 102.7390, 102.4390, 102.1390, 101.8390, 101.5390, 101.2392, 100.9411, 100.4864]),
+                (150.0, [106.0743, 105.7697, 105.4629, 105.1529, 104.8383, 104.5164, 104.1833, 103.8320, 103.4490, 103.0029, 102.3812]),
+                (450.0, [108.4509, 108.1371, 107.8184, 107.4929, 107.1578, 106.8090, 106.4405, 106.0421, 105.5957, 105.0709, 104.3887]),
+                (1000.0, [110.0690, 109.7614, 109.4509, 109.1361, 108.8151, 108.4849, 108.1409, 107.7747, 107.3706, 106.8904, 106.1836]),
+                (8000.0, [117.5102, 117.1274, 116.7327, 116.3236, 115.8969, 115.4484, 114.9721, 114.4592, 113.8960, 113.2589, 112.5009]),
+                (50000.0, [136.3233, 135.7893, 135.2392, 134.6710, 134.0827, 133.4713, 132.8336, 132.1656, 131.4618, 130.7155, 129.9178]),
+            ],
+        ),
+    ];
+
+    for &(case_name, tight, profiles) in comp_cases {
+        for (p_idx, &(flow, expected)) in profiles.iter().enumerate() {
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = comp_sections.clone();
+            inputs.flow_rate = flow;
+            inputs.flow_rates = Some(vec![flow; 11]);
+            inputs.regime = 0;
+            inputs.downstream_wsel = Some(expected[10]);
+            inputs.reach_lengths_left = Some(comp_lengths.clone());
+            inputs.reach_lengths_right = Some(comp_lengths.clone());
+            inputs.friction_slope_method = Some(0);
+            if tight {
+                inputs.std_step_tol = Some(0.0001);
+                inputs.critical_tol = Some(0.0001);
+                inputs.max_std_step_trials = Some(40);
+            }
+            let result = solve_steady(&inputs);
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{case_name} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft)",
+                    p_idx + 1
+                );
+            }
+            println!("{case_name} P{} (Q={flow}): max diff {max_diff:.5} ft", p_idx + 1);
+        }
+    }
+
+    let flat_cases: &[(&str, bool, &[(f64, [f64; 15])])] = &[
+        (
+            "lad_A16_flat_default",
+            false,
+            &[
+                (300.0, [104.9958, 104.9495, 104.9048, 104.8616, 104.8211, 104.7830, 104.7476, 104.7153, 104.6865, 104.6615, 104.6407, 104.6242, 104.6132, 104.6044, 104.5970]),
+                (600.0, [105.5766, 105.5131, 105.4555, 105.4016, 105.3550, 105.3179, 105.2858, 105.2581, 105.2341, 105.2132, 105.1949, 105.1789, 105.1648, 105.1523, 105.1413]),
+                (800.0, [105.8139, 105.7595, 105.7085, 105.6662, 105.6283, 105.5945, 105.5643, 105.5375, 105.5136, 105.4923, 105.4733, 105.4564, 105.4412, 105.4277, 105.4156]),
+                (1100.0, [106.1339, 106.0877, 106.0474, 106.0105, 105.9768, 105.9460, 105.9180, 105.8926, 105.8694, 105.8485, 105.8294, 105.8121, 105.7964, 105.7821, 105.7692]),
+                (2000.0, [106.9374, 106.9039, 106.8724, 106.8429, 106.8152, 106.7894, 106.7653, 106.7427, 106.7216, 106.7020, 106.6837, 106.6666, 106.6507, 106.6358, 106.6219]),
+                (5000.0, [108.9182, 108.8938, 108.8704, 108.8479, 108.8263, 108.8055, 108.7856, 108.7664, 108.7481, 108.7304, 108.7135, 108.6972, 108.6816, 108.6666, 108.6523]),
+            ],
+        ),
+        (
+            "lad_A16_flat_tight",
+            true,
+            &[
+                (300.0, [104.9941, 104.9484, 104.9041, 104.8616, 104.8211, 104.7829, 104.7475, 104.7152, 104.6863, 104.6614, 104.6405, 104.6240, 104.6131, 104.6043, 104.5970]),
+                (600.0, [105.5606, 105.5007, 105.4459, 105.3970, 105.3542, 105.3172, 105.2853, 105.2577, 105.2338, 105.2130, 105.1948, 105.1788, 105.1648, 105.1523, 105.1413]),
+                (800.0, [105.8063, 105.7549, 105.7081, 105.6659, 105.6280, 105.5942, 105.5642, 105.5374, 105.5135, 105.4923, 105.4733, 105.4564, 105.4413, 105.4277, 105.4156]),
+                (1100.0, [106.1312, 106.0875, 106.0473, 106.0104, 105.9767, 105.9459, 105.9179, 105.8925, 105.8694, 105.8484, 105.8294, 105.8121, 105.7964, 105.7821, 105.7691]),
+                (2000.0, [106.9374, 106.9039, 106.8724, 106.8429, 106.8152, 106.7894, 106.7653, 106.7427, 106.7216, 106.7020, 106.6837, 106.6666, 106.6507, 106.6358, 106.6219]),
+                (5000.0, [108.9184, 108.8940, 108.8706, 108.8481, 108.8265, 108.8058, 108.7859, 108.7667, 108.7484, 108.7307, 108.7138, 108.6975, 108.6819, 108.6669, 108.6526]),
+            ],
+        ),
+    ];
+
+    let mut flat_p2_top = [0.0_f64; 2];
+    for (c_idx, &(case_name, tight, profiles)) in flat_cases.iter().enumerate() {
+        for (p_idx, &(flow, expected)) in profiles.iter().enumerate() {
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = flat_sections.clone();
+            inputs.flow_rate = flow;
+            inputs.flow_rates = Some(vec![flow; 15]);
+            inputs.regime = 0;
+            inputs.downstream_wsel = Some(expected[14]);
+            inputs.reach_lengths_left = Some(flat_lengths.clone());
+            inputs.reach_lengths_right = Some(flat_lengths.clone());
+            inputs.friction_slope_method = Some(0);
+            if tight {
+                inputs.std_step_tol = Some(0.0001);
+                inputs.critical_tol = Some(0.0001);
+                inputs.max_std_step_trials = Some(40);
+            }
+            let result = solve_steady(&inputs);
+            if p_idx == 1 {
+                flat_p2_top[c_idx] = result.wsel[0];
+            }
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{case_name} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft)",
+                    p_idx + 1
+                );
+            }
+            println!("{case_name} P{} (Q={flow}): max diff {max_diff:.5} ft", p_idx + 1);
+        }
+    }
+    assert!(
+        (flat_p2_top[0] - flat_p2_top[1]).abs() > 0.015,
+        "default vs tight on flat P2 RS 840 should differ by > 0.015 ft (got {:.4} vs {:.4})",
+        flat_p2_top[0],
+        flat_p2_top[1]
+    );
+}

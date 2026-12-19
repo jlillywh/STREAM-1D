@@ -581,9 +581,217 @@ def build_a00(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a16_compound_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    tight: bool,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Step A16 compound channel (A00 compound geometry) with default or tight HEC-RAS tolerances."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A16_comp"
+
+    river = "CompChan"
+    reach = "Main"
+    n_sections = 11
+    dx = 500.0
+    s0 = 0.0006
+    dn_slope = 0.0015
+    z_down = 100.0
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = z_down + s0 * dist_from_ds
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts, banks = compound_section(z0)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, 0.070), (banks[0], 0.035), (banks[1], 0.060)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5", "P6"]
+    flows = [10.0, 150.0, 450.0, 1000.0, 8000.0, 50000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    if tight:
+        write_plan(
+            project_dir / f"{stem}.p01",
+            title,
+            short_id,
+            std_step_tol=0.0001,
+            crit_tol=0.0001,
+            num_trials=40,
+            flow_tol_ratio=0.00001,
+        )
+    else:
+        write_plan(
+            project_dir / f"{stem}.p01",
+            title,
+            short_id,
+            std_step_tol=0.01,
+            crit_tol=0.01,
+            num_trials=20,
+            flow_tol_ratio=0.001,
+        )
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a16_flat_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    tight: bool,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Step A16 flat-residual channel: low/moderate flows spilling over wide rough overbanks."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A16_flat"
+
+    river = "FlatChan"
+    reach = "Main"
+    n_sections = 15
+    dx = 60.0
+    s0 = 0.0012
+    dn_slope = 0.00025
+    z_down = 100.0
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = z_down + s0 * dist_from_ds
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts, banks = compound_section(
+            z0,
+            bottom_width=16.0,
+            ch_side_slope=1.5,
+            bank_height=4.0,
+            ob_width=600.0,
+            ob_rise=0.4,
+            wall_run=20.0,
+            total_depth=50.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, 0.080), (banks[0], 0.025), (banks[1], 0.080)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5", "P6"]
+    flows = [300.0, 600.0, 800.0, 1100.0, 2000.0, 5000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    if tight:
+        write_plan(
+            project_dir / f"{stem}.p01",
+            title,
+            short_id,
+            std_step_tol=0.0001,
+            crit_tol=0.0001,
+            num_trials=40,
+            flow_tol_ratio=0.00001,
+        )
+    else:
+        write_plan(
+            project_dir / f"{stem}.p01",
+            title,
+            short_id,
+            std_step_tol=0.01,
+            crit_tol=0.01,
+            num_trials=20,
+            flow_tol_ratio=0.001,
+        )
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a16(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A16: Trial levels and stopping rule (compound and flat-residual, default and tight)."""
+    return [
+        build_a16_compound_case(
+            "lad_A16_compound_default",
+            "A16 Compound Channel - Default Tolerances",
+            "A16_CompDef",
+            tight=False,
+            work_root=work_root,
+        ),
+        build_a16_compound_case(
+            "lad_A16_compound_tight",
+            "A16 Compound Channel - Tight Tolerances",
+            "A16_CompTight",
+            tight=True,
+            work_root=work_root,
+        ),
+        build_a16_flat_case(
+            "lad_A16_flat_default",
+            "A16 Flat Residual Wide Overbanks - Default Tolerances",
+            "A16_FlatDef",
+            tight=False,
+            work_root=work_root,
+        ),
+        build_a16_flat_case(
+            "lad_A16_flat_tight",
+            "A16 Flat Residual Wide Overbanks - Tight Tolerances",
+            "A16_FlatTight",
+            tight=True,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
+    "A16": build_a16,
 }
 
 

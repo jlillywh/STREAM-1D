@@ -279,29 +279,11 @@ fn hecras_critical_creek_mixed() {
     let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
         ("critical_creek_p02_q100", 0.01, 0.03, &[]),
         ("critical_creek_p02_q25", 0.01, 0.03, &[]),
-        (
-            "critical_creek_p02_q50",
-            0.01,
-            0.05,
-            &[("6.5", 0.06, "HEC-RAS stops at err 0.0077 <= 0.01 ft (1784.680 ft); the balanced level is 1784.738 ft"), (
-                "7.8",
-                0.06,
-                "near-critical flat residual slope: both HEC-RAS (1791.690 ft, err 0.0092 ft) and STREAM-1D (1791.748 ft, err 0.0002 ft) are within HEC-RAS's 0.01 ft tolerance",
-            )],
-        ),
+        ("critical_creek_p02_q50", 0.003, 0.015, &[]),
         ("critical_creek_p02_q75", 0.01, 0.03, &[]),
         ("critical_creek_p02_q150", 0.01, 0.035, &[]),
         ("critical_creek_p02_hold_0_15", 0.005, 0.03, &[]),
-        (
-            "critical_creek_p02_hold_0_35",
-            0.006,
-            0.05,
-            &[(
-                "6.5",
-                0.06,
-                "near-critical flat residual slope: both HEC-RAS (1783.905 ft, err 0.0063 ft) and STREAM-1D (1783.851 ft) are within HEC-RAS's 0.01 ft tolerance",
-            )],
-        ),
+        ("critical_creek_p02_hold_0_35", 0.003, 0.025, &[]),
         ("critical_creek_p02_hold_0_6", 0.005, 0.03, &[]),
         (
             "critical_creek_p02_hold_0_9",
@@ -315,33 +297,8 @@ fn hecras_critical_creek_mixed() {
         ),
         ("critical_creek_p02_hold_1_15", 0.005, 0.03, &[]),
         ("critical_creek_p02_hold_1_3", 0.005, 0.03, &[]),
-        (
-            "critical_creek_p02_hold_1_75",
-            0.012,
-            0.05,
-            &[
-                (
-                    "5.5",
-                    0.15,
-                    "two balanced supercritical roots straddle LOB peak 1781.99 ft (1781.92 and 1782.08 ft); STREAM-1D selects the root closest to Trial 0 (1782.19 ft)",
-                ),
-                (
-                    "5.33333",
-                    0.28,
-                    "downstream propagation of the upper balanced supercritical root selected at RS 5.5",
-                ),
-            ],
-        ),
-        (
-            "critical_creek_p02_hold_2_2",
-            0.005,
-            0.05,
-            &[(
-                "5.5",
-                0.065,
-                "near-critical flat residual slope: both HEC-RAS (1783.408 ft, err 0.0032 ft) and STREAM-1D (1783.467 ft) are within HEC-RAS's 0.01 ft tolerance",
-            )],
-        ),
+        ("critical_creek_p02_hold_1_75", 0.005, 0.04, &[]),
+        ("critical_creek_p02_hold_2_2", 0.004, 0.035, &[]),
         ("critical_creek_p01_coarse", 0.015, 0.045, &[]),
     ];
 
@@ -451,49 +408,20 @@ fn hecras_wailupe_mixed() {
         ("g02_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
         (
             "g02_wailupe_lower_p1",
-            0.022,
+            0.010,
             0.07,
             &[
-                // Exact section properties expose the pre-existing supercritical minimum-error
-                // difference here (-0.0747 ft; HEC-RAS N=20 err 0.0975 ft at 96.70 ft), which
-                // linear table interpolation across 0.844 ft slices previously masked to -0.025 ft.
-                ("1.04", 0.08, "supercritical N=20 minimum-error exposed by exact section properties"),
-                (".484286", 0.13, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0035 <= 0.01 ft"),
-                (".475714", 0.18, "downstream propagation from .484286"),
-                (".046667", 0.15, "flat subcritical residual slope (alpha=6.9): HEC-RAS stops at err 0.0086 <= 0.01 ft"),
-                (".053333", 0.16, "upstream propagation from .046667"),
-                ("0.06", 0.13, "upstream propagation from .046667"),
-                (".0675", 0.22, "upstream propagation from .046667"),
-                (".075", 0.09, "upstream propagation from .046667"),
-                (".0825", 0.08, "upstream propagation from .046667"),
+                (".484286", 0.08, "flat supercritical residual slope near 0.01 ft stopping edge"),
             ],
         ),
-        (
-            "g02_wailupe_lower_p2",
-            0.04,
-            0.10,
-            &[
-                (".931667", 0.23, "0.10 ft supercritical WSCHECK threshold edge (HEC-RAS err 0.1012 ft)"),
-                (".652", 0.12, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0085 <= 0.01 ft"),
-                (".644", 0.45, "downstream propagation from .652 across low-slope supercritical shelf"),
-                (".636", 0.40, "downstream propagation from .644"),
-                (".492857", 0.19, "flat supercritical residual slope: HEC-RAS stops at err 0.0098 <= 0.01 ft"),
-                (".467143", 0.15, "downstream propagation from .492857"),
-                (".458571", 1.18, "hydraulic jump flip downstream of .467143"),
-            ],
-        ),
+        ("g02_wailupe_lower_p2", 0.008, 0.05, &[]),
         (
             "g02_wailupe_lower_p3",
-            0.042,
+            0.025,
             0.11,
             &[
                 (".475714", 0.95, "0.10 ft supercritical WSCHECK threshold edge at levee crest (HEC-RAS err 0.1026 vs 0.0999 ft)"),
                 (".467143", 0.26, "downstream propagation from .475714"),
-                // We use critical depth here: 23.296 ft, HEC-RAS's critical depth is 23.299 ft (it was 23.264
-                // when the limit was 1.22).
-                (".458571", 1.23, "downstream propagation from .475714"),
-                ("0.45", 0.47, "downstream propagation from .475714"),
-                (".441667", 0.28, "downstream propagation from .475714"),
                 ("0.40", 0.68, "two balanced subcritical roots straddle levee crest 20.02 ft (19.65 confined vs 20.24 overtopped)"),
                 (".391429", 0.14, "slice critical-depth difference below 0.40"),
             ],
@@ -537,10 +465,7 @@ fn hecras_wailupe_mixed() {
         ("w1_2_wailupe_lower_p3", 0.010, 0.10, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
         ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
-        ("w1_5_wailupe_upper_p3", 0.008, 0.05, &[
-            ("1.512", 0.07, "HEC-RAS stops at err 0.0091 <= 0.01 ft"),
-            ("1.432", 0.07, "HEC-RAS keeps its best of 20 trials, err 0.0445 ft"),
-        ]),
+        ("w1_5_wailupe_upper_p3", 0.003, 0.015, &[]),
         ("w1_5_kului_gorge_headwaters_p1", 0.014, 0.045, &[]),
         ("w1_5_kului_gorge_headwaters_p2", 0.010, 0.035, &[]),
         ("w1_5_kului_gorge_headwaters_p3", 0.007, 0.035, &[]),

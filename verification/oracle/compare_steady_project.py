@@ -438,6 +438,29 @@ def flow_regime(path):
     return 0
 
 
+def plan_tolerances(path):
+    """Steady standard-step and critical-depth tolerances from a HEC-RAS plan file."""
+    out = {}
+    keys = {
+        "Std Step Tol": ("std_step_tol", float),
+        "Critical Tol": ("critical_tol", float),
+        "Num of Std Step Trials": ("max_std_step_trials", lambda v: int(round(v))),
+        "Max Error Tol": ("max_error_tol", float),
+    }
+    for line in Lines(path).lines:
+        if line.strip() == "Calc Critical at every XS":
+            out["calc_critical_always"] = True
+            continue
+        key, _, rest = line.partition("=")
+        if key not in keys:
+            continue
+        val = number(rest)
+        if val is not None:
+            field, conv = keys[key]
+            out[field] = conv(val)
+    return out
+
+
 def hecras_results(path):
     """Values per (river, reach, section) for every profile."""
     import h5py  # only needed here, so reading geometry works without it
@@ -472,6 +495,7 @@ def main():
     plan = args.results.removesuffix(".hdf")
     friction = friction_method(plan) if os.path.exists(plan) else 0
     regime = flow_regime(plan) if os.path.exists(plan) else 0
+    tolerances = plan_tolerances(plan) if os.path.exists(plan) else {}
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -484,6 +508,7 @@ def main():
             p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
             p["friction_slope_method"] = friction
             p["regime"] = regime
+            p.update(tolerances)
             if regime in (1, 2):
                 p["upstream_wsel"] = float(levels[0])
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
