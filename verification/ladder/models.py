@@ -1026,11 +1026,149 @@ def build_a03(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a04_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    exp_contr_list: Sequence[tuple[float, float]],
+    *,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build one A04 case: mild trapezoidal channel that narrows and widens with specified Exp/Cntr."""
+    bottom_widths = [60.0, 60.0, 35.0, 15.0, 15.0, 35.0, 75.0, 75.0, 40.0, 18.0, 18.0, 50.0, 50.0]
+    n_sections = len(bottom_widths)
+    if len(exp_contr_list) != n_sections:
+        raise ValueError("exp_contr_list length must match number of sections")
+
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A04"
+
+    river = "CEChan"
+    reach = "Main"
+    dx = 200.0
+    s0 = 0.0004
+    dn_slope = 0.0004
+    z_down = 100.0
+    manning_n = 0.030
+    side_slope = 1.0
+    depth = 50.0
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = round(z_down + s0 * dist_from_ds, 4)
+        bw = bottom_widths[k]
+        total_width = bw + 2.0 * side_slope * depth
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(
+            z0,
+            bottom_width=bw,
+            side_slope=side_slope,
+            depth=depth,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[
+                    (0.0, manning_n),
+                    (side_slope * depth, manning_n),
+                    (side_slope * depth + bw, manning_n),
+                ],
+                banks=(0.0, total_width),
+                exp_contr=exp_contr_list[k],
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5"]
+    flows = [200.0, 600.0, 1500.0, 3000.0, 6000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    default_exp, default_contr = exp_contr_list[0]
+    write_prj(
+        project_dir / f"{stem}.prj",
+        title,
+        default_exp=default_exp,
+        default_contr=default_contr,
+    )
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a04(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A04: Contraction and expansion (width narrows and widens; 0.1/0.3, 0.3/0.5, 0, and varying)."""
+    n_sections = 13
+    varying_ce = [
+        (0.3, 0.1),  # 2400 (b=60)
+        (0.3, 0.1),  # 2200 (b=60 -> 35 contraction)
+        (0.5, 0.3),  # 2000 (b=35 -> 15 contraction)
+        (0.5, 0.3),  # 1800 (b=15 -> 15 throat)
+        (0.5, 0.3),  # 1600 (b=15 -> 35 expansion)
+        (0.5, 0.3),  # 1400 (b=35 -> 75 expansion)
+        (0.0, 0.0),  # 1200 (b=75 -> 75 pool)
+        (0.0, 0.0),  # 1000 (b=75 -> 40 contraction)
+        (0.5, 0.3),  #  800 (b=40 -> 18 contraction)
+        (0.5, 0.3),  #  600 (b=18 -> 18 throat)
+        (0.5, 0.3),  #  400 (b=18 -> 50 expansion)
+        (0.3, 0.1),  #  200 (b=50 -> 50 exit)
+        (0.3, 0.1),  #    0 (b=50 ds)
+    ]
+    return [
+        build_a04_case(
+            "lad_A04_c01_e03",
+            "A04 Contraction and Expansion - 0.1/0.3",
+            "A04_C01E03",
+            [(0.3, 0.1)] * n_sections,
+            work_root=work_root,
+        ),
+        build_a04_case(
+            "lad_A04_c03_e05",
+            "A04 Contraction and Expansion - 0.3/0.5",
+            "A04_C03E05",
+            [(0.5, 0.3)] * n_sections,
+            work_root=work_root,
+        ),
+        build_a04_case(
+            "lad_A04_c00_e00",
+            "A04 Contraction and Expansion - 0.0/0.0",
+            "A04_C00E00",
+            [(0.0, 0.0)] * n_sections,
+            work_root=work_root,
+        ),
+        build_a04_case(
+            "lad_A04_varying_ce",
+            "A04 Contraction and Expansion - Varying Per Section",
+            "A04_VarCE",
+            varying_ce,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
     "A02": build_a02,
     "A03": build_a03,
+    "A04": build_a04,
     "A16": build_a16,
 }
 

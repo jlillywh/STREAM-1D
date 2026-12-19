@@ -634,3 +634,136 @@ fn ladder_a03_changing_slope_and_spacing() {
         }
     }
 }
+
+/// Step A04: contraction and expansion losses on a mild trapezoidal channel (S0 = 0.0004,
+/// n = 0.030, 1H:1V side slopes, dx = 200 ft, US units) whose bottom width narrows and widens
+/// twice (60 -> 35 -> 15 -> 35 -> 75 -> 40 -> 18 -> 50 ft). Cases: uniform 0.1/0.3, 0.3/0.5,
+/// 0/0, and section-varying coefficients (`lad_A04_varying_ce`), solved from the engine's own
+/// normal-depth boundary across five flows (200 to 6000 cfs).
+#[test]
+fn ladder_a04_contraction_and_expansion() {
+    let bottom_widths: &[f64] = &[60.0, 60.0, 35.0, 15.0, 15.0, 35.0, 75.0, 75.0, 40.0, 18.0, 18.0, 50.0, 50.0];
+    let n_sec = bottom_widths.len();
+    let dx = 200.0;
+    let s0 = 0.0004;
+    let depth = 50.0;
+    let manning_n = 0.030;
+
+    let build_sections = |ce_pairs: &[(f64, f64)]| -> Vec<CrossSection> {
+        (0..n_sec)
+            .map(|k| {
+                let dist = (n_sec - 1 - k) as f64 * dx;
+                let z0 = ((100.0 + s0 * dist) * 10000.0).round() / 10000.0;
+                let bw = bottom_widths[k];
+                let (c_contr, c_exp) = ce_pairs[k];
+                CrossSection {
+                    station: dist,
+                    x: vec![0.0, depth, depth + bw, 2.0 * depth + bw],
+                    y: vec![z0 + depth, z0, z0, z0 + depth],
+                    n_stations: vec![0.0, depth, depth + bw],
+                    n_values: vec![manning_n, manning_n, manning_n],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![false, false, false, false]),
+                    coeff_contraction: Some(c_contr),
+                    coeff_expansion: Some(c_exp),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    let varying_ce: &[(f64, f64)] = &[
+        (0.1, 0.3), (0.1, 0.3), (0.3, 0.5), (0.3, 0.5), (0.3, 0.5), (0.3, 0.5),
+        (0.0, 0.0), (0.0, 0.0), (0.3, 0.5), (0.3, 0.5), (0.3, 0.5), (0.1, 0.3), (0.1, 0.3),
+    ];
+
+    struct A04Case<'a> {
+        name: &'a str,
+        ce_pairs: Vec<(f64, f64)>,
+        profiles: &'a [(f64, &'a [f64])],
+    }
+
+    let cases = [
+        A04Case {
+            name: "lad_A04_c01_e03",
+            ce_pairs: vec![(0.1, 0.3); n_sec],
+            profiles: &[
+                (200.0, &[104.1952, 104.1778, 104.1242, 103.8529, 103.3824, 103.3522, 103.3491, 103.3326, 103.2758, 102.9957, 102.3950, 102.3996, 102.3196]),
+                (600.0, &[106.8774, 106.8563, 106.7585, 106.2583, 105.6567, 105.7591, 105.7887, 105.7693, 105.6642, 105.1380, 104.3634, 104.5662, 104.4862]),
+                (1500.0, &[110.5936, 110.5676, 110.4004, 109.6033, 108.9210, 109.1939, 109.2774, 109.2548, 109.0742, 108.2295, 107.3955, 107.8293, 107.7493]),
+                (3000.0, &[114.7667, 114.7361, 114.4877, 113.4228, 112.7407, 113.1594, 113.3058, 113.2804, 113.0124, 111.8923, 111.1167, 111.7273, 111.6472]),
+                (6000.0, &[120.6295, 120.5935, 120.2365, 118.9227, 118.3116, 118.8587, 119.0880, 119.0594, 118.6756, 117.3186, 116.6755, 117.4309, 117.3508]),
+            ],
+        },
+        A04Case {
+            name: "lad_A04_c03_e05",
+            ce_pairs: vec![(0.3, 0.5); n_sec],
+            profiles: &[
+                (200.0, &[104.2732, 104.2571, 104.2023, 103.9166, 103.4825, 103.4168, 103.4061, 103.3906, 103.3316, 103.0329, 102.4517, 102.3996, 102.3196]),
+                (600.0, &[107.0708, 107.0517, 106.9512, 106.4298, 105.9030, 105.9150, 105.9252, 105.9072, 105.7963, 105.2295, 104.4905, 104.5662, 104.4862]),
+                (1500.0, &[110.9571, 110.9341, 110.7624, 109.9453, 109.3727, 109.4804, 109.5242, 109.5035, 109.3110, 108.3963, 107.6025, 107.8293, 107.7493]),
+                (3000.0, &[115.3084, 115.2814, 115.0263, 113.9462, 113.3836, 113.5737, 113.6569, 113.6335, 113.3455, 112.1242, 111.3803, 111.7273, 111.6472]),
+                (6000.0, &[121.3791, 121.3474, 120.9796, 119.6484, 119.1412, 119.4093, 119.5453, 119.5187, 119.1017, 117.6044, 116.9798, 117.4309, 117.3508]),
+            ],
+        },
+        A04Case {
+            name: "lad_A04_c00_e00",
+            ce_pairs: vec![(0.0, 0.0); n_sec],
+            profiles: &[
+                (200.0, &[104.1287, 104.1103, 104.0560, 103.7843, 103.2518, 103.2943, 103.3044, 103.2872, 103.2307, 102.9544, 102.2893, 102.3996, 102.3196]),
+                (600.0, &[106.6991, 106.6759, 106.5758, 106.0591, 105.3079, 105.6082, 105.6710, 105.6503, 105.5457, 105.0210, 104.1037, 104.5662, 104.4862]),
+                (1500.0, &[110.2315, 110.2022, 110.0283, 109.1705, 108.2258, 108.8934, 109.0447, 109.0202, 108.8400, 107.9842, 106.9642, 107.8293, 107.7493]),
+                (3000.0, &[114.1943, 114.1592, 113.8976, 112.7141, 111.7211, 112.7020, 112.9574, 112.9298, 112.6625, 111.5209, 110.5873, 111.7273, 111.6472]),
+                (6000.0, &[119.8009, 119.7593, 119.3811, 117.8986, 117.0222, 118.2327, 118.6235, 118.5926, 118.2124, 116.8408, 116.0979, 117.4309, 117.3508]),
+            ],
+        },
+        A04Case {
+            name: "lad_A04_varying_ce",
+            ce_pairs: varying_ce.to_vec(),
+            profiles: &[
+                (200.0, &[104.2661, 104.2500, 104.1995, 103.9131, 103.4758, 103.4092, 103.3984, 103.3830, 103.3316, 103.0329, 102.4517, 102.3996, 102.3196]),
+                (600.0, &[107.0520, 107.0328, 106.9428, 106.4184, 105.8848, 105.8964, 105.9065, 105.8887, 105.7963, 105.2295, 104.4905, 104.5662, 104.4862]),
+                (1500.0, &[110.9177, 110.8945, 110.7429, 109.9185, 109.3349, 109.4435, 109.4877, 109.4671, 109.3110, 108.3963, 107.6025, 107.8293, 107.7493]),
+                (3000.0, &[115.2423, 115.2151, 114.9915, 113.8984, 113.3221, 113.5148, 113.5989, 113.5757, 113.3455, 112.1242, 111.3803, 111.7273, 111.6472]),
+                (6000.0, &[121.2732, 121.2412, 120.9206, 119.5688, 119.0475, 119.3201, 119.4578, 119.4314, 119.1017, 117.6044, 116.9798, 117.4309, 117.3508]),
+            ],
+        },
+    ];
+
+    let mut lengths = vec![dx; n_sec - 1];
+    lengths.push(0.0);
+
+    for case in &cases {
+        let sections = build_sections(&case.ce_pairs);
+        for (p_idx, &(flow, expected)) in case.profiles.iter().enumerate() {
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = sections.clone();
+            inputs.flow_rate = flow;
+            inputs.flow_rates = Some(vec![flow; n_sec]);
+            inputs.regime = 0;
+            inputs.downstream_bc_type = Some(2);
+            inputs.downstream_bc_slope = Some(s0);
+            inputs.reach_lengths_left = Some(lengths.clone());
+            inputs.reach_lengths_right = Some(lengths.clone());
+            inputs.friction_slope_method = Some(0);
+            inputs.std_step_tol = Some(0.0001);
+            inputs.critical_tol = Some(0.0001);
+            inputs.max_std_step_trials = Some(40);
+            inputs.calc_critical_always = Some(true);
+            let result = solve_steady(&inputs);
+            assert_eq!(result.wsel.len(), expected.len(), "{} P{}", case.name, p_idx + 1);
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft > 0.01 ft)",
+                    case.name,
+                    p_idx + 1
+                );
+            }
+            println!("{} P{} (Q={flow}): max diff {max_diff:.5} ft", case.name, p_idx + 1);
+        }
+    }
+}
