@@ -2245,7 +2245,7 @@ def build_a08_normal_nonperm(work_root: Path = WORK_ROOT) -> Path:
         "A08 Normal Ineffective Areas - Non-Permanent",
         "A08_NormNP",
         sections,
-        flows=[300.0, 1200.0, 2600.0, 4200.0, 8000.0, 18000.0],
+        flows=[300.0, 480.0, 1200.0, 1920.0, 2600.0, 4200.0, 8000.0, 18000.0],
         dn_slope=0.0005,
     )
 
@@ -2418,7 +2418,7 @@ def build_a08_blocks_nonperm(work_root: Path = WORK_ROOT) -> Path:
         "A08 Block Ineffective Areas - Non-Permanent",
         "A08_BlkNP",
         sections,
-        flows=[300.0, 1200.0, 2600.0, 4500.0, 9000.0, 18000.0],
+        flows=[300.0, 1200.0, 1920.0, 2210.0, 2600.0, 4500.0, 9000.0, 18000.0],
         dn_slope=0.0005,
     )
 

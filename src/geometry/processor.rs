@@ -239,6 +239,23 @@ impl IneffectiveFlowAreas {
             .map(|b| b.elevation)
     }
 
+    /// Returns a copy with every non-permanent block locked either active (`elevation = 1e9`)
+    /// or inactive (`elevation = -1e9`) according to `ref_wsel`, matching HEC-RAS STDSTPBR's
+    /// per-branch evaluation where `STD_REAL` iterates without toggling ineffective triggers.
+    pub fn locked_for_branch(&self, ref_wsel: f64) -> Self {
+        let lock = |b: &IneffectiveBlock| {
+            let mut out = *b;
+            if !out.permanent {
+                out.elevation = if ref_wsel <= b.elevation { 1e9 } else { -1e9 };
+            }
+            out
+        };
+        Self {
+            left_blocks: self.left_blocks.iter().map(lock).collect(),
+            right_blocks: self.right_blocks.iter().map(lock).collect(),
+        }
+    }
+
     fn blocks_at(&self, x: f64) -> impl Iterator<Item = &IneffectiveBlock> {
         let left = self
             .left_blocks
@@ -1401,6 +1418,25 @@ impl CrossSection {
                 let last_false = overbank_flags.iter().rposition(|&flag| !flag);
                 if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
                     return Some(self.y[l_idx].min(self.y[r_idx]));
+                }
+            }
+        }
+        None
+    }
+
+    /// Maximum of the left and right main-channel bank elevations (in the section's own units),
+    /// matching HEC-RAS's `max(z_LB, z_RB)` used to define the CRIT_SEC lower channel zone.
+    pub fn max_bank_elevation(&self) -> Option<f64> {
+        let n_pts = self.x.len().min(self.y.len());
+        if n_pts < 2 {
+            return None;
+        }
+        if let Some(ref overbank_flags) = self.is_overbank {
+            if overbank_flags.len() == n_pts {
+                let first_false = overbank_flags.iter().position(|&flag| !flag);
+                let last_false = overbank_flags.iter().rposition(|&flag| !flag);
+                if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
+                    return Some(self.y[l_idx].max(self.y[r_idx]));
                 }
             }
         }
