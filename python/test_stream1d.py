@@ -546,3 +546,57 @@ def test_lateral_weir_takes_flow_out_of_the_river():
     out = res["lateral_structures"][0]["q_weir"]
     assert out > 1.0
     assert res["section_flow_rates"] == pytest.approx([300.0, 300.0 - out, 300.0 - out], rel=1e-4)
+
+
+def test_four_section_wspro_and_warnings():
+    def rect100(station, ineff=False):
+        ineff_arg = (
+            {
+                "left_blocks": [
+                    {"station": 40.0, "elevation": 8.0, "start": 0.0, "permanent": False},
+                    {"station": 100.0, "elevation": 8.0, "start": 60.0, "permanent": False},
+                ],
+                "right_blocks": [],
+            }
+            if ineff
+            else None
+        )
+        return st.CrossSection(
+            station, [0.0, 0.0, 100.0, 100.0], [10.0, 0.0, 0.0, 10.0], [0.0], [0.03], "Metric",
+            ineffective_flow_areas=ineff_arg,
+        )
+
+    base = dict(
+        cross_sections=[rect100(70.0), rect100(45.0, True), rect100(25.0, True), rect100(0.0)],
+        flow_rate=150.0,
+        downstream_wsel=3.0,
+        bridge_stations=[35.0],
+        bridge_computation_methods=[1],
+        bridge_low_flow_methods=[4],
+        bridge_high_flow_methods=[0],
+        bridge_upstream_distances=[5.0],
+        bridge_lengths=[10.0],
+        bridge_deck_stations=[[0.0, 40.0, 40.0, 60.0, 60.0, 100.0]],
+        bridge_deck_low_elevations=[[0.0, 0.0, 6.0, 6.0, 0.0, 0.0]],
+        bridge_deck_high_elevations=[[8.0, 8.0, 8.0, 8.0, 8.0, 8.0]],
+        bridge_pier_stations=[[50.0]],
+        bridge_pier_width_elevations=[[[0.0, 6.0]]],
+        bridge_pier_width_values=[[[1.0, 1.0]]],
+        bridge_wspro_abutment_types=[1],
+        bridge_wspro_piers_continuous=[True],
+        bridge_wspro_use_geom_mean_sf=[True],
+    )
+    r_wspro = st.solve_steady(st.SteadyInputs(**base))
+    assert r_wspro["bridge_flow_types"] == ["low_a"]
+    assert r_wspro["wsel"][0] == pytest.approx(3.65392, abs=5e-4)
+    assert r_wspro["wsel"][1] == pytest.approx(3.40761, abs=5e-4)
+    assert r_wspro["wsel"][2] == pytest.approx(2.96463, abs=5e-4)
+
+    # Highest energy with WSPRO ticked (11) matches WSPRO here.
+    r_hi = st.solve_steady(st.SteadyInputs(**{**base, "bridge_low_flow_methods": [11]}))
+    assert r_hi["wsel"] == pytest.approx(r_wspro["wsel"], abs=1e-6)
+
+    # Inactive four-section inputs emit warnings naming station 35.00.
+    r_warn = st.solve_steady(st.SteadyInputs(**{**base, "bridge_skew_angles": [15.0], "bridge_weir_shapes": [1]}))
+    assert any("35.00" in w and "skew" in w for w in r_warn["warnings"])
+    assert any("35.00" in w and "ogee" in w for w in r_warn["warnings"])

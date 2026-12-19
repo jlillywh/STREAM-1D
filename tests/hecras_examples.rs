@@ -484,7 +484,9 @@ fn hecras_wailupe_mixed() {
             &[
                 (".475714", 0.95, "0.10 ft supercritical WSCHECK threshold edge at levee crest (HEC-RAS err 0.1026 vs 0.0999 ft)"),
                 (".467143", 0.26, "downstream propagation from .475714"),
-                (".458571", 1.22, "downstream propagation from .475714"),
+                // We use critical depth here: 23.296 ft, HEC-RAS's critical depth is 23.299 ft (it was 23.264
+                // when the limit was 1.22).
+                (".458571", 1.23, "downstream propagation from .475714"),
                 ("0.45", 0.47, "downstream propagation from .475714"),
                 (".441667", 0.28, "downstream propagation from .475714"),
                 ("0.40", 0.68, "two balanced subcritical roots straddle levee crest 20.02 ft (19.65 confined vs 20.24 overtopped)"),
@@ -711,4 +713,86 @@ fn putah_creek_pressure_weir_flow_sweep() {
 fn hecras_bridge_pressure_criteria_and_napa_arches() {
     let json = include_str!("../verification/fixtures/hecras_bridge_settings.json");
     check_project(json, |_| (0.015, 0.03));
+}
+
+/// HEC-RAS 7.0.2 Bogue Chitto (WSPRO contracted-opening across 0.3x to 2.2x flows, plus Highest
+/// energy with WSPRO ticked), Beaver Creek p02 at 2.2x flow (RS 5.0 critical depth above levee and
+/// P3 critical depth above BD survey top), and Pine Creek 1.5x pressure / 2.2x sluice + weir.
+#[test]
+fn hecras_bridge_wspro_and_remaining_bridge_cases() {
+    let json = include_str!("../verification/fixtures/hecras_bridge_wspro.json");
+    let project: Project = serde_json::from_str(json).expect("fixture");
+    for reach in &project.reaches {
+        let (mean_lim, max_lim) = if reach.name.starts_with("Bogue Chitto") {
+            (0.012, 0.095)
+        } else if reach.name.starts_with("Beaver Creek") {
+            (0.008, 0.020)
+        } else {
+            (0.005, 0.010)
+        };
+        for (i, profile) in reach.profiles.iter().enumerate() {
+            let mut payload = reach.payload.clone();
+            payload.extend(profile.inputs.clone());
+            let inputs: SteadyInputs = serde_json::from_value(payload.into()).expect("inputs");
+            let result = solve_steady(&inputs);
+            let name = format!("{}, profile {}", reach.name, i + 1);
+            assert_eq!(result.wsel.len(), profile.hecras_wsel.len(), "{name}");
+            let diffs: Vec<f64> = result
+                .wsel
+                .iter()
+                .zip(&profile.hecras_wsel)
+                .map(|(a, b)| (a - b).abs())
+                .collect();
+            let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+            let max = diffs.iter().copied().fold(0.0, f64::max);
+            println!("{name}: mean {mean:.4}, max {max:.4}");
+            assert!(
+                mean <= mean_lim && max <= max_lim,
+                "{name}: mean {mean:.4} (limit {mean_lim}), max {max:.4} (limit {max_lim})"
+            );
+            assert_eq!(result.bridge_flow_types, Some(profile.bridge_flow_types.clone()), "{name}");
+        }
+    }
+
+    // Bogue Chitto 1.0x Profile 1 (index 4): Highest energy with WSPRO ticked (11) selects WSPRO
+    // (4) and stays above standard-step Energy alone (3).
+    let bog = &project.reaches[0];
+    let mut base = bog.payload.clone();
+    base.extend(bog.profiles[4].inputs.clone());
+    let wspro_inputs: SteadyInputs = serde_json::from_value(base.clone().into()).expect("wspro");
+    let mut hi_map = base.clone();
+    hi_map.insert("bridge_low_flow_methods".into(), serde_json::json!([11]));
+    let hi_inputs: SteadyInputs = serde_json::from_value(hi_map.into()).expect("highest+wspro");
+    let mut en_map = base;
+    en_map.insert("bridge_low_flow_methods".into(), serde_json::json!([3]));
+    let en_inputs: SteadyInputs = serde_json::from_value(en_map.into()).expect("energy");
+
+    let r_w = solve_steady(&wspro_inputs);
+    let r_h = solve_steady(&hi_inputs);
+    let r_e = solve_steady(&en_inputs);
+    let max_wh = r_w
+        .wsel
+        .iter()
+        .zip(&r_h.wsel)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        max_wh < 1e-6,
+        "Highest energy with WSPRO ticked (11) should match WSPRO (4) on Bogue Chitto 1.0x P1, max diff {max_wh:.6}"
+    );
+    // Index 26 is Section 3 (RS 52.53) and index 27 is Section 2 (RS 52.46) of bridge 12537.
+    // WSPRO gives higher upstream level/energy at Section 3 than Energy alone and computes a
+    // distinct contracted Section 2 level (~0.5 ft lower), so Highest energy (11) selects WSPRO.
+    assert!(
+        r_w.wsel[26] > r_e.wsel[26] + 0.01,
+        "WSPRO Section 3 level ({:.3}) should exceed Energy ({:.3}) on Bogue Chitto 1.0x P1",
+        r_w.wsel[26],
+        r_e.wsel[26]
+    );
+    assert!(
+        (r_w.wsel[27] - r_e.wsel[27]).abs() > 0.3,
+        "WSPRO Section 2 level ({:.3}) should differ from Energy ({:.3}) on Bogue Chitto 1.0x P1",
+        r_w.wsel[27],
+        r_e.wsel[27]
+    );
 }

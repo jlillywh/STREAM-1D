@@ -91,7 +91,8 @@ def read_bridge(g, i):
         if line.startswith("Deck Dist"):
             f = g.lines[i + 1].split(",")
             b.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), skew=number(f[3], 0.0),
-                     min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98))
+                     min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98),
+                     weir_shape=1 if len(f) > 9 and number(f[9], 0.0) != 0.0 else 0)
             at = i + 2
             for side, count in (("up", int(f[4])), ("down", int(f[5]))):
                 x, at = g.values(at, count)
@@ -110,6 +111,20 @@ def read_bridge(g, i):
             b["abutments"].append((x, z))
         elif line.startswith("BR Coef="):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
+        elif line.startswith("WSPro="):
+            f = [number(v) for v in line.split("=")[1].split(",")] + [None] * 24
+            b["wspro"] = {
+                "top_left": f[0],
+                "top_right": f[1],
+                "toe_left": f[2],
+                "toe_right": f[3],
+                "abutment_type": int(f[4]) if f[4] is not None else 1,
+                "slope": f[5] if f[5] is not None else 1.0,
+                "centroid": f[7],
+                "piers_continuous": bool(f[16]) if f[16] is not None else False,
+                "use_geom_mean_sf": bool(f[17]) if f[17] is not None else True,
+                "use_tables": bool(f[18]) if f[18] is not None else True,
+            }
         elif line.startswith("Bridge Culvert-"):
             f = line[len("Bridge Culvert-"):].split(",")
             b["add_weight"] = bool(number(f[1], 1)) if len(f) > 1 else True
@@ -297,12 +312,18 @@ def read_geometry(path):
 def bridge_fields(bridges, station):
     """Four-section bridge inputs; `station` gives the position of a bridge on the reach."""
     c = [[v or 0 for v in b["coef"]] for _, b in bridges]
-    # Momentum and Yarnell are computed whenever their flag is non-zero (1 or -1 in HEC-RAS).
-    method = lambda c: {0: 4 + (1 if c[1] else 0) + (2 if c[2] else 0), 1: 3, 2: 2, 3: 1}[int(c[10])]
+    # Momentum, Yarnell, and WSPRO are computed whenever their flag is non-zero (1 or -1 in HEC-RAS).
+    # HEC-RAS method 3 is WSPRO (4 in engine); method 2 is left as momentum (2) without saved proof.
+    def method(v):
+        code = int(v[10])
+        if code == 0:
+            bits = (1 if v[1] else 0) + (2 if v[2] else 0) + (4 if v[4] else 0)
+            return 3 if bits == 0 else 4 + bits
+        return {1: 3, 2: 2, 3: 4}[code]
     out = {
         "bridge_stations": [station(k, b) for k, b in bridges],
         "bridge_computation_methods": [1] * len(bridges),
-        "bridge_low_flow_methods": [3 if method(v) == 4 else method(v) for v in c],
+        "bridge_low_flow_methods": [method(v) for v in c],
         "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
         "bridge_pressure_flow_use_energy": [x.get("pressure_use_energy", True) for _, x in bridges],
         "bridge_momentum_add_weight": [x.get("add_weight", True) for _, x in bridges],
@@ -310,8 +331,29 @@ def bridge_fields(bridges, station):
         "bridge_orifice_coeffs": [v[7] for v in c],
         "bridge_pier_drag_coeffs": [v[9] for v in c],
         "bridge_yarnell_coeffs": [v[3] for v in c],
+        "bridge_wspro_coeffs": [
+            0.0 if x.get("wspro", {}).get("use_tables", True) else v[5]
+            for (_, x), v in zip(bridges, c)
+        ],
     }
     b = [b for _, b in bridges]
+    if any(x.get("weir_shape", 0) != 0 for x in b):
+        out["bridge_weir_shapes"] = [x.get("weir_shape", 0) for x in b]
+    if any("wspro" in x for x in b):
+        ws = [x.get("wspro", {}) for x in b]
+        out["bridge_wspro_abutment_types"] = [w.get("abutment_type", 1) for w in ws]
+        out["bridge_wspro_embankment_slopes"] = [w.get("slope", 1.0) for w in ws]
+        out["bridge_wspro_piers_continuous"] = [w.get("piers_continuous", False) for w in ws]
+        out["bridge_wspro_use_geom_mean_sf"] = [w.get("use_geom_mean_sf", True) for w in ws]
+        for field, key in (
+            ("bridge_wspro_top_elevations_left", "top_left"),
+            ("bridge_wspro_top_elevations_right", "top_right"),
+            ("bridge_wspro_toe_elevations_left", "toe_left"),
+            ("bridge_wspro_toe_elevations_right", "toe_right"),
+            ("bridge_wspro_approach_centroids", "centroid"),
+        ):
+            if any(w.get(key) is not None for w in ws):
+                out[field] = [w.get(key) for w in ws]
     for name, key in (("upstream_distances", "distance"), ("lengths", "width"), ("weir_coeffs", "weir"),
                       ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir"),
                       ("skew_angles", "skew")):

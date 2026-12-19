@@ -19,7 +19,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Inline weirs | Overflow weirs with a level or surveyed crest (`inline_structure_*`), broad, ogee or sharp; sluice, radial and overflow gates (`inline_structure_gates`); flow in either direction |
 | Lateral structures | Weirs and gates along a river (`lateral_structures`), with a known level on the other side (a storage area) or free fall; the flow is taken out of the river until flow and levels agree |
 | Culverts | FHWA inlet/outlet, 7 shape families, multi-barrel, skew, overtopping, blockage, flow in either direction |
-| Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell or the highest; pressure/weir or energy for high flow |
+| Bridges, HEC-RAS method | `bridge_computation_methods: 1`: four sections; energy, momentum, Yarnell, WSPRO (`4`), or highest energy (`5` to `11`); pressure/weir or energy for high flow; plain warnings when a method is replaced or an input is inactive |
 | Bridges, opening method | Class A/B/C, Yarnell/momentum/energy/WSPRO, pressure/weir, deck profiles, abutments, BU/BD cuts, piers (v27–v29), ice/debris (v32), reverse rating (v31) |
 
 ## Major gaps
@@ -68,7 +68,9 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Bald Eagle Creek: 178 sections, 10 bridges, average friction slope | 0.003 ft mean, 0.03 ft maximum; every bridge within 0.005 ft |
 | Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
 | Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
-| Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
+| Example 2, Beaver Creek, 14,000 cfs over the road (plus 0.3x to 2.2x flow sweep across Plans 1 to 4, 60 profiles) | 0.000 to 0.004 ft mean, 0.001 to 0.015 ft maximum across all 60 profiles |
+| Bogue Chitto, WSPRO contracted-opening bridge (`br_bog_p01_*`, 0.3x to 2.2x flows, 10 profiles) | 0.004 to 0.009 ft mean, 0.013 to 0.084 ft maximum across all five flows (WSPRO low flow through 1.5x, high-flow energy at 2.2x) |
+| Pine Creek, bridge scour (`br_scour_p01_*`, 0.3x to 2.2x flows, 5 profiles including 1.5x sluice pressure and 2.2x sluice + weir) | 0.001 to 0.002 ft mean, 0.002 to 0.006 ft maximum across all five flows |
 | Example 9, Putah Creek, mixed flow at a bridge (`putah_creek_mixed_flow`, HEC-RAS 7.0.2 `ex_mix9/MIXFLOW.p01.hdf`, all 20 sections, Class B Momentum) | 0.019 ft mean, 0.068 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 10, stream junction, momentum method | within 0.015 ft |
@@ -114,6 +116,7 @@ Known differences:
 - Weir flow over a submerged road comes out 2 to 5% higher than in HEC-RAS (0.03 to 0.06 ft lower upstream at Baxter River).
 - HEC-RAS reads the submergence of an ogee crest from a chart (EM 1110-2-1603, plate 3-5). The engine uses a formula that was fitted to Example 12.
 - In the Baxter River flood, the levels that HEC-RAS stores at 25928 miss its own energy balance by 0.07 ft; most of the 0.09 ft maximum comes from there.
+- At Napa Creek 0.3x flow (`br_napa_p01_0_3` / `br_napa_p02_0_3`, RS 1383, `-0.257` ft), HEC-RAS `B_M_ITR2` stops within its 0.1% momentum tolerance at bridges `1218.5` (`13.23` vs exact `13.235` ft) and `1350` (`13.34` vs exact `13.346` ft), creating a `-0.0001` to `-0.0014` ft energy dip that trips `B_D_M`'s retry with bed weight disabled. At all higher flows (0.45x to 2.2x) HEC-RAS keeps bed weight on and both engines agree within 0.003 to 0.016 ft mean.
 - At Wailupe bridge `.595` in supercritical flow (`new_w0_75` P3, `new_w0_82` P3, `new_w0_9` P3, `new_w1_2` P2, `new_w1_5` P1), after `B_D_SUP` computes a supercritical level at `.59*` (`32.68` to `33.15` ft), HEC-RAS 7.0.2 is observed to leave `.59*` at its subcritical-pass level (`34.12` to `34.60` ft) and step on to `.58*` from the subcritical-pass energy (next section `EG + HL = 35.44` to `35.96` ft) rather than from the level it just computed in `B_D_SUP`. STREAM-1D continues from the supercritical level computed through the bridge.
 
 To compare any solved steady HEC-RAS project: `python verification/oracle/compare_steady_project.py project.g01 project.p01.hdf`.

@@ -197,7 +197,8 @@ export interface BridgeArrays {
   /**
    * Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO.
    * Four-section method only: 5 = highest of energy and momentum, 6 = highest of energy and
-   * Yarnell, 7 = highest of all three. There, 0 and 4 use energy.
+   * Yarnell, 4 = WSPRO, 5..11 = highest energy over energy plus ticked subset of
+   * momentum (+1), Yarnell (+2), and WSPRO (+4).
    */
   bridge_low_flow_methods?: number[];
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
@@ -248,8 +249,26 @@ export interface BridgeArrays {
   bridge_ice_modes?: number[];
   /** Roadway ice lowering weir crest per bridge (user units). */
   bridge_deck_ice_thicknesses?: number[];
-  /** WSPRO contracted-opening discharge coefficient C per bridge (typical 0.7–0.9). */
+  /** WSPRO contracted-opening discharge coefficient C per bridge (typical 0.7-0.9; 0 = auto from tables). */
   bridge_wspro_coeffs?: number[];
+  /** WSPRO abutment opening type per bridge (1..4). */
+  bridge_wspro_abutment_types?: number[];
+  /** WSPRO embankment side slope H:V per bridge (default 1.0). */
+  bridge_wspro_embankment_slopes?: number[];
+  /** WSPRO approach cross-section centroid station per bridge (user units). */
+  bridge_wspro_approach_centroids?: number[];
+  /** WSPRO continuous piers (true) vs pile bents (false, default). */
+  bridge_wspro_piers_continuous?: boolean[];
+  /** WSPRO geometric mean friction slope flag per bridge (default true). */
+  bridge_wspro_use_geom_mean_sf?: boolean[];
+  /** WSPRO left/right embankment top elevations per bridge (user units). */
+  bridge_wspro_top_elevations_left?: number[];
+  bridge_wspro_top_elevations_right?: number[];
+  /** WSPRO left/right abutment toe elevations per bridge (user units). */
+  bridge_wspro_toe_elevations_left?: number[];
+  bridge_wspro_toe_elevations_right?: number[];
+  /** Bridge roadway weir shape per bridge: 0 = broad-crested (default), 1 = ogee. */
+  bridge_weir_shapes?: number[];
   /** Sluice-gate pressure coefficient when only upstream is submerged. 0 = auto (HEC-RAS Y3/Z). */
   bridge_pressure_flow_coeffs_inlet?: number[];
   /** Max weir submergence ratio before switching to energy method (default 0.98). */

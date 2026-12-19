@@ -14,6 +14,11 @@ use crate::solvers::steady::FrictionSlopeMethod;
 use crate::utils::G_METRIC;
 
 use super::high_flow::{bradley_weir_submergence_factor, effective_weir_submergence};
+use super::opening::wspro_expansion_loss;
+use super::wspro::{
+    compute_wspro_cd, effective_approach_length, flow_weighted_length,
+    non_permanent_ineff_triggers, wspro_section_data, WsproParams,
+};
 
 /// Step used to find the first water level that balances, as a share of the search range.
 const SEARCH_STEPS: usize = 400;
@@ -100,13 +105,23 @@ pub struct ReachSection<'a> {
     pub xs: &'a CrossSection,
 }
 
+/// Neighboring exit (section 1) or approach (section 4) cross section used by WSPRO.
+pub struct WsproNeighbor<'a> {
+    pub section: ReachSection<'a>,
+    /// Reach lengths `[left, channel, right]` to the adjacent bridge bounding section (m).
+    pub lengths: [f64; 3],
+    /// Subcritical critical water surface elevation at this section (m).
+    pub critical: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LowFlowChoice {
     Energy,
     Momentum,
     Yarnell,
+    Wspro,
     /// Largest upstream energy of energy and the methods that are switched on.
-    Highest { momentum: bool, yarnell: bool },
+    Highest { momentum: bool, yarnell: bool, wspro: bool },
 }
 
 pub struct FourSectionBridge<'a> {
@@ -143,6 +158,12 @@ pub struct FourSectionBridge<'a> {
     pub weir_coeff: f64,
     pub max_submergence: f64,
     pub min_weir_elevation: Option<f64>,
+    /// WSPRO contracted-opening parameters.
+    pub wspro: WsproParams,
+    /// Optional downstream exit section (HEC-RAS section 1) and its known WSEL (m) for WSPRO.
+    pub wspro_exit: Option<(WsproNeighbor<'a>, f64)>,
+    /// Optional upstream approach section (HEC-RAS section 4) for WSPRO.
+    pub wspro_approach: Option<WsproNeighbor<'a>>,
     /// Critical levels found so far, as (section, flow, level). Start empty.
     pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, f64, f64)>>,
 }
@@ -155,6 +176,13 @@ pub struct FourSectionResult {
     /// Supercritical tailwater at section 3 when mixed-flow energy or momentum goes critical
     /// inside the bridge and supercritical momentum controls downstream (`B_D_S_MX`).
     pub downstream_super_wsel: Option<f64>,
+    /// Updated downstream bounding section WSEL (HEC-RAS section 2) when WSPRO controls.
+    pub wsel_downstream: Option<f64>,
+    /// Computed upstream approach section WSEL (HEC-RAS section 4) when WSPRO controls.
+    pub wsel_approach: Option<f64>,
+    /// Set when the requested low-flow method could not be used and another replaced it:
+    /// `(requested, used)`.
+    pub replaced_method: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -363,9 +391,12 @@ impl FourSectionBridge<'_> {
     fn find_critical(&self, section: Section, q: f64) -> f64 {
         let bed = self.bed(section);
         let ground_top = self.face(section).0.xs.y.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let survey_top = ground_top.max(self.low_chord_max(Section::Bu));
         let top = match section {
             Section::BuOpen | Section::BdOpen => self.low_chord_max(section),
-            _ => ground_top.max(self.low_chord_max(Section::Bu)),
+            // Full sections extend with vertical end walls above the surveyed ground top,
+            // matching HEC-RAS CRITWS when high flows push critical depth above the survey.
+            _ => survey_top + 2.0 * (survey_top - bed).max(5.0),
         };
         let energy = |w: f64| {
             self.props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
@@ -385,17 +416,24 @@ impl FourSectionBridge<'_> {
 
         // For full bridge faces (`Bu`/`Bd`), water contacting the underside of the deck creates a
         // discontinuous step-down in alpha and specific energy right at `low_chord_max`. Partition
-        // around `low_chord_max` and look for smooth interior local minima (`dE/dy = 0`) matching
-        // HEC-RAS's secant critical-depth solver; fall back to global minimum if none exists.
+        // around `low_chord_max` (and `survey_top`) and look for smooth interior local minima
+        // (`dE/dy = 0`) matching HEC-RAS's secant critical-depth solver; fall back to global
+        // minimum if none exists.
         if matches!(section, Section::Bu | Section::Bd) {
             let low_chord = self.low_chord_max(section);
             let eps = 1e-4;
             let mut segments: Vec<(f64, f64)> = Vec::new();
-            if low_chord.is_finite() && low_chord > bed + 2.0 * eps && low_chord < top - 2.0 * eps {
+            if low_chord.is_finite() && low_chord > bed + 2.0 * eps && low_chord < survey_top - 2.0 * eps {
                 segments.push((bed + eps, low_chord - eps));
-                segments.push((low_chord + eps, top));
+                segments.push((low_chord + eps, survey_top));
+                if top > survey_top + 2.0 * eps {
+                    segments.push((survey_top, top));
+                }
             } else {
-                segments.push((bed + eps, top));
+                segments.push((bed + eps, survey_top));
+                if top > survey_top + 2.0 * eps {
+                    segments.push((survey_top, top));
+                }
             }
             let total_span = (top - bed).max(1e-3);
             let total_n = self.search_steps().max(80);
@@ -406,7 +444,7 @@ impl FourSectionBridge<'_> {
                 if span <= 1e-5 {
                     continue;
                 }
-                let n_seg = (((span / total_span) * total_n as f64).ceil() as usize).max(12);
+                let n_seg = (((span / total_span) * total_n as f64).ceil() as usize).max(16);
                 let step = span / n_seg as f64;
                 let samples: Vec<(f64, f64)> = (0..=n_seg)
                     .map(|i| {
@@ -524,6 +562,46 @@ impl FourSectionBridge<'_> {
         } else {
             self.bed(to) + 1e-4
         };
+        // HEC-RAS STDSTPBR checks for multiple subcritical solutions when a bounding section
+        // has non-permanent ineffective flow areas. When two balanced solutions straddle an
+        // ineffective trigger (`r_low < z_trig < r_high`), adopt the overtopped root when it
+        // needs less energy or when the lower branch's energy already overtops the roadway crest.
+        if subcritical && matches!(to, Section::Two | Section::Three) {
+            let triggers =
+                non_permanent_ineff_triggers(self.face(to).0.xs.ineffective_flow_areas.as_ref());
+            if !triggers.is_empty() {
+                let mut bounds = vec![critical];
+                bounds.extend(triggers.into_iter().filter(|&z| z > critical + 1e-4 && z < end));
+                bounds.push(end);
+                let mut roots: Vec<f64> = Vec::new();
+                for w in bounds.windows(2) {
+                    let lo = w[0] + if w[0] > critical { 1e-4 } else { 0.0 };
+                    let hi = w[1] - if w[1] < end { 1e-4 } else { 0.0 };
+                    if hi <= lo {
+                        continue;
+                    }
+                    if let Some(r) = self.root_from(lo, hi, &residual) {
+                        if residual(r).is_some_and(|v| v.abs() < 1e-3) {
+                            roots.push(r);
+                        }
+                    }
+                }
+                if roots.len() == 1 {
+                    return roots[0];
+                }
+                if roots.len() >= 2 {
+                    let r_low = roots[0];
+                    let r_high = *roots.last().unwrap();
+                    let eg_low = self.energy_grade(to, r_low, q2);
+                    let eg_high = self.energy_grade(to, r_high, q2);
+                    let roadway_crest = self.min_weir_elevation();
+                    if eg_high <= eg_low + 1e-6 || eg_low >= roadway_crest - 1e-4 {
+                        return r_high;
+                    }
+                    return r_low;
+                }
+            }
+        }
         match residual(critical) {
             // More energy is needed than there is: the flow passes through critical depth.
             Some(r) if r >= 0.0 => critical,
@@ -655,6 +733,36 @@ impl FourSectionBridge<'_> {
         .unwrap_or(critical)
     }
 
+    /// Subcritical water level at section 2 for sluice-gate pressure flow (`B_PR_SL`), which
+    /// searches upward from critical depth on continuous intervals so a genuine lower branch
+    /// below a non-permanent ineffective trigger is found before an overtopped branch, while
+    /// never trapping on a downward jump discontinuity at the trigger elevation.
+    fn level_for_energy_sluice(&self, energy: f64, q: f64) -> f64 {
+        let critical = self.critical(Section::Two, q);
+        let top = energy.max(critical) + 1e-6;
+        let residual = |w: f64| Some(self.energy_grade(Section::Two, w, q) - energy);
+        let triggers =
+            non_permanent_ineff_triggers(self.upstream.xs.ineffective_flow_areas.as_ref());
+        if !triggers.is_empty() {
+            let mut bounds = vec![critical];
+            bounds.extend(triggers.into_iter().filter(|&z| z > critical + 1e-4 && z < top));
+            bounds.push(top);
+            for w in bounds.windows(2) {
+                let lo = w[0] + if w[0] > critical { 1e-4 } else { 0.0 };
+                let hi = w[1] - if w[1] < top { 1e-4 } else { 0.0 };
+                if hi <= lo {
+                    continue;
+                }
+                if let Some(r) = self.root_from(lo, hi, residual) {
+                    if residual(r).is_some_and(|v| v.abs() < 1e-3) {
+                        return r;
+                    }
+                }
+            }
+        }
+        self.level_for_energy(energy, q)
+    }
+
     fn energy_profile(&self, tailwater: f64, q: f64) -> (f64, f64, f64) {
         let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
         let bu = self.energy_step(Section::Bd, bd, Section::Bu, q, true);
@@ -781,14 +889,500 @@ impl FourSectionBridge<'_> {
         (sf_sup > sf_sub).then_some(three_sup)
     }
 
-    fn low_flow_choice_detail(&self, tailwater: f64, q: f64) -> (f64, f64, f64, bool) {
+    /// Wetted opening left/right stations and embankment top elevations at `wsel` for WSPRO.
+    fn wspro_opening_span(&self, wsel: f64) -> Option<(f64, f64, f64, f64)> {
+        let xs = self.downstream.xs;
+        let deck = &self.deck_down;
+        if xs.x.len() < 2 {
+            return None;
+        }
+        let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
+        let mut blocked: Vec<BlockedObstruction> =
+            xs.blocked_obstructions.iter().flatten().cloned().collect();
+        blocked.extend(self.abutments.iter().cloned());
+        let blocked_slice = (!blocked.is_empty()).then_some(blocked.as_slice());
+
+        let mut breaks: Vec<f64> = xs.x.clone();
+        breaks.extend(&deck.stations);
+        for b in &blocked {
+            breaks.extend(&b.stations);
+        }
+        breaks.retain(|x| (x_min..=x_max).contains(x));
+        breaks.sort_by(|a, b| a.total_cmp(b));
+        breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+        let ground_at = |x: f64, inset: f64| {
+            let g = ground_between(xs, x, inset);
+            obstruction_top_at(x + inset, blocked_slice).map_or(g, |t| t.max(g))
+        };
+
+        let mut open_left = f64::INFINITY;
+        let mut open_right = f64::NEG_INFINITY;
+        let mut top_left_deck = f64::NEG_INFINITY;
+        let mut top_right_deck = f64::NEG_INFINITY;
+        for w in breaks.windows(2) {
+            if w[1] - w[0] <= 1e-9 {
+                continue;
+            }
+            let eps = 1e-6 * (w[1] - w[0]);
+            let ga = ground_at(w[0], eps);
+            let gb = ground_at(w[1], -eps);
+            let Some([(la, ha), (lb, hb)]) = deck.chords_between(w[0], w[1]) else {
+                continue;
+            };
+            if la <= ga + 1e-6 && lb <= gb + 1e-6 {
+                continue;
+            }
+            // Clip to the wet portion where ground < wsel.
+            if ga >= wsel && gb >= wsel {
+                continue;
+            }
+            let (wx0, wx1) = if ga < wsel && gb < wsel {
+                (w[0], w[1])
+            } else if ga < wsel {
+                let t = ((wsel - ga) / (gb - ga)).clamp(0.0, 1.0);
+                (w[0], w[0] + t * (w[1] - w[0]))
+            } else {
+                let t = ((wsel - ga) / (gb - ga)).clamp(0.0, 1.0);
+                (w[0] + t * (w[1] - w[0]), w[1])
+            };
+            if wx1 - wx0 > 1e-9 {
+                if wx0 < open_left {
+                    open_left = wx0;
+                    top_left_deck = ha;
+                }
+                if wx1 > open_right {
+                    open_right = wx1;
+                    top_right_deck = hb;
+                }
+            }
+        }
+        if !open_left.is_finite() || open_right <= open_left + 1e-6 {
+            return None;
+        }
+        let top_l = self.wspro.top_left.unwrap_or(top_left_deck);
+        let top_r = self.wspro.top_right.unwrap_or(top_right_deck);
+        Some((open_left, open_right, top_l, top_r))
+    }
+
+    fn wspro_sf(&self, q: f64, k1: f64, k2: f64) -> Option<f64> {
+        if self.wspro.use_geom_mean_sf {
+            (k1 > 1e-9 && k2 > 1e-9).then(|| q * q / (k1 * k2))
+        } else {
+            self.friction.slope(q, k1, q, k2)
+        }
+    }
+
+    /// Highest balanced subcritical root of `residual` over `[start, end]`, partitioning across
+    /// non-permanent ineffective-flow trigger elevations (matching HEC-RAS `STDSTPBR`).
+    ///
+    /// Because WSPRO uses `alpha_c = 1 / C^2 > 1` at section 2 and BD, the true minimum-energy
+    /// depth can lie above the `alpha = 1` critical depth `start`, making `residual(start) > 0`
+    /// on the supercritical limb. Therefore we specifically locate an upward (subcritical) zero
+    /// crossing `ra <= 0 && rb >= 0`, falling back to the minimum-residual depth if the entire
+    /// curve stays strictly positive.
+    fn wspro_solve_root(
+        &self,
+        start: f64,
+        end: f64,
+        triggers: &[f64],
+        residual: impl Fn(f64) -> Option<f64>,
+    ) -> f64 {
+        let subcritical_root = |lo: f64, hi: f64| -> (Option<f64>, f64, f64) {
+            let steps = self.search_steps().max(1);
+            let step = (hi - lo) / steps as f64;
+            let mut a = lo;
+            let mut ra = residual(a);
+            let mut best_w = lo;
+            let mut best_r = ra.unwrap_or(f64::INFINITY);
+            let mut root = None;
+            for i in 1..=steps {
+                let b = lo + i as f64 * step;
+                let rb = residual(b);
+                if let Some(v) = rb {
+                    if v < best_r {
+                        best_r = v;
+                        best_w = b;
+                    }
+                }
+                if let (Some(x), Some(y)) = (ra, rb) {
+                    if x <= 0.0 && y >= 0.0 {
+                        let cand = if (y - x).abs() < 1e-12 {
+                            0.5 * (a + b)
+                        } else {
+                            refine((a, x), (b, y), |w| residual(w))
+                        };
+                        if residual(cand).is_some_and(|v| v.abs() < 1e-3) {
+                            root = Some(cand);
+                        }
+                    }
+                }
+                (a, ra) = (b, rb);
+            }
+            (root, best_w, best_r)
+        };
+
+        if !triggers.is_empty() {
+            let mut bounds = vec![start];
+            bounds.extend(triggers.iter().copied().filter(|&z| z > start + 1e-4 && z < end));
+            bounds.push(end);
+            let mut upper = None;
+            let mut min_w = start;
+            let mut min_r = f64::INFINITY;
+            for w in bounds.windows(2) {
+                let lo = w[0] + if w[0] > start { 1e-4 } else { 0.0 };
+                let hi = w[1] - if w[1] < end { 1e-4 } else { 0.0 };
+                if hi <= lo {
+                    continue;
+                }
+                let (r_opt, bw, br) = subcritical_root(lo, hi);
+                if br < min_r {
+                    min_r = br;
+                    min_w = bw;
+                }
+                if let Some(r) = r_opt {
+                    upper = Some(r);
+                }
+            }
+            if let Some(r) = upper {
+                return r;
+            }
+            return min_w;
+        }
+        let (r_opt, best_w, _) = subcritical_root(start, end);
+        r_opt.unwrap_or(best_w)
+    }
+
+    /// HEC-RAS `B_D_CO` / `B_CO` WSPRO contracted-opening low-flow solution.
+    ///
+    /// Returns `(bd, bu, sec3, sec2_opt, sec4_opt)`. When the exit section (section 1) is
+    /// provided via `wspro_exit`, performs the full iterative contracted-opening balance from
+    /// section 1 through section 2, BD, BU, section 3 and (when present) section 4. Without
+    /// an exit section, solves the four-section bridge with section 2 as the exit reference.
+    pub(crate) fn wspro_profile(
+        &self,
+        tailwater: f64,
+        q: f64,
+    ) -> Option<(f64, f64, f64, Option<f64>, Option<f64>)> {
+        if q <= 1e-9 {
+            return Some((tailwater, tailwater, tailwater, None, None));
+        }
+        let (bd_init, bu_init, two_init) = self.energy_profile(tailwater, q);
+        let crit_three = self.critical(Section::Three, q);
+        let crit_bd = self.critical(Section::Bd, q);
+        let crit_bu = self.critical(Section::Bu, q);
+        let crit_two = self.critical(Section::Two, q);
+
+        let triggers_three =
+            non_permanent_ineff_triggers(self.downstream.xs.ineffective_flow_areas.as_ref());
+        let triggers_two =
+            non_permanent_ineff_triggers(self.upstream.xs.ineffective_flow_areas.as_ref());
+
+        // Reference exit section hydraulics: section 1 when available, else section 2 (tailwater).
+        let (has_exit, a_exit, k_exit, alpha_exit, beta_exit, eg_exit, zone_k_exit, exit_lengths) =
+            if let Some((ref exit_nb, ws_exit)) = self.wspro_exit {
+                let row = geometry_row_at_elevation(
+                    exit_nb.section.table,
+                    Some(exit_nb.section.xs),
+                    ws_exit,
+                    None,
+                    None,
+                );
+                let a = flow_area_for_row(&row);
+                let k = row.conveyance;
+                if a <= 1e-5 || k <= 1e-9 {
+                    return None;
+                }
+                let k_ch = (k - row.conveyance_left - row.conveyance_right).max(0.0);
+                let eg = ws_exit + row.alpha * q * q / (2.0 * G_METRIC * a * a);
+                (
+                    true,
+                    a,
+                    k,
+                    row.alpha,
+                    row.beta,
+                    eg,
+                    [row.conveyance_left, k_ch, row.conveyance_right],
+                    exit_nb.lengths,
+                )
+            } else {
+                let row = geometry_row_at_elevation(
+                    self.downstream.table,
+                    Some(self.downstream.xs),
+                    tailwater,
+                    None,
+                    None,
+                );
+                let a = flow_area_for_row(&row);
+                let k = row.conveyance;
+                if a <= 1e-5 || k <= 1e-9 {
+                    return None;
+                }
+                let k_ch = (k - row.conveyance_left - row.conveyance_right).max(0.0);
+                let eg = tailwater + row.alpha * q * q / (2.0 * G_METRIC * a * a);
+                (
+                    false,
+                    a,
+                    k,
+                    row.alpha,
+                    row.beta,
+                    eg,
+                    [row.conveyance_left, k_ch, row.conveyance_right],
+                    [0.0; 3],
+                )
+            };
+
+        let mut ws_three = tailwater;
+        let mut ws_bd = bd_init;
+        let mut ws_bu = bu_init;
+        let mut ws_two = two_init;
+        let mut ws_app: Option<f64> = self
+            .wspro_approach
+            .as_ref()
+            .map(|app_nb| ws_two.max(app_nb.critical));
+
+        // Initial estimate for approach section (section 4) via geometric-mean energy step.
+        if let (Some(ref app_nb), Some(ref mut w_app)) = (&self.wspro_approach, &mut ws_app) {
+            if let Some(p_two) = self.props(Section::Two, ws_two) {
+                let eg_two = ws_two + p_two.velocity_head(q);
+                let res_init = |w: f64| {
+                    let row = geometry_row_at_elevation(
+                        app_nb.section.table,
+                        Some(app_nb.section.xs),
+                        w,
+                        None,
+                        None,
+                    );
+                    let a = flow_area_for_row(&row);
+                    if a <= 1e-5 || row.conveyance <= 1e-9 {
+                        return None;
+                    }
+                    let sf = self.wspro_sf(q, p_two.conveyance, row.conveyance)?;
+                    let hv = row.alpha * q * q / (2.0 * G_METRIC * a * a);
+                    Some(w + hv - (eg_two + app_nb.lengths[1] * sf))
+                };
+                *w_app = self.wspro_solve_root(
+                    app_nb.critical,
+                    ws_two.max(app_nb.critical) + 15.0,
+                    &[],
+                    res_init,
+                );
+            }
+        }
+
+        let max_iters = 20;
+        for it in 0..max_iters {
+            let p_bd_prev = self.props(Section::Bd, ws_bd)?;
+            let span = self.wspro_opening_span(ws_bd);
+            let (open_center, cd) = if let Some(user_c) = self.wspro.user_coeff.filter(|&c| c > 0.0) {
+                let center = span.map_or_else(
+                    || {
+                        let xs = self.downstream.xs;
+                        0.5 * (xs.x[0] + xs.x[xs.x.len() - 1])
+                    },
+                    |(xl, xr, _, _)| 0.5 * (xl + xr),
+                );
+                (center, user_c.clamp(0.1, 1.0))
+            } else {
+                let (x_l, x_r, top_l, top_r) = span?;
+                let b_open = (x_r - x_l).max(1e-3);
+                let center = 0.5 * (x_l + x_r);
+                let app_data = match (&self.wspro_approach, ws_app) {
+                    (Some(app_nb), Some(w_app)) => {
+                        wspro_section_data(app_nb.section.xs, w_app, true)
+                    }
+                    _ => wspro_section_data(self.upstream.xs, ws_two, true),
+                };
+                let m = if let Some(ref app) = app_data {
+                    let centroid = self.wspro.approach_centroid.unwrap_or(center);
+                    let kq = (app.conveyance_at(centroid + 0.5 * b_open)
+                        - app.conveyance_at(centroid - 0.5 * b_open))
+                    .max(0.0);
+                    (1.0 - kq / app.conveyance).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let l_over_b = self.lengths[1] / b_open;
+                let x_unwet = 0.5
+                    * self.wspro.embankment_slope
+                    * ((top_l - ws_bd).max(0.0) + (top_r - ws_bd).max(0.0));
+                let x_over_b = (x_unwet / b_open).max(0.0);
+                let pier_j = if p_bd_prev.pier_area > 0.0 {
+                    p_bd_prev.pier_area / (p_bd_prev.area + p_bd_prev.pier_area)
+                } else {
+                    0.0
+                };
+                (
+                    center,
+                    compute_wspro_cd(&self.wspro, m, l_over_b, x_over_b, pier_j),
+                )
+            };
+
+            let alpha_c = 1.0 / (cd * cd);
+            let he = wspro_expansion_loss(q, a_exit, alpha_exit, beta_exit, p_bd_prev.area, cd)
+                .max(0.0);
+
+            // Step 1: Section 2 (Section::Three) from Section 1 (exit) when exit section is present.
+            let (ws_three_new, eg_three, k_three) = if has_exit {
+                let res_three = |w: f64| {
+                    let row = geometry_row_at_elevation(
+                        self.downstream.table,
+                        Some(self.downstream.xs),
+                        w,
+                        None,
+                        None,
+                    );
+                    let a = flow_area_for_row(&row);
+                    let k = row.conveyance;
+                    if a <= 1e-5 || k <= 1e-9 {
+                        return None;
+                    }
+                    let k_ch = (k - row.conveyance_left - row.conveyance_right).max(0.0);
+                    let l_ex = flow_weighted_length(
+                        zone_k_exit,
+                        [row.conveyance_left, k_ch, row.conveyance_right],
+                        exit_lengths,
+                    );
+                    let sf = self.wspro_sf(q, k_exit, k)?;
+                    let hv = alpha_c * q * q / (2.0 * G_METRIC * a * a);
+                    Some(w + hv - (eg_exit + l_ex * sf + he))
+                };
+                let w3 = self.wspro_solve_root(
+                    crit_three,
+                    crit_three.max(ws_three) + 15.0,
+                    &triggers_three,
+                    res_three,
+                );
+                let p3 = self.props(Section::Three, w3)?;
+                let eg3 = w3 + alpha_c * q * q / (2.0 * G_METRIC * p3.area * p3.area);
+                (w3, eg3, p3.conveyance)
+            } else {
+                (tailwater, eg_exit + he, k_exit)
+            };
+
+            // Step 2: BD from Section 2 (uses alpha_c = 1 / C^2, zero C/E loss).
+            let res_bd = |w: f64| {
+                let p = self.props(Section::Bd, w)?;
+                let sf = self.wspro_sf(q, k_three, p.conveyance)?;
+                let hv = alpha_c * q * q / (2.0 * G_METRIC * p.area * p.area);
+                Some(w + hv - (eg_three + self.lengths[2] * sf))
+            };
+            let ws_bd_new =
+                self.wspro_solve_root(crit_bd, crit_bd.max(ws_three_new) + 15.0, &[], res_bd);
+            let p_bd = self.props(Section::Bd, ws_bd_new)?;
+            let eg_bd = ws_bd_new + alpha_c * q * q / (2.0 * G_METRIC * p_bd.area * p_bd.area);
+
+            // Step 3: BU from BD (uses standard alpha at BU, zero C/E loss).
+            let res_bu = |w: f64| {
+                let p = self.props(Section::Bu, w)?;
+                let sf = self.wspro_sf(q, p_bd.conveyance, p.conveyance)?;
+                Some(w + p.velocity_head(q) - (eg_bd + self.lengths[1] * sf))
+            };
+            let ws_bu_new =
+                self.wspro_solve_root(crit_bu, crit_bu.max(ws_bd_new) + 15.0, &[], res_bu);
+            let p_bu = self.props(Section::Bu, ws_bu_new)?;
+            let eg_bu = ws_bu_new + p_bu.velocity_head(q);
+
+            // Step 4: Section 3 (Section::Two) from BU (uses standard alpha, zero C/E loss).
+            let res_two = |w: f64| {
+                let p = self.props(Section::Two, w)?;
+                let sf = self.wspro_sf(q, p_bu.conveyance, p.conveyance)?;
+                Some(w + p.velocity_head(q) - (eg_bu + self.lengths[0] * sf))
+            };
+            let ws_two_new = self.wspro_solve_root(
+                crit_two,
+                crit_two.max(ws_bu_new) + 15.0,
+                &triggers_two,
+                res_two,
+            );
+            let p_two = self.props(Section::Two, ws_two_new)?;
+            let eg_two = ws_two_new + p_two.velocity_head(q);
+
+            // Step 5: Approach Section (Section 4) from Section 3 using panel-overbank conveyance
+            // and 20-stream-tube effective flow length L_av.
+            let ws_app_new = if let Some(ref app_nb) = self.wspro_approach {
+                let sec3_data = wspro_section_data(self.upstream.xs, ws_two_new, false);
+                let triggers_app =
+                    non_permanent_ineff_triggers(app_nb.section.xs.ineffective_flow_areas.as_ref());
+                let res_app = |w: f64| {
+                    let app_data = wspro_section_data(app_nb.section.xs, w, true)?;
+                    let l_av = if let Some(ref s3) = sec3_data {
+                        effective_approach_length(
+                            &app_data,
+                            s3,
+                            app_nb.lengths,
+                            open_center,
+                            self.wspro.approach_centroid,
+                        )
+                    } else {
+                        app_nb.lengths[1]
+                    };
+                    let sf = self.wspro_sf(q, p_two.conveyance, app_data.conveyance)?;
+                    let hv =
+                        app_data.alpha * q * q / (2.0 * G_METRIC * app_data.area * app_data.area);
+                    Some(w + hv - (eg_two + l_av * sf))
+                };
+                let start_app = app_nb.critical;
+                let end_app = ws_two_new.max(start_app) + 15.0;
+                Some(self.wspro_solve_root(start_app, end_app, &triggers_app, res_app))
+            } else {
+                None
+            };
+
+            let mut max_diff = (ws_three_new - ws_three)
+                .abs()
+                .max((ws_bd_new - ws_bd).abs())
+                .max((ws_bu_new - ws_bu).abs())
+                .max((ws_two_new - ws_two).abs());
+            if let (Some(a_old), Some(a_new)) = (ws_app, ws_app_new) {
+                max_diff = max_diff.max((a_new - a_old).abs());
+            }
+
+            if it >= 1 && max_diff >= 1e-5 {
+                // Damp oscillating iterations (e.g. strong contractions where d(HE)/d(y_bd) < -1
+                // or near ineffective-flow triggers).
+                ws_three = 0.5 * (ws_three + ws_three_new);
+                ws_bd = 0.5 * (ws_bd + ws_bd_new);
+                ws_bu = 0.5 * (ws_bu + ws_bu_new);
+                ws_two = 0.5 * (ws_two + ws_two_new);
+                ws_app = match (ws_app, ws_app_new) {
+                    (Some(a), Some(b)) => Some(0.5 * (a + b)),
+                    (_, b) => b,
+                };
+            } else {
+                ws_three = ws_three_new;
+                ws_bd = ws_bd_new;
+                ws_bu = ws_bu_new;
+                ws_two = ws_two_new;
+                ws_app = ws_app_new;
+            }
+
+            if max_diff < 1e-5 {
+                break;
+            }
+        }
+
+        Some((
+            ws_bd,
+            ws_bu,
+            ws_two,
+            has_exit.then_some(ws_three),
+            ws_app,
+        ))
+    }
+
+    fn low_flow_choice_detail(
+        &self,
+        tailwater: f64,
+        q: f64,
+    ) -> (f64, f64, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
         let crit_bd = self.critical(Section::Bd, q);
         match self.low_flow {
             LowFlowChoice::Energy => {
                 let (bd, bu, two) = self.energy_profile(tailwater, q);
-                (bd, bu, two, false)
+                (bd, bu, two, false, false, None, None, None)
             }
             LowFlowChoice::Momentum => {
                 // Faces of different width can give the balance a level with less energy than the
@@ -798,22 +1392,30 @@ impl FourSectionBridge<'_> {
                     < self.energy_grade(Section::Three, tailwater, q) - 1e-6;
                 if gains {
                     let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                    (bd_e, bu_e, two_e, false)
+                    (bd_e, bu_e, two_e, false, false, None, None, Some(("momentum", "energy")))
                 } else {
-                    (bd, bu, two, true)
+                    (bd, bu, two, true, false, None, None, None)
                 }
             }
             LowFlowChoice::Yarnell => {
                 if let Some(y) = self.yarnell_answer(tailwater, q) {
-                    (tailwater, tailwater, y, false)
+                    (tailwater, tailwater, y, false, false, None, None, None)
                 } else {
                     let (bd, bu, two) = self.energy_profile(tailwater, q);
-                    (bd, bu, two, false)
+                    (bd, bu, two, false, false, None, None, Some(("Yarnell", "energy")))
                 }
             }
-            LowFlowChoice::Highest { momentum, yarnell } => {
+            LowFlowChoice::Wspro => {
+                if let Some((bd, bu, two, down, app)) = self.wspro_profile(tailwater, q) {
+                    (bd, bu, two, false, true, down, app, None)
+                } else {
+                    let (bd, bu, two) = self.energy_profile(tailwater, q);
+                    (bd, bu, two, false, false, None, None, Some(("WSPRO", "energy")))
+                }
+            }
+            LowFlowChoice::Highest { momentum, yarnell, wspro } => {
                 let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                let mut best = (bd_e, bu_e, two_e, false);
+                let mut best = (bd_e, bu_e, two_e, false, false, None, None, None);
                 if momentum {
                     let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
                     let valid_m = self.energy_grade(Section::Two, two_m, q)
@@ -825,13 +1427,25 @@ impl FourSectionBridge<'_> {
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4);
                     if class_b_m || (valid_m && two_m > best.2) {
-                        best = (bd_m, bu_m, two_m, true);
+                        best = (bd_m, bu_m, two_m, true, false, None, None, None);
                     }
                 }
-                if yarnell {
+                let class_b_locked = best.3
+                    && best.1 < deck_low
+                    && (best.1 <= crit_bu + 1e-4 || best.0 <= crit_bd + 1e-4);
+                if yarnell && !class_b_locked {
                     if let Some(y) = self.yarnell_answer(tailwater, q) {
-                        if y > best.2 && !(best.3 && best.1 < deck_low && (best.1 <= crit_bu + 1e-4 || best.0 <= crit_bd + 1e-4)) {
-                            best = (tailwater, tailwater, y, false);
+                        if y > best.2 {
+                            best = (tailwater, tailwater, y, false, false, None, None, None);
+                        }
+                    }
+                }
+                if wspro && !class_b_locked {
+                    if let Some((bd_w, bu_w, two_w, down_w, app_w)) = self.wspro_profile(tailwater, q) {
+                        let eg_w = self.energy_grade(Section::Two, two_w, q);
+                        let eg_best = self.energy_grade(Section::Two, best.2, q);
+                        if eg_w > eg_best {
+                            best = (bd_w, bu_w, two_w, false, true, down_w, app_w, None);
                         }
                     }
                 }
@@ -882,7 +1496,7 @@ impl FourSectionBridge<'_> {
         let coeff = if self.inlet_coeff > 1e-6 {
             self.inlet_coeff
         } else {
-            sluice_coeff((self.level_for_energy(energy, q) - bed) / z)
+            sluice_coeff((self.level_for_energy_sluice(energy, q) - bed) / z)
         };
         coeff * open.area * (2.0 * G_METRIC * (depth - 0.5 * z).max(0.0)).sqrt()
     }
@@ -1136,11 +1750,15 @@ impl FourSectionBridge<'_> {
             })
         };
 
-        let candidate = match self.low_flow {
-            LowFlowChoice::Energy => energy_comb(),
-            LowFlowChoice::Yarnell => yarnell_comb().or_else(energy_comb),
-            LowFlowChoice::Momentum => None,
-            LowFlowChoice::Highest { momentum, yarnell } => {
+        let (candidate, replaced_method) = match self.low_flow {
+            LowFlowChoice::Energy => (energy_comb(), None),
+            LowFlowChoice::Wspro => (energy_comb(), Some(("WSPRO", "energy"))),
+            LowFlowChoice::Yarnell => match yarnell_comb() {
+                Some(y) => (Some(y), None),
+                None => (energy_comb(), Some(("Yarnell", "energy"))),
+            },
+            LowFlowChoice::Momentum => (None, None),
+            LowFlowChoice::Highest { momentum, yarnell, .. } => {
                 let mut best = energy_comb();
                 if yarnell {
                     if let Some(y) = yarnell_comb() {
@@ -1158,14 +1776,16 @@ impl FourSectionBridge<'_> {
                             regime: low_result.regime,
                             q_weir: 0.0,
                             downstream_super_wsel: None,
+                            wsel_downstream: None,
+                            wsel_approach: None,
+                            replaced_method: None,
                         });
                     }
                 }
-                best
+                (best, None)
             }
-        }?;
-
-        let (ws, energy, q_weir, submergence) = candidate;
+        };
+        let (ws, energy, q_weir, submergence) = candidate?;
         // If extreme submergence reduces weir capacity below open-channel over-road conveyance
         // (raising upstream energy above the full-section low-flow energy), keep full-section low flow.
         if energy > low_energy && submergence > self.max_submergence {
@@ -1176,6 +1796,9 @@ impl FourSectionBridge<'_> {
             regime: "weir",
             q_weir,
             downstream_super_wsel: None,
+            wsel_downstream: None,
+            wsel_approach: None,
+            replaced_method,
         })
     }
 
@@ -1193,13 +1816,14 @@ impl FourSectionBridge<'_> {
         q: f64,
         mixed_flow: bool,
     ) -> FourSectionResult {
-        let (bd_low, bu_low, low, used_momentum) = self.low_flow_choice_detail(tailwater, q);
+        let (bd_low, bu_low, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
+            self.low_flow_choice_detail(tailwater, q);
         let low_energy = self.energy_grade(Section::Two, low, q);
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
         let crit_bd = self.critical(Section::Bd, q);
         let critical = crit_bd.max(crit_bu);
-        let low_super_exit = if mixed_flow {
+        let low_super_exit = if mixed_flow && !used_wspro {
             self.mixed_downstream_exit(tailwater, q, bd_low, bu_low, used_momentum)
         } else {
             None
@@ -1209,6 +1833,9 @@ impl FourSectionBridge<'_> {
             regime: if tailwater > critical { "low_a" } else { "low_b" },
             q_weir: 0.0,
             downstream_super_wsel: low_super_exit,
+            wsel_downstream: wspro_down,
+            wsel_approach: wspro_app,
+            replaced_method,
         };
         // HEC-RAS compares the controlling low-flow upstream energy grade line (default) or
         // upstream water surface elevation (when Use EG for Pressure Criteria is off) against
@@ -1225,12 +1852,15 @@ impl FourSectionBridge<'_> {
             return low_result;
         }
         if self.high_flow_energy {
-            // In HEC-RAS, High-Flow Energy only replaces a Momentum low-flow solution once water
-            // touches the bridge deck inside the opening (BU or BD at or above the low chord).
-            // When the opening remains open-channel (e.g. Putah Creek Class B Momentum), HEC-RAS
-            // keeps the Momentum answer even if upstream EGL exceeds the low chord.
+            // In HEC-RAS, High-Flow Energy only replaces a Momentum or WSPRO low-flow solution
+            // once the water surface itself reaches the deck low chord (at section 3, BU, or BD).
+            // When the opening and upstream section remain below the low chord (e.g. Putah Creek
+            // Class B Momentum or Bogue Chitto 1.5x P2 WSPRO), HEC-RAS keeps the low-flow answer.
             let deck_low_bd = self.low_chord_max(Section::Bd);
             if used_momentum && bu_low < deck_low && bd_low < deck_low_bd {
+                return low_result;
+            }
+            if used_wspro && low < deck_low && bu_low < deck_low && bd_low < deck_low_bd {
                 return low_result;
             }
             let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
@@ -1243,6 +1873,9 @@ impl FourSectionBridge<'_> {
                 } else {
                     None
                 },
+                wsel_downstream: None,
+                wsel_approach: None,
+                replaced_method: None,
             };
         }
         let energy_result = || {
@@ -1256,6 +1889,9 @@ impl FourSectionBridge<'_> {
                 } else {
                     None
                 },
+                wsel_downstream: None,
+                wsel_approach: None,
+                replaced_method: None,
             }
         };
         let energy = self.pressure_weir_energy(tailwater, q, true);
@@ -1287,11 +1923,19 @@ impl FourSectionBridge<'_> {
         } else {
             None
         };
+        let wsel = if !full_down && self.inlet_coeff <= 1e-6 {
+            self.level_for_energy_sluice(energy, q)
+        } else {
+            self.level_for_energy(energy, q)
+        };
         FourSectionResult {
-            wsel: self.level_for_energy(energy, q),
+            wsel,
             regime: if q_weir > 0.0 { "weir" } else { "pressure" },
             q_weir,
             downstream_super_wsel: pressure_super_exit,
+            wsel_downstream: None,
+            wsel_approach: None,
+            replaced_method: None,
         }
     }
 
@@ -1311,6 +1955,11 @@ impl FourSectionBridge<'_> {
             self.low_flow,
             LowFlowChoice::Momentum | LowFlowChoice::Highest { momentum: true, .. }
         );
+        let mut replaced_method = match self.low_flow {
+            LowFlowChoice::Yarnell => Some(("Yarnell", "energy")),
+            LowFlowChoice::Wspro => Some(("WSPRO", "energy")),
+            _ => None,
+        };
         let wsel = if use_momentum {
             let bu = self.momentum_step_down(Section::Two, headwater, Section::Bu, q);
             let bd = self.momentum_step_down(Section::Bu, bu, Section::Bd, q);
@@ -1322,6 +1971,9 @@ impl FourSectionBridge<'_> {
             if under_deck && valid_energy {
                 three
             } else {
+                if matches!(self.low_flow, LowFlowChoice::Momentum) {
+                    replaced_method = Some(("momentum", "energy"));
+                }
                 energy_down()
             }
         } else {
@@ -1332,6 +1984,9 @@ impl FourSectionBridge<'_> {
             regime: "low_c",
             q_weir: 0.0,
             downstream_super_wsel: None,
+            wsel_downstream: None,
+            wsel_approach: None,
+            replaced_method,
         }
     }
 
@@ -1451,10 +2106,12 @@ fn refine((mut a, mut ra): (f64, f64), (mut b, mut rb): (f64, f64), residual: im
 /// HEC-RAS sluice gate coefficient (Hydraulic Reference Manual Figure 5-5 / FHWA 1978) for a
 /// depth over opening height ratio `Y3 / Z`.
 fn sluice_coeff(ratio: f64) -> f64 {
-    const CURVE: [(f64, f64); 10] = [
+    const CURVE: [(f64, f64); 12] = [
         (1.05, 0.270),
-        (1.10, 0.350),
-        (1.15, 0.418),
+        (1.10, 0.369),
+        (1.125, 0.397),
+        (1.15, 0.415),
+        (1.175, 0.431),
         (1.20, 0.443),
         (1.25, 0.461),
         (1.30, 0.474),
@@ -1536,17 +2193,6 @@ fn integrate(
     let base_blocked = Some(base_blocked.as_slice()).filter(|b| !b.is_empty());
     let blocked = Some(blocked.as_slice()).filter(|b| !b.is_empty());
 
-    let mut breaks: Vec<f64> = xs.x.clone();
-    breaks.extend(&deck.stations);
-    breaks.extend(&xs.n_stations);
-    blocked.iter().flat_map(|b| b.iter()).for_each(|b| breaks.extend(&b.stations));
-    if let Some(i) = ineffective {
-        breaks.extend(i.edges());
-    }
-    breaks.retain(|x| (x_min..=x_max).contains(x));
-    breaks.sort_by(|a, b| a.total_cmp(b));
-    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-
     let banks = xs.is_overbank.as_ref().filter(|f| f.len() == xs.x.len()).and_then(|flags| {
         let first = flags.iter().position(|&f| !f)?;
         let last = flags.iter().rposition(|&f| !f)?;
@@ -1559,13 +2205,6 @@ fn integrate(
         _ => 1,
     };
 
-    let mut parts: Vec<Part> = Vec::new();
-    let mut out = Props { alpha: 1.0, beta: 1.0, ..Props::default() };
-    let mut bed_sum = 0.0;
-    let mut bed_width = 0.0;
-    // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
-    let mut previous = [None::<(f64, f64)>; 2];
-    let mut previous_n15 = 0.0f64;
     let base_ground_at = |x: f64, inset: f64| {
         let g = ground_between(xs, x, inset);
         obstruction_top_at(x + inset, base_blocked).map_or(g, |top| top.max(g))
@@ -1574,6 +2213,41 @@ fn integrate(
         let g = ground_between(xs, x, inset);
         obstruction_top_at(x + inset, blocked).map_or(g, |top| top.max(g))
     };
+
+    // Active piers in an overbank split that overbank into separate wetted panels, as in HEC-RAS.
+    let mut overbank_pier_cuts: Vec<f64> = Vec::new();
+    for pier in piers {
+        if pier.station <= x_min || pier.station >= x_max || zone_at(pier.station) == 1 {
+            continue;
+        }
+        let bottom = ground_at(pier.station, 0.0);
+        let low = deck
+            .chords_between(pier.station - 1e-6, pier.station + 1e-6)
+            .map_or(f64::INFINITY, |c| c[0].0);
+        if wsel.min(low) > bottom {
+            overbank_pier_cuts.push(pier.station);
+        }
+    }
+
+    let mut breaks: Vec<f64> = xs.x.clone();
+    breaks.extend(&deck.stations);
+    breaks.extend(&xs.n_stations);
+    breaks.extend(&overbank_pier_cuts);
+    blocked.iter().flat_map(|b| b.iter()).for_each(|b| breaks.extend(&b.stations));
+    if let Some(i) = ineffective {
+        breaks.extend(i.edges());
+    }
+    breaks.retain(|x| (x_min..=x_max).contains(x));
+    breaks.sort_by(|a, b| a.total_cmp(b));
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+    let mut parts: Vec<Part> = Vec::new();
+    let mut out = Props { alpha: 1.0, beta: 1.0, ..Props::default() };
+    let mut bed_sum = 0.0;
+    let mut bed_width = 0.0;
+    // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
+    let mut previous = [None::<(f64, f64)>; 2];
+    let mut previous_n15 = 0.0f64;
 
     // Also break where the top of an obstruction or abutment meets the ground.
     let crossings: Vec<f64> = breaks
@@ -1678,15 +2352,19 @@ fn integrate(
             }
 
             // The channel is one part unless its roughness divides it. An overbank has a new part after every dry
-            // gap and every change of roughness.
+            // gap, every active pier, and every change of roughness.
             if spans.iter().any(|s| s.is_some()) {
-                let continues = parts.last().is_some_and(|p| {
-                    p.zone == zone
-                        && (previous_n15 == n15 || (zone == 1 && !channel_divides))
-                        && (zone == 1 || previous[0].or(previous[1]).is_some())
-                });
+                let left_edge = x_mid - 0.5 * width;
+                let pier_split = zone != 1
+                    && overbank_pier_cuts.iter().any(|&p| (p - left_edge).abs() < 1e-6);
+                let continues = !pier_split
+                    && parts.last().is_some_and(|p| {
+                        p.zone == zone
+                            && (previous_n15 == n15 || (zone == 1 && !channel_divides))
+                            && (zone == 1 || previous[0].or(previous[1]).is_some())
+                    });
                 if !continues {
-                    parts.push(Part { zone, start: x_mid - 0.5 * width, end: x_mid, flow: Zone::default() });
+                    parts.push(Part { zone, start: left_edge, end: x_mid, flow: Zone::default() });
                 }
             }
             for (k, span) in spans.iter().enumerate() {
@@ -1751,24 +2429,62 @@ fn integrate(
         if top <= bottom {
             continue;
         }
-        let Some(part) =
-            parts.iter_mut().find(|p| (p.start..=p.end).contains(&pier.station))
-        else {
-            continue;
+        let p_zone = zone_at(pier.station);
+        let targets: (Option<usize>, Option<usize>) = if p_zone != 1 {
+            let li = parts
+                .iter()
+                .position(|p| p.zone == p_zone && (p.end - pier.station).abs() < 1e-5);
+            let ri = parts
+                .iter()
+                .position(|p| p.zone == p_zone && (p.start - pier.station).abs() < 1e-5);
+            if li.is_some() || ri.is_some() {
+                (li, ri)
+            } else {
+                (
+                    parts
+                        .iter()
+                        .position(|p| (p.start..=p.end).contains(&pier.station)),
+                    None,
+                )
+            }
+        } else {
+            (
+                parts
+                    .iter()
+                    .position(|p| (p.start..=p.end).contains(&pier.station)),
+                None,
+            )
         };
+        if targets.0.is_none() && targets.1.is_none() {
+            continue;
+        }
         let (area, moment) = pier.area_and_moment(bottom, top, wsel);
         let n15 = xs.get_manning_n(pier.station).powf(1.5);
         out.pier_area += area;
         out.pier_moment += moment;
-        part.flow.area -= area;
         let w_bed = pier.width_at(bottom);
+        let w_ceil = if wsel > low { pier.width_at(low) } else { 0.0 };
         bed_sum -= w_bed * bottom;
         bed_width -= w_bed;
-        // The sides of the pier are wet instead of the bed under it.
-        let wetted = pier.side_length(bottom, top) - w_bed;
-        let wetted = wetted.max(0.01 * part.flow.perimeter - part.flow.perimeter);
-        part.flow.perimeter += wetted;
-        part.flow.pn15 = (part.flow.pn15 + wetted * n15).max(0.0);
+        // The sides of the pier are wet instead of the bed under it (and the deck ceiling above it
+        // when water reaches the low chord).
+        let wetted = pier.side_length(bottom, top) - w_bed - w_ceil;
+        let apply_pier = |part: &mut Part, a: f64, wp: f64| {
+            part.flow.area = (part.flow.area - a).max(0.0);
+            let wp_clamped = wp.max(0.01 * part.flow.perimeter - part.flow.perimeter);
+            part.flow.perimeter += wp_clamped;
+            part.flow.pn15 = (part.flow.pn15 + wp_clamped * n15).max(0.0);
+        };
+        match targets {
+            (Some(li), Some(ri)) if li != ri => {
+                apply_pier(&mut parts[li], 0.5 * area, 0.5 * wetted);
+                apply_pier(&mut parts[ri], 0.5 * area, 0.5 * wetted);
+            }
+            (Some(idx), _) | (_, Some(idx)) => {
+                apply_pier(&mut parts[idx], area, wetted);
+            }
+            (None, None) => {}
+        }
         if wsel <= low {
             out.top_width -= pier.width_at(wsel);
         }
@@ -1870,6 +2586,9 @@ mod tests {
             weir_coeff: 1.44,
             max_submergence: 0.98,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: Default::default(),
         }
     }
@@ -2025,6 +2744,9 @@ mod tests {
             yarnell_k: 0.0,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2092,6 +2814,9 @@ mod tests {
             yarnell_k: 0.0,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2236,6 +2961,9 @@ mod tests {
             yarnell_k: 0.0,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2308,6 +3036,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2410,11 +3141,11 @@ mod tests {
         // Method selection in Class C:
         //   - Highest { momentum: true, .. } uses Momentum (matches Momentum).
         //   - Energy, Yarnell, and Highest { momentum: false, yarnell: true } use Energy.
-        let res_both = build(LowFlowChoice::Highest { momentum: true, yarnell: false }, true)
+        let res_both = build(LowFlowChoice::Highest { momentum: true, yarnell: false, wspro: false }, true)
             .solve_downstream(1.0 + y_two, q);
         let res_eng = build(LowFlowChoice::Energy, true).solve_downstream(1.0 + y_two, q);
         let res_yarn = build(LowFlowChoice::Yarnell, true).solve_downstream(1.0 + y_two, q);
-        let res_eng_yarn = build(LowFlowChoice::Highest { momentum: false, yarnell: true }, true)
+        let res_eng_yarn = build(LowFlowChoice::Highest { momentum: false, yarnell: true, wspro: false }, true)
             .solve_downstream(1.0 + y_two, q);
 
         assert!((res_both.wsel - res_mom.wsel).abs() < 1e-9);
@@ -2494,6 +3225,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2503,7 +3237,7 @@ mod tests {
         // At Bu (bed 1.5 m, open width 8.5 m), yc_bu ~ 2.25 m -> WSEL_bu ~ 3.75 m.
         // Upstream EGL at Section 2 exceeds 4.8 m, so low_chord = 4.2 m sits between BU WSEL
         // (~3.75 m) and upstream EGL (~5.1 m).
-        let br_p1 = build(4.2, LowFlowChoice::Highest { momentum: true, yarnell: false }, true);
+        let br_p1 = build(4.2, LowFlowChoice::Highest { momentum: true, yarnell: false, wspro: false }, true);
         let res_p1 = br_p1.solve_upstream_with_mixed(tw, q, true);
         let res_mom_only = build(4.2, LowFlowChoice::Momentum, true).solve_upstream_with_mixed(tw, q, true);
         let res_eng_only = build(4.2, LowFlowChoice::Energy, true).solve_upstream_with_mixed(tw, q, true);
@@ -2515,14 +3249,14 @@ mod tests {
 
         // When the deck drops to contact water inside the bridge (low_chord = 3.5 m < BU crit),
         // High-Flow Energy takes over even when Momentum is enabled.
-        let br_touch = build(3.5, LowFlowChoice::Highest { momentum: true, yarnell: false }, true);
+        let br_touch = build(3.5, LowFlowChoice::Highest { momentum: true, yarnell: false, wspro: false }, true);
         let res_touch = br_touch.solve_upstream_with_mixed(tw, q, true);
         assert_eq!(res_touch.regime, "energy");
 
         // With high_flow_energy = false (Pressure/Weir, like Putah Creek Plan 2), upstream EGL
         // above low_chord = 4.2 m triggers sluice-gate pressure takeover while keeping the Energy
         // (B_D_SS) Class B supercritical exit (not the Momentum exit).
-        let br_p2 = build(4.2, LowFlowChoice::Highest { momentum: true, yarnell: false }, false);
+        let br_p2 = build(4.2, LowFlowChoice::Highest { momentum: true, yarnell: false, wspro: false }, false);
         let res_p2 = br_p2.solve_upstream_with_mixed(tw, q, true);
         assert_eq!(res_p2.regime, "pressure");
         assert!(res_p2.wsel > res_p1.wsel);
@@ -2600,6 +3334,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2662,6 +3399,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -2861,6 +3601,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: Default::default(),
         };
 
@@ -2911,6 +3654,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: Default::default(),
         };
         let p_with = build_adv(true, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
@@ -2921,7 +3667,7 @@ mod tests {
             p_with.2,
             p_without.2
         );
-        let res_hi = build_adv(true, LowFlowChoice::Highest { momentum: true, yarnell: false })
+        let res_hi = build_adv(true, LowFlowChoice::Highest { momentum: true, yarnell: false, wspro: false })
             .solve_upstream(4.2, 35.0);
         let res_en = build_adv(true, LowFlowChoice::Energy).solve_upstream(4.2, 35.0);
         assert_eq!(res_hi.regime, "low_a");
@@ -2983,6 +3729,9 @@ mod tests {
             yarnell_k: 1.25,
             max_submergence: 0.95,
             min_weir_elevation: min_weir,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
             critical_levels: Default::default(),
         };
 
@@ -3022,5 +3771,318 @@ mod tests {
         let r_comb = br_road.solve_upstream(4.3, 180.0);
         assert_eq!(r_comb.regime, "weir");
         assert!(r_comb.q_weir > 0.0);
+    }
+
+    #[test]
+    fn wspro_hand_worked_six_section_and_highest_energy() {
+        // Hand-worked 6-section WSPRO bridge (metric, flat bed z=0, n=0.030, Q=150 m^3/s):
+        //   Exit (Sec 1) & Approach (Sec 4): rectangular W = 100 m, y1 = 3.00 m.
+        //   Bounding Sec 2 & Sec 3: W = 100 m with non-permanent ineffective [0,40] and [60,100]
+        //   to elev 8.0 m, giving active opening width b = 20 m centered at x = 50 m.
+        //   Bridge deck: low = 6.0 m, high = 8.0 m on [40,60]; solid embankment outside.
+        //   Length L = 10 m, lengths = [5, 10, 5] m, exit/approach distance = 25 m.
+        //   One continuous pier at x = 50 m, width 1.0 m (j = 0.05).
+        // Exact analytical / Appendix D values:
+        //   m = 0.80, L/b = 0.50, C' = 0.7225 (Table D-3), k_j = 0.9850 (Table D-19),
+        //   CD = 0.7116625, alpha_c = 1.974476, L_opt = 23.595586 m, L_av = 41.034623 m,
+        //   HE = 0.58775 m, y2 = 2.96463 m, y_bd = 2.84743 m, y_bu = 3.36622 m,
+        //   y3 = 3.40761 m, y4 = 3.65392 m.
+        let make_xs = |station: f64, with_ineff: bool| {
+            let mut xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 100.0, 100.0],
+                y: vec![10.0, 0.0, 0.0, 10.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.030],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            if with_ineff {
+                xs.ineffective_flow_areas = Some(IneffectiveFlowAreas {
+                    left_blocks: vec![
+                        IneffectiveBlock { station: 40.0, elevation: 8.0, start: Some(0.0), permanent: false },
+                        IneffectiveBlock { station: 100.0, elevation: 8.0, start: Some(60.0), permanent: false },
+                    ],
+                    right_blocks: vec![],
+                });
+            }
+            let tbl = xs.generate_lookup_table(120);
+            (xs, tbl)
+        };
+        let (xs1, tbl1) = make_xs(0.0, false);
+        let (xs2, tbl2) = make_xs(25.0, true);
+        let (xs3, tbl3) = make_xs(45.0, true);
+        let (xs4, tbl4) = make_xs(70.0, false);
+        let deck = FaceDeck {
+            stations: vec![0.0, 40.0, 40.0, 60.0, 60.0, 100.0],
+            low: vec![0.0, 0.0, 6.0, 6.0, 0.0, 0.0],
+            high: vec![8.0, 8.0, 8.0, 8.0, 8.0, 8.0],
+        };
+        let pier = FacePier {
+            station: 50.0,
+            elevations: vec![0.0, 6.0],
+            widths: vec![1.0, 1.0],
+        };
+        let yc_wide = (150.0_f64.powi(2) / (G_METRIC * 100.0_f64.powi(2))).cbrt();
+
+        let build = |choice: LowFlowChoice| FourSectionBridge {
+            upstream: ReachSection { table: &tbl3, xs: &xs3 },
+            downstream: ReachSection { table: &tbl2, xs: &xs2 },
+            deck_up: deck.clone(),
+            deck_down: deck.clone(),
+            piers: vec![pier.clone()],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [5.0, 10.0, 5.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: choice,
+            high_flow_energy: false,
+            pressure_flow_use_energy: true,
+            momentum_add_weight: false,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            wspro: WsproParams {
+                abutment_type: 1,
+                piers_continuous: true,
+                use_geom_mean_sf: true,
+                ..Default::default()
+            },
+            wspro_exit: Some((
+                WsproNeighbor {
+                    section: ReachSection { table: &tbl1, xs: &xs1 },
+                    lengths: [25.0, 25.0, 25.0],
+                    critical: yc_wide,
+                },
+                3.0,
+            )),
+            wspro_approach: Some(WsproNeighbor {
+                section: ReachSection { table: &tbl4, xs: &xs4 },
+                lengths: [25.0, 25.0, 25.0],
+                critical: yc_wide,
+            }),
+            critical_levels: Default::default(),
+        };
+
+        let r_wspro = build(LowFlowChoice::Wspro).solve_upstream(3.0, 150.0);
+        assert_eq!(r_wspro.regime, "low_a");
+        assert!(r_wspro.replaced_method.is_none());
+        let y2 = r_wspro.wsel_downstream.expect("WSPRO updates Sec 2 WSEL");
+        let y4 = r_wspro.wsel_approach.expect("WSPRO computes Sec 4 WSEL");
+        assert!((y2 - 2.96463).abs() < 5e-4, "y2={y2:.5}, expected 2.96463");
+        assert!((r_wspro.wsel - 3.40761).abs() < 5e-4, "y3={:.5}, expected 3.40761", r_wspro.wsel);
+        assert!((y4 - 3.65392).abs() < 5e-4, "y4={y4:.5}, expected 3.65392");
+
+        // Standard-step energy produces lower upstream level than WSPRO here.
+        let r_energy = build(LowFlowChoice::Energy).solve_upstream(3.0, 150.0);
+        assert!(r_wspro.wsel > r_energy.wsel + 0.05);
+
+        // Highest energy with WSPRO ticked must pick WSPRO and propagate its Sec 2 / Sec 4 levels.
+        let r_hi_wspro = build(LowFlowChoice::Highest {
+            momentum: false,
+            yarnell: false,
+            wspro: true,
+        })
+        .solve_upstream(3.0, 150.0);
+        assert!((r_hi_wspro.wsel - r_wspro.wsel).abs() < 1e-6);
+        assert_eq!(r_hi_wspro.wsel_downstream, r_wspro.wsel_downstream);
+        assert_eq!(r_hi_wspro.wsel_approach, r_wspro.wsel_approach);
+
+        // Highest energy without WSPRO ticked keeps energy and leaves Sec 2 / Sec 4 untouched.
+        let r_hi_no_wspro = build(LowFlowChoice::Highest {
+            momentum: false,
+            yarnell: false,
+            wspro: false,
+        })
+        .solve_upstream(3.0, 150.0);
+        assert!((r_hi_no_wspro.wsel - r_energy.wsel).abs() < 1e-6);
+        assert!(r_hi_no_wspro.wsel_downstream.is_none());
+        assert!(r_hi_no_wspro.wsel_approach.is_none());
+    }
+
+    #[test]
+    fn overbank_piers_split_conveyance_and_deduct_ceiling_perimeter() {
+        // Left overbank [0, 30] with one 2 m pier at x = 15, main channel [30, 50] with one 2 m
+        // pier at x = 40, flat bed z = 0, n = 0.05 (overbank) and 0.03 (channel), deck low = 4 m.
+        let xs = CrossSection {
+            station: 10.0,
+            x: vec![0.0, 0.0, 30.0, 50.0, 50.0],
+            y: vec![10.0, 0.0, 0.0, 0.0, 10.0],
+            n_stations: vec![0.0, 30.0],
+            n_values: vec![0.05, 0.03],
+            is_overbank: Some(vec![true, true, false, false, false]),
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let deck = FaceDeck {
+            stations: vec![0.0, 50.0],
+            low: vec![4.0, 4.0],
+            high: vec![6.0, 6.0],
+        };
+        let piers = vec![
+            FacePier { station: 15.0, elevations: vec![0.0, 4.0], widths: vec![2.0, 2.0] },
+            FacePier { station: 40.0, elevations: vec![0.0, 4.0], widths: vec![2.0, 2.0] },
+        ];
+        // At wsel = 5.0 m (> low = 4.0 m): water under deck has height 4 m.
+        // Left overbank splits at x=15 into two panels: [0,15] and [15,30], each losing 1 m pier
+        // width (area = 14*4 = 56 each, total 112). Deck ceiling per panel loses 1 m of pier width
+        // (14 m ceiling + 14 m bed + 4 m pier side + 4 m left wall on panel 1).
+        // Main channel [30,50] stays lumped: area = 18*4 = 72, bed = 18, ceiling = 18 (20 - 2),
+        // pier sides = 8, right wall = 4 => P_ch = 48 m.
+        let p = integrate(&xs, &deck, &piers, &[], 5.0, true);
+        let a_ob = 112.0;
+        let a_ch = 72.0;
+        assert!((p.area - (a_ob + a_ch)).abs() < 1e-6, "area={}", p.area);
+        // Panel 1: A=56, P = 4 (wall) + 14 (bed) + 14 (ceiling) + 4 (pier side) = 36
+        // Panel 2: A=56, P = 14 (bed) + 14 (ceiling) + 4 (pier side) = 32
+        // Channel: A=72, P = 18 (bed) + 18 (ceiling) + 8 (pier sides) + 4 (wall) = 48
+        let k_exp = (1.0 / 0.05) * 56.0 * (56.0_f64 / 36.0).powf(2.0 / 3.0)
+            + (1.0 / 0.05) * 56.0 * (56.0_f64 / 32.0).powf(2.0 / 3.0)
+            + (1.0 / 0.03) * 72.0 * (72.0_f64 / 48.0).powf(2.0 / 3.0);
+        assert!(
+            (p.conveyance - k_exp).abs() < 1e-3,
+            "conveyance={}, expected={k_exp}",
+            p.conveyance
+        );
+    }
+
+    #[test]
+    fn find_critical_extends_above_surveyed_ground_top() {
+        // Rectangular 10 m channel whose surveyed walls stop at y = 4.0 m, with vertical wall
+        // extension above 4.0 m. For Q = 350 m^3/s, yc = (350^2 / (9.80665 * 100))^(1/3) = 4.999 m,
+        // which is above the 4.0 m surveyed top (like Beaver Creek 2.2x P3 BD).
+        let xs = CrossSection {
+            station: 10.0,
+            x: vec![0.0, 0.0, 10.0, 10.0],
+            y: vec![4.0, 0.0, 0.0, 4.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let tbl = xs.generate_lookup_table(80);
+        let deck = FaceDeck {
+            stations: vec![0.0, 10.0],
+            low: vec![2.5, 2.5],
+            high: vec![3.5, 3.5],
+        };
+        let br = FourSectionBridge {
+            upstream: ReachSection { table: &tbl, xs: &xs },
+            downstream: ReachSection { table: &tbl, xs: &xs },
+            deck_up: deck.clone(),
+            deck_down: deck,
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [2.0, 10.0, 2.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: true,
+            pressure_flow_use_energy: true,
+            momentum_add_weight: false,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
+            critical_levels: Default::default(),
+        };
+        let yc = br.critical(Section::Bd, 350.0);
+        assert!(
+            yc > 4.5,
+            "critical depth at full BD section must extend above 4.0 m survey top, got {yc:.4} m"
+        );
+    }
+
+    #[test]
+    fn sluice_coeff_and_sluice_level_below_ineffective_trigger() {
+        // Verify HEC-RAS B_PR_SL sluice-gate Cd values across the transition region Y3/Z = 1.10..1.20.
+        assert!((sluice_coeff(1.10) - 0.369).abs() < 1e-6);
+        assert!((sluice_coeff(1.125) - 0.397).abs() < 1e-6);
+        assert!((sluice_coeff(1.15) - 0.415).abs() < 1e-6);
+        assert!((sluice_coeff(1.175) - 0.431).abs() < 1e-6);
+        assert!((sluice_coeff(1.20) - 0.443).abs() < 1e-6);
+
+        // Wide overbank section with non-permanent ineffective trigger at z = 6.0 m:
+        // for a target energy EG = 6.15 m above trigger, there is a continuous confined subcritical
+        // root below 6.0 m (higher velocity head) and an overtopped root above 6.0 m (lower velocity
+        // head). `level_for_energy_sluice` must stay on the lower continuous branch, whereas
+        // `level_for_energy` (full-orifice downward search) picks the upper overtopped branch.
+        let mut xs = CrossSection {
+            station: 20.0,
+            x: vec![0.0, 0.0, 20.0, 30.0, 50.0, 50.0],
+            y: vec![10.0, 3.0, 3.0, 0.0, 3.0, 10.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.035],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        xs.ineffective_flow_areas = Some(IneffectiveFlowAreas {
+            left_blocks: vec![
+                IneffectiveBlock { station: 20.0, elevation: 6.0, start: Some(0.0), permanent: false },
+                IneffectiveBlock { station: 50.0, elevation: 6.0, start: Some(30.0), permanent: false },
+            ],
+            right_blocks: vec![],
+        });
+        let tbl = xs.generate_lookup_table(120);
+        let deck = FaceDeck {
+            stations: vec![0.0, 20.0, 20.0, 30.0, 30.0, 50.0],
+            low: vec![0.0, 0.0, 5.0, 5.0, 0.0, 0.0],
+            high: vec![6.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+        };
+        let br = FourSectionBridge {
+            upstream: ReachSection { table: &tbl, xs: &xs },
+            downstream: ReachSection { table: &tbl, xs: &xs },
+            deck_up: deck.clone(),
+            deck_down: deck,
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [2.0, 10.0, 2.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: false,
+            pressure_flow_use_energy: true,
+            momentum_add_weight: false,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
+            critical_levels: Default::default(),
+        };
+        let q = 140.0;
+        let eg_target = 6.15;
+        let w_down = br.level_for_energy(eg_target, q);
+        let w_sluice = br.level_for_energy_sluice(eg_target, q);
+        assert!(w_down > 6.0, "downward search should find overtopped branch, got {w_down:.4}");
+        assert!(w_sluice < 6.0, "sluice upward search should stay below trigger 6.0 m, got {w_sluice:.4}");
+        assert!(
+            (br.energy_grade(Section::Two, w_sluice, q) - eg_target).abs() < 1e-3,
+            "sluice root must balance target energy"
+        );
     }
 }

@@ -1127,3 +1127,48 @@ fn wasm_bridge_pressure_flow_use_energy_contract() {
     assert_eq!(c_eg.flow_regimes, vec!["pressure"]);
     assert!(c_eg.wsel[0] > c_ws.wsel[0] + 0.3);
 }
+
+#[test]
+fn wasm_four_section_wspro_and_weir_shape_fields_contract() {
+    // API_VERSION must remain 43 while accepting optional four-section WSPRO and weir-shape fields.
+    assert_eq!(API_VERSION, 43);
+    let json = r#"{
+        "cross_sections": [
+            {"station": 70.0, "x": [0, 0, 100, 100], "y": [10, 0, 0, 10], "n_stations": [0], "n_values": [0.03], "unit_system": "Metric"},
+            {"station": 45.0, "x": [0, 0, 100, 100], "y": [10, 0, 0, 10], "n_stations": [0], "n_values": [0.03], "unit_system": "Metric"},
+            {"station": 25.0, "x": [0, 0, 100, 100], "y": [10, 0, 0, 10], "n_stations": [0], "n_values": [0.03], "unit_system": "Metric"},
+            {"station": 0.0,  "x": [0, 0, 100, 100], "y": [10, 0, 0, 10], "n_stations": [0], "n_values": [0.03], "unit_system": "Metric"}
+        ],
+        "flow_rate": 150.0,
+        "regime": 0,
+        "downstream_wsel": 3.0,
+        "bridge_stations": [35.0],
+        "bridge_computation_methods": [1],
+        "bridge_low_flow_methods": [11],
+        "bridge_high_flow_methods": [0],
+        "bridge_upstream_distances": [5.0],
+        "bridge_lengths": [10.0],
+        "bridge_deck_stations": [[0, 40, 40, 60, 60, 100]],
+        "bridge_deck_low_elevations": [[0, 0, 6, 6, 0, 0]],
+        "bridge_deck_high_elevations": [[8, 8, 8, 8, 8, 8]],
+        "bridge_wspro_abutment_types": [1],
+        "bridge_wspro_embankment_slopes": [1.5],
+        "bridge_wspro_approach_centroids": [50.0],
+        "bridge_wspro_piers_continuous": [true],
+        "bridge_wspro_use_geom_mean_sf": [true],
+        "bridge_wspro_top_elevations_left": [8.0],
+        "bridge_wspro_top_elevations_right": [8.0],
+        "bridge_wspro_toe_elevations_left": [0.0],
+        "bridge_wspro_toe_elevations_right": [0.0],
+        "bridge_weir_shapes": [1]
+    }"#;
+    let inputs: SteadyInputs = serde_json::from_str(json).expect("WSPRO JSON must deserialize");
+    let res = solve_steady(&inputs);
+    assert_eq!(res.wsel.len(), 4);
+    assert_eq!(res.bridge_flow_types, Some(vec!["low_a".to_string()]));
+    let warnings = &res.warnings;
+    assert!(
+        warnings.iter().any(|w| w.contains("35.00") && w.contains("ogee")),
+        "expected ogee roadway warning naming station 35.00, got {warnings:?}"
+    );
+}

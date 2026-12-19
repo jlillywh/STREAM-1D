@@ -557,16 +557,28 @@ pub(crate) fn bridge_energy_friction_loss(
     hf
 }
 
-/// WSPRO idealized contraction loss (HEC-RAS eq. 10) for approach area A1 and bridge opening A2.
-pub(crate) fn wspro_contraction_loss(q: f64, a_approach: f64, a_bridge: f64, c: f64) -> f64 {
-    if a_approach < 1e-6 || a_bridge < 1e-6 || c < 1e-6 {
+/// WSPRO idealized expansion loss (HEC-RAS Ch. 5) from bridge area `a_bridge` to exit area
+/// `a_exit` with exit velocity/momentum coefficients `(alpha_exit, beta_exit)` and discharge
+/// coefficient `c`.
+pub(crate) fn wspro_expansion_loss(
+    q: f64,
+    a_exit: f64,
+    alpha_exit: f64,
+    beta_exit: f64,
+    a_bridge: f64,
+    c: f64,
+) -> f64 {
+    if a_exit < 1e-6 || a_bridge < 1e-6 || c < 1e-6 {
         return 0.0;
     }
-    let ratio = a_approach / a_bridge;
+    let ratio = a_exit / a_bridge;
     let alpha_2 = 1.0 / (c * c);
     let beta_2 = 1.0 / c;
-    let alpha_1 = 1.0;
-    let beta_1 = 1.0;
-    (q * q) / (2.0 * G_METRIC * a_approach.powi(2))
-        * (2.0 * beta_1 - alpha_1 - 2.0 * beta_2 * ratio + alpha_2 * ratio * ratio)
+    (q * q) / (2.0 * G_METRIC * a_exit.powi(2))
+        * (2.0 * beta_exit - alpha_exit - 2.0 * beta_2 * ratio + alpha_2 * ratio * ratio)
+}
+
+/// WSPRO idealized contraction loss (HEC-RAS eq. 10) for approach area A1 and bridge opening A2.
+pub(crate) fn wspro_contraction_loss(q: f64, a_approach: f64, a_bridge: f64, c: f64) -> f64 {
+    wspro_expansion_loss(q, a_approach, 1.0, 1.0, a_bridge, c)
 }
