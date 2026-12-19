@@ -10,6 +10,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -3013,6 +3014,579 @@ def build_a09(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _write_a10_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    dn_slope: float,
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A10"
+    river = "NatChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a10_uneven(work_root: Path = WORK_ROOT) -> Path:
+    """A10 case 1: Natural irregular uneven ground (pools/riffles, terraces, vertical drops, shifted stations, varying n)."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0007
+    z_down = 100.0
+    # Local pool/riffle thalweg offsets so invert undulates naturally along the reach
+    bed_offsets = [0.0, -0.55, 0.35, -0.70, 0.45, -0.35, 0.50, -0.60, 0.25, -0.40, 0.0]
+    reach_lens = [
+        (465.0, 400.0, 335.0),
+        (430.0, 380.0, 340.0),
+        (350.0, 420.0, 490.0),
+        (330.0, 390.0, 455.0),
+        (475.0, 410.0, 345.0),
+        (440.0, 370.0, 315.0),
+        (360.0, 430.0, 495.0),
+        (385.0, 400.0, 425.0),
+        (450.0, 390.0, 340.0),
+        (370.0, 410.0, 460.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist + bed_offsets[k], 2)
+        x_off = -120.0 if k in (1, 2) else (85.0 if k in (5, 6) else 0.0)
+        # Asymmetric irregular valley with terraces, undulating benches, steep/gentle banks, and a vertical curb on k in (3,7)
+        shift = 12.0 * math.sin(0.9 * k)
+        w_scale = 1.0 + 0.14 * math.cos(0.75 * k)
+        rel_pts: list[tuple[float, float]] = [
+            (0.0, 38.0),
+            (18.0, 22.4),
+            (38.0, 15.8),
+            (62.0, 12.2 + 0.4 * math.sin(k)),
+            (88.0, 10.6 - 0.3 * math.cos(k)),
+            (114.0, 11.1),
+            (138.0, 9.2 + 0.3 * math.sin(2 * k)),
+            (162.0, 8.1),
+            (184.0, 7.6),
+            (202.0, 6.4 + 0.35 * (k % 3)),  # Left bank
+            (208.0, 4.1),
+            (215.0, 2.3),
+            (223.0 + 0.25 * shift, 0.8),
+            (231.0 + 0.35 * shift, 0.0),  # Thalweg
+            (240.0 + 0.25 * shift, 0.45),
+            (248.0, 1.9),
+            (256.0, 3.6),
+            (265.0, 5.8 + 0.4 * ((k + 1) % 3)),  # Right bank
+            (282.0, 7.2),
+            (305.0, 7.2),  # Flat bench
+            (332.0, 8.9 - 0.3 * math.sin(k)),
+            (358.0, 9.8),
+            (385.0, 11.4 + 0.4 * math.cos(k)),
+            (415.0, 13.9),
+            (442.0, 18.6),
+            (468.0, 36.0),
+        ]
+        # Insert an intentional vertical masonry/terrace step in ROB on k in (3, 7)
+        if k in (3, 7):
+            rel_pts.insert(20, (305.0, 9.4))
+        pts = [
+            (round(x_off + x * w_scale, 2), round(z0 + dz, 2))
+            for x, dz in rel_pts
+        ]
+        lb = round(x_off + 202.0 * w_scale, 2)
+        rb = round(x_off + 265.0 * w_scale, 2)
+        # Mix of uniform channel n, steep composite channel n, and multi-n overbanks
+        if k in (2, 6):
+            mann = [
+                (pts[0][0], 0.082),
+                (round(x_off + 114.0 * w_scale, 2), 0.056),
+                (lb, 0.042),
+                (round(x_off + 215.0 * w_scale, 2), 0.029),
+                (round(x_off + 248.0 * w_scale, 2), 0.039),
+                (rb, 0.052),
+                (round(x_off + 358.0 * w_scale, 2), 0.074),
+            ]
+        elif k in (4, 8):
+            mann = [
+                (pts[0][0], 0.070),
+                (round(x_off + 138.0 * w_scale, 2), 0.050),
+                (lb, 0.033),
+                (rb, 0.062),
+                (round(x_off + 385.0 * w_scale, 2), 0.088),
+            ]
+        else:
+            mann = [(pts[0][0], 0.062), (lb, 0.032), (rb, 0.068)]
+        exp_contr = (0.4, 0.2) if k in (2, 5, 8) else (0.3, 0.1)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=(lb, rb),
+                exp_contr=exp_contr,
+            )
+        )
+    return _write_a10_project(
+        work_root / "lad_A10_uneven",
+        "A10 Natural Irregular Uneven Ground",
+        "A10_Uneven",
+        sections,
+        flows=[150.0, 600.0, 1800.0, 4500.0, 10000.0, 22000.0],
+        dn_slope=0.0007,
+    )
+
+
+def build_a10_divided(work_root: Path = WORK_ROOT) -> Path:
+    """A10 case 2: High spots dividing flow (mid-channel islands, multi-island channel, overbank ridges and low swales)."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0006
+    z_down = 100.0
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (430.0, 400.0, 370.0),
+        (370.0, 400.0, 430.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (420.0, 400.0, 380.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 2)
+        if k == 0:
+            # Upstream reference irregular compound section
+            rel = [
+                (0.0, 38.0), (25.0, 16.0), (70.0, 9.5), (140.0, 8.2), (200.0, 7.0),
+                (212.0, 2.5), (225.0, 0.0), (245.0, 0.3), (260.0, 2.8), (275.0, 7.0),
+                (335.0, 8.4), (405.0, 9.8), (455.0, 16.5), (480.0, 38.0),
+            ]
+            lb, rb = 200.0, 275.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.065)]
+        elif k in (1, 2):
+            if k == 1:
+                # Single mid-channel bar/island strictly inside the main channel (crest z0 + 5.8 < bank 7.2), uniform channel n
+                rel = [
+                    (0.0, 38.0), (25.0, 16.0), (90.0, 9.2), (170.0, 7.8), (200.0, 7.2),
+                    (208.0, 2.2), (218.0, 0.0), (228.0, 1.2), (235.0, 5.8), (245.0, 5.8),
+                    (252.0, 1.8), (262.0, 0.6), (274.0, 2.5), (285.0, 7.2),
+                    (340.0, 8.5), (410.0, 10.2), (455.0, 16.5), (480.0, 38.0),
+                ]
+                lb, rb = 200.0, 285.0
+                mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.065)]
+            else:
+                # Wide flat-sloped (>=5H:1V) main channel with multiple n-values AND a mid-channel island dividing flow
+                # Bank-to-n slopes: (200,7.0)->(240,1.0) is 6.7H:1V; (240,1.0)->(285,5.8) is 9.4H:1V; (285,5.8)->(325,7.0) is 33H:1V -> channel subdivides at n!
+                rel = [
+                    (0.0, 38.0), (25.0, 16.0), (90.0, 9.2), (170.0, 7.8), (200.0, 7.0),
+                    (220.0, 2.8), (240.0, 0.0), (258.0, 1.0), (270.0, 5.8), (285.0, 5.8),
+                    (298.0, 1.2), (312.0, 0.5), (325.0, 2.8), (345.0, 7.0),
+                    (385.0, 8.5), (430.0, 10.4), (460.0, 16.5), (480.0, 38.0),
+                ]
+                lb, rb = 200.0, 345.0
+                mann = [(0.0, 0.060), (lb, 0.030), (240.0, 0.048), (285.0, 0.034), (rb, 0.065)]
+        elif k in (3, 4):
+            # Wide main channel with TWO islands (crests 4.5 and 6.4) plus a high ridge in LOB
+            rel = [
+                (0.0, 38.0), (20.0, 15.0), (55.0, 7.4), (90.0, 6.2), (118.0, 10.2),
+                (140.0, 10.0), (162.0, 7.0), (195.0, 7.0),
+                (205.0, 1.5), (215.0, 0.0), (225.0, 4.5), (233.0, 4.5), (242.0, 0.8),
+                (252.0, 1.0), (262.0, 6.4), (272.0, 6.4), (282.0, 1.2), (294.0, 2.0),
+                (305.0, 7.0), (350.0, 8.2), (410.0, 10.0), (455.0, 16.0), (480.0, 38.0),
+            ]
+            lb, rb = 195.0, 305.0
+            if k == 3:
+                # Same n on both sides of the LOB ridge
+                mann = [(0.0, 0.058), (lb, 0.033), (rb, 0.064)]
+            else:
+                # Different n on either side of the LOB ridge
+                mann = [(0.0, 0.080), (130.0, 0.048), (lb, 0.033), (rb, 0.064)]
+        elif k in (5, 6):
+            # High natural levees/ridges in BOTH LOB and ROB with depressed outer swales lower than channel banks!
+            rel = [
+                (0.0, 38.0), (20.0, 15.0), (45.0, 4.2), (75.0, 3.8), (100.0, 5.2),
+                (125.0, 9.8), (145.0, 9.6), (168.0, 6.4), (198.0, 6.6),
+                (208.0, 2.0), (220.0, 0.0), (245.0, 0.2), (260.0, 2.4), (272.0, 6.6),
+                (302.0, 6.3), (326.0, 10.4), (346.0, 10.2), (374.0, 4.6), (408.0, 3.6),
+                (438.0, 5.5), (460.0, 15.5), (480.0, 38.0),
+            ]
+            lb, rb = 198.0, 272.0
+            if k == 5:
+                mann = [(0.0, 0.055), (lb, 0.031), (rb, 0.060)]
+            else:
+                mann = [(0.0, 0.072), (135.0, 0.050), (lb, 0.031), (rb, 0.052), (336.0, 0.078)]
+        elif k in (7, 8):
+            # Island straddling a bank + deep secondary overflow channel in the opposite overbank
+            if k == 7:
+                # Knoll right on left bank (crest 10.5) + deep ROB overflow swale (floor -0.5, lower than main channel!)
+                rel = [
+                    (0.0, 38.0), (20.0, 15.5), (65.0, 7.6), (125.0, 6.8), (175.0, 7.4),
+                    (192.0, 10.5), (204.0, 10.2), (216.0, 3.0), (228.0, 0.0), (252.0, 0.4),
+                    (268.0, 6.6), (295.0, 8.6), (320.0, 8.4), (345.0, -0.3), (370.0, -0.5),
+                    (395.0, 7.8), (445.0, 13.0), (480.0, 38.0),
+                ]
+                lb, rb = 204.0, 268.0
+            else:
+                # Deep LOB overflow swale (floor 2.4) + knoll straddling right bank (crest 10.6)
+                rel = [
+                    (0.0, 38.0), (25.0, 14.0), (75.0, 7.5), (105.0, 2.4), (130.0, 2.6),
+                    (155.0, 8.8), (182.0, 8.4), (202.0, 6.6), (216.0, 0.3), (242.0, 0.0),
+                    (256.0, 3.2), (268.0, 10.6), (282.0, 10.3), (315.0, 7.2), (385.0, 7.8),
+                    (445.0, 14.5), (480.0, 38.0),
+                ]
+                lb, rb = 202.0, 268.0
+            mann = [(0.0, 0.058), (lb, 0.032), (rb, 0.062)]
+        elif k == 9:
+            # Braided multi-thread section: ridges in LOB, channel, and ROB at staggered crests (6.2, 8.2, 10.2)
+            rel = [
+                (0.0, 38.0), (20.0, 15.0), (50.0, 6.0), (80.0, 5.6), (112.0, 10.2),
+                (136.0, 10.0), (165.0, 6.2), (195.0, 6.8),
+                (206.0, 1.5), (218.0, 0.0), (234.0, 6.2), (246.0, 6.2), (260.0, 0.6),
+                (274.0, 2.2), (286.0, 6.8),
+                (315.0, 5.8), (345.0, 8.2), (368.0, 8.2), (398.0, 5.0), (430.0, 6.2),
+                (458.0, 15.5), (480.0, 38.0),
+            ]
+            lb, rb = 195.0, 286.0
+            mann = [(0.0, 0.064), (lb, 0.032), (rb, 0.060)]
+        else:
+            # k == 10 downstream boundary: mid-channel island (crest 5.2) + divided ROB pocket (ridge 9.2)
+            rel = [
+                (0.0, 38.0), (25.0, 15.5), (95.0, 8.6), (165.0, 7.6), (200.0, 7.0),
+                (210.0, 1.8), (222.0, 0.0), (235.0, 5.2), (247.0, 5.2), (260.0, 0.5),
+                (272.0, 2.4), (285.0, 7.0),
+                (320.0, 7.8), (350.0, 9.2), (375.0, 9.0), (405.0, 5.4), (435.0, 6.5),
+                (458.0, 15.5), (480.0, 38.0),
+            ]
+            lb, rb = 200.0, 285.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.062)]
+
+        pts = [(round(x, 2), round(z0 + dz, 2)) for x, dz in rel]
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=(lb, rb),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a10_project(
+        work_root / "lad_A10_divided",
+        "A10 High Spots Dividing Flow",
+        "A10_Divided",
+        sections,
+        flows=[120.0, 400.0, 1000.0, 2200.0, 4500.0, 9000.0, 18000.0],
+        dn_slope=0.0006,
+    )
+
+
+def build_a10_overtopped(work_root: Path = WORK_ROOT) -> Path:
+    """A10 case 3: Sections overtopped at left end, right end, both ends, bank-end, pure channel, and truncated natural levees."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0006
+    z_down = 100.0
+    reach_lens = [
+        (440.0, 400.0, 360.0),
+        (430.0, 400.0, 370.0),
+        (370.0, 400.0, 430.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (450.0, 400.0, 350.0),
+        (400.0, 400.0, 400.0),
+        (400.0, 400.0, 400.0),
+        (400.0, 400.0, 400.0),
+        (430.0, 400.0, 370.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 2)
+        if k == 0:
+            # High ends (reference upstream section)
+            rel = [
+                (0.0, 36.0), (40.0, 9.2), (110.0, 7.4), (160.0, 6.2),
+                (172.0, 1.5), (185.0, 0.0), (205.0, 0.2), (218.0, 1.8),
+                (230.0, 6.2), (280.0, 7.5), (350.0, 9.4), (390.0, 36.0),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.064)]
+        elif k == 1:
+            # Left end low (z0 + 8.8), right end high (z0 + 36.0)
+            rel = [
+                (0.0, 8.8), (60.0, 7.6), (120.0, 6.8), (160.0, 6.0),
+                (172.0, 1.5), (185.0, 0.0), (205.0, 0.0), (218.0, 1.5),
+                (230.0, 6.0), (280.0, 7.4), (345.0, 9.2), (390.0, 36.0),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.064)]
+        elif k == 2:
+            # Right end low (z0 + 8.8), left end high (z0 + 36.0)
+            rel = [
+                (0.0, 36.0), (45.0, 9.2), (110.0, 7.4), (160.0, 6.0),
+                (172.0, 1.5), (185.0, 0.0), (205.0, 0.0), (218.0, 1.5),
+                (230.0, 6.0), (275.0, 6.9), (330.0, 7.8), (390.0, 8.8),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.064)]
+        elif k == 3:
+            # Both ends low and symmetric (z0 + 9.0)
+            rel = [
+                (0.0, 9.0), (55.0, 7.8), (115.0, 6.8), (160.0, 6.0),
+                (172.0, 1.5), (185.0, 0.0), (205.0, 0.0), (218.0, 1.5),
+                (230.0, 6.0), (275.0, 6.8), (335.0, 7.8), (390.0, 9.0),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.064)]
+        elif k == 4:
+            # Both ends low and asymmetric (left 8.2, right 11.8)
+            rel = [
+                (0.0, 8.2), (55.0, 7.2), (115.0, 6.5), (160.0, 6.0),
+                (172.0, 1.4), (185.0, 0.0), (205.0, 0.2), (218.0, 1.6),
+                (230.0, 6.0), (275.0, 7.5), (335.0, 9.6), (390.0, 11.8),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.058), (lb, 0.032), (rb, 0.066)]
+        elif k == 5:
+            # Both ends low asymmetric (left 11.5, right 8.4) with multi-n overbanks
+            rel = [
+                (0.0, 11.5), (55.0, 9.4), (115.0, 7.2), (160.0, 6.0),
+                (172.0, 1.4), (185.0, 0.0), (205.0, 0.1), (218.0, 1.6),
+                (230.0, 6.0), (275.0, 6.8), (335.0, 7.6), (390.0, 8.4),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.085), (85.0, 0.052), (lb, 0.032), (rb, 0.054), (310.0, 0.082)]
+        elif k == 6:
+            # Left end IS the left bank station (no LOB); left bank overtopped at 7.8, right end at 10.2
+            rel = [
+                (160.0, 7.8), (170.0, 2.2), (185.0, 0.0), (205.0, 0.0), (220.0, 2.0),
+                (230.0, 6.0), (280.0, 7.4), (340.0, 8.8), (390.0, 10.2),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(160.0, 0.032), (rb, 0.064)]
+        elif k == 7:
+            # Right end IS the right bank station (no ROB); right bank overtopped at 7.8, left end at 10.2
+            rel = [
+                (0.0, 10.2), (50.0, 8.8), (110.0, 7.4), (160.0, 6.0),
+                (170.0, 2.0), (185.0, 0.0), (205.0, 0.0), (220.0, 2.2), (230.0, 7.8),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032)]
+        elif k == 8:
+            # Pure channel (no overbanks): both ends low (8.0 left, 9.5 right), stays subcritical through high flow
+            rel = [
+                (115.0, 8.0), (132.0, 3.0), (155.0, 0.5), (195.0, 0.0),
+                (235.0, 0.4), (258.0, 3.2), (275.0, 9.5),
+            ]
+            lb, rb = 115.0, 275.0
+            mann = [(115.0, 0.032)]
+        elif k == 9:
+            # Truncated natural levees: outer ends (7.6 left, 8.0 right) LOWER than interior ridges (10.4, 10.8)!
+            rel = [
+                (0.0, 7.6), (35.0, 8.8), (75.0, 10.4), (115.0, 7.2), (160.0, 6.0),
+                (172.0, 1.6), (185.0, 0.0), (205.0, 0.0), (218.0, 1.6), (230.0, 6.0),
+                (275.0, 7.4), (315.0, 10.8), (355.0, 9.0), (390.0, 8.0),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.062), (lb, 0.032), (rb, 0.065)]
+        else:
+            # k == 10 downstream boundary: both ends low (8.6 left, 9.8 right) -> BC overtops ends
+            rel = [
+                (0.0, 8.6), (55.0, 7.4), (115.0, 6.6), (160.0, 6.0),
+                (172.0, 1.5), (185.0, 0.0), (205.0, 0.0), (218.0, 1.5),
+                (230.0, 6.0), (275.0, 7.2), (335.0, 8.5), (390.0, 9.8),
+            ]
+            lb, rb = 160.0, 230.0
+            mann = [(0.0, 0.060), (lb, 0.032), (rb, 0.064)]
+
+        pts = [(round(x, 2), round(z0 + dz, 2)) for x, dz in rel]
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=(lb, rb),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a10_project(
+        work_root / "lad_A10_overtopped",
+        "A10 Sections Overtopped at Ends",
+        "A10_Overtop",
+        sections,
+        flows=[200.0, 800.0, 2000.0, 4000.0, 7500.0, 14000.0, 25000.0, 50000.0],
+        dn_slope=0.0006,
+    )
+
+
+def _many_point_natural_section(
+    k: int,
+    z0: float,
+    n_pts: int,
+    *,
+    low_ends: bool = False,
+) -> tuple[list[tuple[float, float]], tuple[float, float], list[tuple[float, float]]]:
+    """Deterministic lidar-like natural section with `n_pts` points (180..460), swales, bars, and multi-n."""
+    # Valley span 0..600 ft, main channel between lb and rb
+    lb_idx = int(round(0.38 * (n_pts - 1)))
+    rb_idx = int(round(0.56 * (n_pts - 1)))
+    width = 600.0
+    phase = 0.7 * k + 0.3
+    pts: list[tuple[float, float]] = []
+    for j in range(n_pts):
+        x = round(width * j / (n_pts - 1), 2)
+        u = j / (n_pts - 1)
+        u_lb = lb_idx / (n_pts - 1)
+        u_rb = rb_idx / (n_pts - 1)
+        if j < lb_idx:
+            # Left overbank with swales, hummocks, and outer valley wall (or low end)
+            t = (u_lb - u) / u_lb  # 0 at bank, 1 at left end
+            base = 6.5 + 3.2 * t + (2.0 * (t ** 2) if low_ends else 18.0 * (t ** 4))
+            swale = -2.2 * math.exp(-((t - 0.55) / 0.14) ** 2)
+            ridge = 2.4 * math.exp(-((t - 0.30) / 0.10) ** 2)
+            micro = (
+                0.35 * math.sin(17.0 * t + phase)
+                + 0.22 * math.cos(41.0 * t - 0.5 * phase)
+                + 0.12 * math.sin(89.0 * t + 1.3 * phase)
+            )
+            dz = max(3.2, base + swale + ridge + micro)
+        elif j > rb_idx:
+            # Right overbank with swale, ridge, and outer wall (or low end)
+            t = (u - u_rb) / (1.0 - u_rb)  # 0 at bank, 1 at right end
+            base = 6.3 + 3.0 * t + (1.8 * (t ** 2) if low_ends else 17.0 * (t ** 4))
+            swale = -2.0 * math.exp(-((t - 0.48) / 0.13) ** 2)
+            ridge = 2.1 * math.exp(-((t - 0.24) / 0.09) ** 2)
+            micro = (
+                0.32 * math.cos(19.0 * t + 0.8 * phase)
+                + 0.20 * math.sin(47.0 * t + phase)
+                + 0.11 * math.cos(97.0 * t - 0.7 * phase)
+            )
+            dz = max(3.2, base + swale + ridge + micro)
+        else:
+            # Main channel with irregular bed and optional mid-channel bar
+            s = (j - lb_idx) / (rb_idx - lb_idx)  # 0 at LB, 1 at RB
+            # Steep bank walls near 0 and 1, irregular bed in middle
+            bowl = 6.4 * ((2.0 * s - 1.0) ** 4)
+            bar = 3.8 * math.exp(-((s - 0.54) / 0.14) ** 2) if k in (2, 4, 7, 9) else 0.0
+            asym = 0.6 * math.sin(math.pi * s + 0.6 * k)
+            micro = 0.18 * math.sin(23.0 * s + phase) + 0.10 * math.cos(53.0 * s - phase)
+            dz = max(0.0, bowl + bar + asym + micro)
+            if j == lb_idx:
+                dz = 6.5
+            elif j == rb_idx:
+                dz = 6.3
+        pts.append((x, round(z0 + dz, 2)))
+
+    # Shift channel bed so minimum elevation is exactly z0
+    min_ch = min(pts[j][1] for j in range(lb_idx + 1, rb_idx))
+    if abs(min_ch - z0) > 1e-6:
+        shift_z = z0 - min_ch
+        pts = [(x, round(y + shift_z, 2)) for x, y in pts]
+
+    lb = pts[lb_idx][0]
+    rb = pts[rb_idx][0]
+    mann = [
+        (pts[0][0], 0.082),
+        (round(0.14 * width, 2), 0.064),
+        (round(0.26 * width, 2), 0.052),
+        (lb, 0.036 if k % 2 == 0 else 0.031),
+        (round(lb + 0.35 * (rb - lb), 2), 0.029),
+        (round(lb + 0.70 * (rb - lb), 2), 0.035),
+        (rb, 0.056),
+        (round(0.74 * width, 2), 0.068),
+        (round(0.88 * width, 2), 0.085),
+    ]
+    return pts, (lb, rb), mann
+
+
+def build_a10_many_points(work_root: Path = WORK_ROOT) -> Path:
+    """A10 case 4: Many-point (180..460 pts/XS) natural lidar-like irregular sections with bars, swales, multi-n, and low ends."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0006
+    z_down = 100.0
+    point_counts = [180, 220, 260, 300, 340, 380, 420, 460, 495, 360, 280]
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (430.0, 400.0, 370.0),
+        (365.0, 400.0, 435.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (460.0, 400.0, 340.0),
+        (350.0, 400.0, 450.0),
+        (440.0, 400.0, 360.0),
+        (375.0, 400.0, 425.0),
+        (415.0, 400.0, 385.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 2)
+        low_ends = k in (5, 6, 8, 9)
+        pts, banks, mann = _many_point_natural_section(k, z0, point_counts[k], low_ends=low_ends)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a10_project(
+        work_root / "lad_A10_many_points",
+        "A10 Many-Point Natural Irregular Sections",
+        "A10_ManyPts",
+        sections,
+        flows=[250.0, 900.0, 2500.0, 6000.0, 13000.0, 26000.0],
+        dn_slope=0.0006,
+    )
+
+
+def build_a10(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A10: Natural irregular sections (uneven ground, divided flow, overtopped ends, many points)."""
+    return [
+        build_a10_uneven(work_root=work_root),
+        build_a10_divided(work_root=work_root),
+        build_a10_overtopped(work_root=work_root),
+        build_a10_many_points(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -3024,6 +3598,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A07": build_a07,
     "A08": build_a08,
     "A09": build_a09,
+    "A10": build_a10,
     "A16": build_a16,
 }
 

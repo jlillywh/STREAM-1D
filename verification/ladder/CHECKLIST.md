@@ -16,7 +16,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] A07 | Friction slope methods | Average conveyance, average friction slope, geometric mean, harmonic mean, and the program's own choice, on the A05 channel.
 - [x] A08 | Ineffective areas | Normal and block form, permanent and not, flow levels below and above the trigger.
 - [x] A09 | Levees and blocked obstructions | Left and right levee, water below and above them; single and multiple blocks.
-- [ ] A10 | Natural irregular sections | Uneven ground, high spots that divide the flow, sections overtopped at the ends, many points.
+- [x] A10 | Natural irregular sections | Uneven ground, high spots that divide the flow, sections overtopped at the ends, many points.
 - [ ] A11 | Flow change along the reach | Two flow changes, with the coefficients and overbanks of A05.
 - [ ] A12 | Critical depth | Critical depth itself on rectangular, trapezoidal and compound sections, including two energy minima.
 - [ ] A13 | Supercritical flow | Steep slope, supercritical regime, upstream level given.

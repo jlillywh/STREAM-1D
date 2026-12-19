@@ -1417,18 +1417,23 @@ fn solve_normal_depth(
                 return wc;
             }
             if kc < target_k {
-                let mut h = if wc < y_max { y_max } else { wc + survey_depth };
+                let l = wc;
+                let kl = kc;
+                let mut h = y_max;
                 let mut kh = k_at(h);
-                let mut l = wc;
-                let mut kl = kc;
-                for _ in 0..30 {
-                    if kh >= target_k {
-                        break;
+                if h <= l || kh < target_k {
+                    // When normal depth overtops the survey top (K(y_max) < target_k or
+                    // w_crit >= y_max), HEC-RAS STRWSE keeps lo = w_crit and expands hi from
+                    // w_crit + (w_crit - y_min) by doubling the span until K(hi) >= target_k.
+                    let mut span = (wc - y_min).max(0.1 * survey_depth);
+                    for _ in 0..30 {
+                        h = wc + span;
+                        kh = k_at(h);
+                        if kh >= target_k {
+                            break;
+                        }
+                        span *= 2.0;
                     }
-                    l = h;
-                    kl = kh;
-                    h += survey_depth;
-                    kh = k_at(h);
                 }
                 (l, kl, h, kh)
             } else {
