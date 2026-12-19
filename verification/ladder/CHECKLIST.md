@@ -5,7 +5,7 @@ Made-up models, one new feature per step. A step passes when every section of ev
 pass. Stage A has to pass in order. In the later stages a failed step holds up the rest of its own stage only.
 
 ## A. Open channel
-- [ ] A01 | Trapezoidal channel, mild slope | Prismatic, 11 sections, one n, equal spacing. Cases: downstream level at normal depth, above it (backwater) and below it (drawdown).
+- [x] A01 | Trapezoidal channel, mild slope | Prismatic, 11 sections, one n, equal spacing. Cases: downstream level at normal depth, above it (backwater) and below it (drawdown).
 - [ ] A02 | The engine's own downstream boundary | Same channel; normal depth (friction slope), critical depth and known level computed by the engine instead of taken from the HEC-RAS results.
 - [ ] A03 | Changing slope and spacing | Breaks in slope (all mild), uneven reach lengths, n different from section to section, channel width constant.
 - [ ] A04 | Contraction and expansion | Width narrows and widens; loss coefficients 0.1/0.3, 0.3/0.5 and 0.

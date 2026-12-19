@@ -525,12 +525,15 @@ impl CrossSection {
             }
         }
 
-        // Shallow flow changes fast with depth: halve the spacing down to the bed.
-        if let Some(&second) = elevations.get(1) {
-            let mut depth = 0.5 * (second - y_min);
-            while depth > 2.0 * MIN_DEPTH {
+        // Shallow flow changes fast with depth (K ~ y^(8/3)): use geometric spacing
+        // near the bed where the uniform step exceeds 12% of depth.
+        if num_uniform_slices > 1 && y_max > y_min {
+            let step = (y_max - y_min) / (num_uniform_slices - 1) as f64;
+            let mut depth = MIN_DEPTH * 2.0;
+            let limit = (y_max - y_min).min(step / 0.12);
+            while depth < limit {
                 elevations.push(y_min + depth);
-                depth *= 0.5;
+                depth *= 1.12;
             }
         }
 
@@ -2483,6 +2486,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(xs.channel_min_elevation(), Some(2.0));
+    }
+
+    #[test]
+    fn shallow_trapezoid_table_stays_accurate_for_low_depths() {
+        // 50 ft deep trapezoidal channel (b = 20 ft, 2H:1V, n = 0.035) with default 100 slices:
+        // geometric shallow refinement keeps interpolated conveyance within 0.25% of exact
+        // Manning values at shallow depths (1.425 ft and 2.845 ft).
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 100.0, 120.0, 220.0],
+            y: vec![150.0, 100.0, 100.0, 150.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.035],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![false, false, false, false]),
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table(100);
+        let xs_m = xs.to_metric();
+        for depth_ft in [0.75, 1.425, 2.845] {
+            let elev_m = (100.0 + depth_ft) * FT_TO_M;
+            let exact = xs_m.compute_properties_at_elevation(elev_m);
+            let interp = table.interpolate(elev_m);
+            let rel_a = (interp.area - exact.area).abs() / exact.area;
+            let rel_k = (interp.conveyance - exact.conveyance).abs() / exact.conveyance;
+            assert!(
+                rel_a < 0.0025 && rel_k < 0.0025,
+                "depth {depth_ft} ft: rel_a={rel_a:.5}, rel_k={rel_k:.5}"
+            );
+        }
     }
 }
 
