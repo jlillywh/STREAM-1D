@@ -11,7 +11,7 @@ This repository is the **stateless solve core** (geometry arrays in, profile arr
 | Area | STREAM-1D |
 |------|-----------|
 | Steady GVF | Subcritical, supercritical, mixed; standard step |
-| Friction slope | Average conveyance (default), average slope, geometric, harmonic (`friction_slope_method`) |
+| Friction slope | Average conveyance (default), average slope, geometric, harmonic, or program-selected (`friction_slope_method` 0 to 4) |
 | Reach lengths | Channel plus left/right overbank, weighted by conveyance |
 | Steady junctions | Any number of tributaries, which can have their own structures and tributaries (`tributaries`); subcritical; equal water level, energy or momentum method |
 | Unsteady flow | `solve_unsteady`: four-point implicit scheme with bridges, culverts, inline and lateral structures, joining reaches, lateral inflow, storage areas beside lateral structures, mixed flow option ([`equations.md`](reference/equations.md) §4) |
@@ -100,6 +100,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Ladder A04, contraction and expansion in a narrowing/widening trapezoidal channel (`lad_A04_c01_e03`, `lad_A04_c03_e05`, `lad_A04_c00_e00`, `lad_A04_varying_ce`, 13 sections, 20 profiles 200 to 6000 cfs, normal-depth BC) | 0.0000 ft mean, 0.00002 ft maximum across all 20 profiles (up to 2.07 ft C&E loss; within 0.00002 ft everywhere) |
 | Ladder A05, compound sections with distinct overbank n and unequal L/Ch/R reach lengths (`lad_A05_meander`, `lad_A05_asymmetric`, `lad_A05_drawdown_vary`, `lad_A05_rect_banks`, 11 sections, 24 profiles 100 to 20,000 cfs, normal-depth BC) | 0.0000 ft mean, 0.0004 ft maximum across all 24 profiles (vertical right-bank wall fix reduced `lad_A05_rect_banks` from 0.847 ft to 0.00005 ft; `CRIT_PAR` flow-based bank-height floor reduced `lad_A05_drawdown_vary` P6 from 0.0039 ft to 0.00006 ft and Q = 24,300 cfs RS 400 from -0.012 ft to +0.0004 ft) |
 | Ladder A06, n changing inside the channel and overbanks (`lad_A06_overbank_n`, `lad_A06_chan_steep_comp`, `lad_A06_chan_flat_subdiv`, `lad_A06_threshold_mixed`, `lad_A06_curbs_and_pure`, 11 to 12 sections, 30 profiles 60 to 22,000 cfs, normal-depth BC) | 0.0000 ft mean, 0.00008 ft maximum across all 30 profiles (composite n on steep banks < 5H:1V, subdivided channel >= 5H:1V, multi-n overbanks on/off vertices, vertical curbs, pure channels, and overbank swales all match within 0.00008 ft and 0.0031% conveyance) |
+| Ladder A07, friction slope methods on A05 compound channels (`lad_A07_avg_conv`, `lad_A07_avg_sf`, `lad_A07_geom`, `lad_A07_harm`, `lad_A07_auto`, `lad_A07_auto_backwater`, 11 sections, 36 profiles 100 to 18,000 cfs, normal-depth BC) | 0.0000 ft mean, 0.00035 ft maximum across all 36 profiles (methods differ by up to 1.146 ft; added HEC-RAS program-selected rule `friction_slope_method = 4`, cutting `lad_A07_auto` from 0.1153 ft to 0.00018 ft) |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 

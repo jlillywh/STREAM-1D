@@ -478,10 +478,16 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
 
 
 def friction_method(path):
-    """Engine value of the friction slope method in a plan file; its numbers are one higher."""
+    """Engine value of the friction slope method in a plan file.
+
+    HEC-RAS plan codes: 0 = Program Selects Appropriate Method (engine 4),
+    1 = Average Conveyance (0), 2 = Average Friction Slope (1),
+    3 = Geometric Mean (2), 4 = Harmonic Mean (3).
+    """
     for line in Lines(path).lines:
         if line.startswith("Friction Slope Method="):
-            return max(int(line.split("=")[1]) - 1, 0)
+            code = int(line.split("=")[1])
+            return 4 if code == 0 else max(code - 1, 0)
     return 0
 
 

@@ -371,7 +371,12 @@ def build_a01_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     # Remove stale HDFs if rebuilding
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
@@ -507,7 +512,12 @@ def build_a00_trapezoid(work_root: Path = WORK_ROOT) -> Path:
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -566,7 +576,12 @@ def build_a00_compound(work_root: Path = WORK_ROOT) -> Path:
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -856,7 +871,12 @@ def build_a02_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -983,7 +1003,12 @@ def build_a03_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -1106,7 +1131,12 @@ def build_a04_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -1225,6 +1255,8 @@ def build_a05_case(
     lob_rise: float,
     rob_rise: float,
     flows: Sequence[float],
+    friction_method: int = 1,
+    stem: str = "A05",
     work_root: Path = WORK_ROOT,
 ) -> Path:
     """Build one A05 case: compound section with distinct overbank n and L/Ch/R reach lengths."""
@@ -1234,7 +1266,6 @@ def build_a05_case(
 
     project_dir = work_root / folder_name
     project_dir.mkdir(parents=True, exist_ok=True)
-    stem = "A05"
 
     river = "CompOB"
     reach = "Main"
@@ -1291,7 +1322,12 @@ def build_a05_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -1461,7 +1497,12 @@ def _write_a06_project(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
 
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
@@ -1915,6 +1956,114 @@ def build_a06(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a07(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A07: Friction slope methods (1..5) on the A05 compound channel."""
+    drawdown_vary_kwargs = dict(
+        reach_lengths=[
+            (700.0, 400.0, 180.0),
+            (650.0, 400.0, 200.0),
+            (200.0, 450.0, 700.0),
+            (180.0, 400.0, 650.0),
+            (550.0, 350.0, 250.0),
+            (300.0, 450.0, 600.0),
+            (680.0, 400.0, 170.0),
+            (220.0, 400.0, 580.0),
+            (500.0, 350.0, 220.0),
+            (600.0, 400.0, 190.0),
+        ],
+        s0=0.0005,
+        dn_slope=0.0025,
+        n_lob=0.045,
+        n_ch=0.030,
+        n_rob=0.095,
+        bottom_width=20.0,
+        ch_side_slope=1.5,
+        left_bank_height=5.0,
+        right_bank_height=4.5,
+        lob_widths=[220.0, 220.0, 120.0, 60.0, 60.0, 140.0, 260.0, 260.0, 100.0, 50.0, 180.0],
+        rob_widths=[140.0, 140.0, 240.0, 80.0, 80.0, 200.0, 120.0, 120.0, 260.0, 90.0, 220.0],
+        lob_rise=1.5,
+        rob_rise=1.2,
+        flows=[150.0, 500.0, 1200.0, 3000.0, 7500.0, 18000.0],
+        stem="A07",
+        work_root=work_root,
+    )
+    asymmetric_kwargs = dict(
+        reach_lengths=[
+            (150.0, 500.0, 800.0),
+            (200.0, 500.0, 750.0),
+            (750.0, 500.0, 180.0),
+            (800.0, 500.0, 160.0),
+            (300.0, 600.0, 450.0),
+            (650.0, 450.0, 220.0),
+            (180.0, 550.0, 780.0),
+            (700.0, 500.0, 200.0),
+            (250.0, 450.0, 650.0),
+            (160.0, 500.0, 720.0),
+        ],
+        s0=0.0005,
+        dn_slope=0.00018,
+        n_lob=0.100,
+        n_ch=0.028,
+        n_rob=0.055,
+        bottom_width=20.0,
+        ch_side_slope=2.0,
+        left_bank_height=4.0,
+        right_bank_height=7.0,
+        lob_widths=[300.0] * 11,
+        rob_widths=[200.0] * 11,
+        lob_rise=1.0,
+        rob_rise=2.0,
+        flows=[100.0, 250.0, 600.0, 1500.0, 4500.0, 15000.0],
+        stem="A07",
+        work_root=work_root,
+    )
+    return [
+        build_a05_case(
+            "lad_A07_avg_conv",
+            "A07 Friction Slope - Average Conveyance",
+            "A07_AvgConv",
+            friction_method=1,
+            **drawdown_vary_kwargs,
+        ),
+        build_a05_case(
+            "lad_A07_avg_sf",
+            "A07 Friction Slope - Average Friction Slope",
+            "A07_AvgSf",
+            friction_method=2,
+            **drawdown_vary_kwargs,
+        ),
+        build_a05_case(
+            "lad_A07_geom",
+            "A07 Friction Slope - Geometric Mean",
+            "A07_Geom",
+            friction_method=3,
+            **drawdown_vary_kwargs,
+        ),
+        build_a05_case(
+            "lad_A07_harm",
+            "A07 Friction Slope - Harmonic Mean",
+            "A07_Harm",
+            friction_method=4,
+            **drawdown_vary_kwargs,
+        ),
+        build_a05_case(
+            "lad_A07_auto",
+            "A07 Friction Slope - Program Selected (Drawdown Vary)",
+            "A07_Auto",
+            friction_method=0,
+            **drawdown_vary_kwargs,
+        ),
+        build_a05_case(
+            "lad_A07_auto_backwater",
+            "A07 Friction Slope - Program Selected (Backwater)",
+            "A07_AutoBW",
+            friction_method=0,
+            **asymmetric_kwargs,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -1923,6 +2072,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A04": build_a04,
     "A05": build_a05,
     "A06": build_a06,
+    "A07": build_a07,
     "A16": build_a16,
 }
 

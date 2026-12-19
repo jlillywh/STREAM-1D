@@ -550,7 +550,7 @@ impl FourSectionBridge<'_> {
         let residual = |w2: f64| {
             let p2 = self.props(to, w2)?;
             let h2 = p2.velocity_head(q2);
-            let sf = self.friction.slope(q1, p1.conveyance, q2, p2.conveyance)?;
+            let sf = self.friction.slope(q1, p1.conveyance, q2, p2.conveyance, subcritical)?;
             let (upstream, downstream) = if subcritical { (h2, h1) } else { (h1, h2) };
             let c = if downstream > upstream { self.contraction } else { self.expansion };
             let loss = length * sf + c * (h2 - h1).abs();
@@ -969,7 +969,7 @@ impl FourSectionBridge<'_> {
         if self.wspro.use_geom_mean_sf {
             (k1 > 1e-9 && k2 > 1e-9).then(|| q * q / (k1 * k2))
         } else {
-            self.friction.slope(q, k1, q, k2)
+            self.friction.slope(q, k1, q, k2, true)
         }
     }
 

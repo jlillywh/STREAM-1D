@@ -13,7 +13,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] A04 | Contraction and expansion | Width narrows and widens; loss coefficients 0.1/0.3, 0.3/0.5 and 0.
 - [x] A05 | Overbanks | Compound section, n of the overbanks different from the channel, left, channel and right reach lengths different.
 - [x] A06 | n changing inside the channel and the overbanks | Several n values, including inside the banks with steep side slopes (composite n of HEC-RAS).
-- [ ] A07 | Friction slope methods | Average conveyance, average friction slope, geometric mean, harmonic mean, and the program's own choice, on the A05 channel.
+- [x] A07 | Friction slope methods | Average conveyance, average friction slope, geometric mean, harmonic mean, and the program's own choice, on the A05 channel.
 - [ ] A08 | Ineffective areas | Normal and block form, permanent and not, flow levels below and above the trigger.
 - [ ] A09 | Levees and blocked obstructions | Left and right levee, water below and above them; single and multiple blocks.
 - [ ] A10 | Natural irregular sections | Uneven ground, high spots that divide the flow, sections overtopped at the ends, many points.

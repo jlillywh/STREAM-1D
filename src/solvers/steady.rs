@@ -598,7 +598,8 @@ pub struct SteadyInputs {
     #[serde(default)]
     pub reach_lengths_right: Option<Vec<f64>>,
     /// Friction slope averaging between sections: 0 = average conveyance (default),
-    /// 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean.
+    /// 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean,
+    /// 4 = program selected (HEC-RAS automatic choice by flow regime and friction slope trend).
     #[serde(default)]
     pub friction_slope_method: Option<u8>,
     /// Critical depth search method: 0 = HEC-RAS parabolic search (`CRIT_PAR`) with automatic
@@ -1489,6 +1490,11 @@ pub enum FrictionSlopeMethod {
     AverageSlope,
     GeometricMean,
     HarmonicMean,
+    /// HEC-RAS "Program Selects Appropriate Method" (plan `Friction Slope Method= 0`):
+    /// average friction slope when current section Sf > preceding section Sf (M1/S1/S2),
+    /// harmonic mean in subcritical flow when Sf <= preceding (M2), and geometric mean
+    /// in supercritical flow when Sf <= preceding (S3/M3).
+    ProgramSelected,
 }
 
 impl FrictionSlopeMethod {
@@ -1497,12 +1503,21 @@ impl FrictionSlopeMethod {
             Some(1) => Self::AverageSlope,
             Some(2) => Self::GeometricMean,
             Some(3) => Self::HarmonicMean,
+            Some(4) => Self::ProgramSelected,
             _ => Self::AverageConveyance,
         }
     }
 
-    /// Representative friction slope, or `None` when there is no conveyance to average.
-    pub(crate) fn slope(self, q1: f64, k1: f64, q2: f64, k2: f64) -> Option<f64> {
+    /// Representative friction slope between preceding section `(q1, k1)` and current section
+    /// `(q2, k2)`, or `None` when there is no conveyance to average.
+    pub(crate) fn slope(
+        self,
+        q1: f64,
+        k1: f64,
+        q2: f64,
+        k2: f64,
+        is_subcritical: bool,
+    ) -> Option<f64> {
         if 0.5 * (k1 + k2) < 1e-9 {
             return None;
         }
@@ -1513,7 +1528,19 @@ impl FrictionSlopeMethod {
             return None;
         }
         let (s1, s2) = ((q1 / k1).powi(2), (q2 / k2).powi(2));
-        Some(match self {
+        let chosen = match self {
+            Self::ProgramSelected => {
+                if s2 > s1 {
+                    Self::AverageSlope
+                } else if is_subcritical {
+                    Self::HarmonicMean
+                } else {
+                    Self::GeometricMean
+                }
+            }
+            other => other,
+        };
+        Some(match chosen {
             Self::AverageSlope => 0.5 * (s1 + s2),
             Self::GeometricMean => (s1 * s2).sqrt(),
             _ if s1 + s2 > 0.0 => 2.0 * s1 * s2 / (s1 + s2),
@@ -1842,7 +1869,9 @@ fn solve_step_varying_flow_outcome_with_options(
             return None;
         }
         let h2 = step_alpha(&row2, use_channel2) * (q2 * q2) / (2.0 * G_METRIC * a2 * a2);
-        let sf = reach.friction.slope(q1, row1.conveyance, q2, row2.conveyance)?;
+        let sf = reach
+            .friction
+            .slope(q1, row1.conveyance, q2, row2.conveyance, is_subcritical)?;
         let hf = reach.weighted_length(q1, &row1, q2, &row2) * sf;
         let (hv_upstream, hv_downstream) = if is_subcritical { (h2, h1) } else { (h1, h2) };
         let c_ec = if hv_downstream > hv_upstream {
@@ -7253,16 +7282,22 @@ mod tests {
 
     #[test]
     fn friction_slope_methods_match_their_definitions() {
-        // Equal discharge, K ratio 2:1 → friction slopes 1 and 4.
-        let slope = |code: u8| {
+        // Equal discharge, K ratio 2:1 -> friction slopes s1 = 1 and s2 = 4 (s2 > s1).
+        let slope = |code: u8, k1: f64, k2: f64, sub: bool| {
             FrictionSlopeMethod::from_option(Some(code))
-                .slope(2.0, 2.0, 2.0, 1.0)
+                .slope(2.0, k1, 2.0, k2, sub)
                 .unwrap()
         };
-        assert!((slope(0) - 16.0 / 9.0).abs() < 1e-12);
-        assert!((slope(1) - 2.5).abs() < 1e-12);
-        assert!((slope(2) - 2.0).abs() < 1e-12);
-        assert!((slope(3) - 1.6).abs() < 1e-12);
+        assert!((slope(0, 2.0, 1.0, true) - 16.0 / 9.0).abs() < 1e-12);
+        assert!((slope(1, 2.0, 1.0, true) - 2.5).abs() < 1e-12);
+        assert!((slope(2, 2.0, 1.0, true) - 2.0).abs() < 1e-12);
+        assert!((slope(3, 2.0, 1.0, true) - 1.6).abs() < 1e-12);
+        // ProgramSelected (code 4): s2 > s1 -> AverageSlope (2.5) in both regimes;
+        // s2 < s1 -> HarmonicMean (1.6) in subcritical, GeometricMean (2.0) in supercritical.
+        assert!((slope(4, 2.0, 1.0, true) - 2.5).abs() < 1e-12);
+        assert!((slope(4, 2.0, 1.0, false) - 2.5).abs() < 1e-12);
+        assert!((slope(4, 1.0, 2.0, true) - 1.6).abs() < 1e-12);
+        assert!((slope(4, 1.0, 2.0, false) - 2.0).abs() < 1e-12);
         assert_eq!(FrictionSlopeMethod::from_option(None), FrictionSlopeMethod::AverageConveyance);
     }
 
@@ -9002,7 +9037,10 @@ mod tests {
         let mut y1 = 2.5;
         for _ in 0..40 {
             let row1 = table_ds.interpolate(y1);
-            let sf = reach.friction.slope(q, row1.conveyance, q, r_lo_row.conveyance).unwrap();
+            let sf = reach
+                .friction
+                .slope(q, row1.conveyance, q, r_lo_row.conveyance, true)
+                .unwrap();
             let hf = 50.0 * sf;
             let hv1 = hv(&row1);
             let ho = 0.1 * (hv(&r_lo_row) - hv1).abs();
@@ -9173,7 +9211,10 @@ mod tests {
             let row1 = table_ds.interpolate(y1);
             let hv1 = row1.alpha * q * q / (2.0 * G_METRIC * row1.area * row1.area);
             let hv2 = row_crit.alpha * q * q / (2.0 * G_METRIC * row_crit.area * row_crit.area);
-            let sf = reach.friction.slope(q, row1.conveyance, q, row_crit.conveyance).unwrap();
+            let sf = reach
+                .friction
+                .slope(q, row1.conveyance, q, row_crit.conveyance, true)
+                .unwrap();
             let eg_req = y1 + hv1 + 10.0 * sf + 0.3 * (hv2 - hv1).abs();
             y1 += 0.5 * ((eg_crit - 0.04) - eg_req);
         }
@@ -9970,7 +10011,10 @@ mod tests {
                 let r2 = geometry_row_at_elevation(&table2, Some(&xs2), y2_val, None, None);
                 let hv1 = r1.alpha * (q / r1.area).powi(2) / (2.0 * G_METRIC);
                 let hv2 = r2.alpha * (q / r2.area).powi(2) / (2.0 * G_METRIC);
-                let sf = reach.friction.slope(q, r1.conveyance, q, r2.conveyance).unwrap();
+                let sf = reach
+                    .friction
+                    .slope(q, r1.conveyance, q, r2.conveyance, false)
+                    .unwrap();
                 let hf = reach.weighted_length(q, &r1, q, &r2) * sf;
                 let c_ec = if hv2 > hv1 { reach.contraction } else { reach.expansion };
                 let ho = c_ec * (hv2 - hv1).abs();

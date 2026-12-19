@@ -592,7 +592,7 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   reach_lengths_left?: number[];
   /** Right overbank distance from each cross section to the next one downstream. */
   reach_lengths_right?: number[];
-  /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean. */
+  /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean, 4 = program selected (HEC-RAS automatic). */
   friction_slope_method?: number;
 }
 
