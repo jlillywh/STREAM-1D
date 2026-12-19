@@ -54,6 +54,7 @@ class CrossSection:
     banks: tuple[float, float]
     exp_contr: tuple[float, float] = (0.3, 0.1)
     description: str = ""
+    horiz_n: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,7 +136,8 @@ def write_geometry(
         lines.extend(format_fixed8_lines(flat_se, per_line=10))
 
         flat_mann = [v for sta, n in xs.mann for v in (sta, n, 0.0)]
-        lines.append(f"#Mann= {len(xs.mann)} , 0 , 0 ")
+        horiz_flag = -1 if xs.horiz_n else 0
+        lines.append(f"#Mann= {len(xs.mann)} ,{horiz_flag:2d} , 0 ")
         lines.extend(format_fixed8_lines(flat_mann, per_line=9))
 
         lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
@@ -1432,6 +1434,487 @@ def build_a05(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _write_a06_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    dn_slope: float,
+) -> Path:
+    """Write one A06 project (.prj, .g01, .f01, .p01) and clear stale HDFs."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A06"
+    river = "VarNChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a06_overbank_n(work_root: Path = WORK_ROOT) -> Path:
+    """A06 case 1: multiple n values in LOB and ROB (on/off vertices, terrace step), single channel n."""
+    reach_lengths = [
+        (320.0, 500.0, 660.0),
+        (280.0, 500.0, 700.0),
+        (580.0, 500.0, 340.0),
+        (660.0, 500.0, 290.0),
+        (400.0, 500.0, 520.0),
+        (300.0, 500.0, 640.0),
+        (620.0, 500.0, 310.0),
+        (450.0, 500.0, 480.0),
+        (340.0, 500.0, 620.0),
+        (520.0, 500.0, 380.0),
+    ]
+    n_sec = len(reach_lengths) + 1
+    s0 = 0.0005
+    z_down = 100.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * 500.0
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = reach_lengths[k] if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        # LOB: wall 0..20, upper terrace 20..120, steep 1.5H:1V drop 120..123 (2 ft drop), lower LOB 123..260
+        # Channel: banks 260..304 (2H:1V, depth 5, bottom width 24 -> 260, 270, 294, 304)
+        # ROB: lower ROB 304..440, steep 1.5H:1V rise 440..443 (2 ft rise), upper terrace 443..574, wall 574..594
+        pts = [
+            (0.0, round(z0 + 80.0, 4)),
+            (20.0, round(z0 + 8.5, 4)),
+            (120.0, round(z0 + 7.8, 4)),
+            (123.0, round(z0 + 5.8, 4)),
+            (260.0, round(z0 + 5.0, 4)),
+            (270.0, z0),
+            (294.0, z0),
+            (304.0, round(z0 + 5.0, 4)),
+            (440.0, round(z0 + 5.8, 4)),
+            (443.0, round(z0 + 7.8, 4)),
+            (574.0, round(z0 + 8.6, 4)),
+            (594.0, round(z0 + 80.0, 4)),
+        ]
+        # Include n-breaks both on vertices (120, 260, 304, 443) and mid-segment (185, 370, 505)
+        mann = [
+            (0.0, 0.045),
+            (120.0, 0.110),
+            (185.0, 0.065),
+            (260.0, 0.030),
+            (304.0, 0.055),
+            (370.0, 0.125),
+            (443.0, 0.080),
+            (505.0, 0.042),
+        ]
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=mann,
+                banks=(260.0, 304.0),
+                exp_contr=(0.3, 0.1),
+                horiz_n=True,
+            )
+        )
+    return _write_a06_project(
+        work_root / "lad_A06_overbank_n",
+        "A06 Multiple Overbank n Values",
+        "A06_OBn",
+        sections,
+        flows=[150.0, 500.0, 1200.0, 3000.0, 8000.0, 20000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a06_chan_steep_comp(work_root: Path = WORK_ROOT) -> Path:
+    """A06 case 2: multiple n values inside steep-sided main channel (composite n) and overbanks."""
+    n_sec = 11
+    dx = 450.0
+    s0 = 0.0006
+    z_down = 100.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        # Alternate between 1.5H:1V (4 channel n zones) and 2H:1V wide bed (2 channel n zones at mid-bed)
+        if k % 2 == 0:
+            # 1.5H:1V banks, bank height 6 ft (run 9 ft), bottom width 30 ft
+            # LOB 0..20..180, Ch 180..189..219..228, ROB 228..388..408
+            pts = [
+                (0.0, round(z0 + 80.0, 4)),
+                (20.0, round(z0 + 7.5, 4)),
+                (180.0, round(z0 + 6.0, 4)),
+                (189.0, z0),
+                (219.0, z0),
+                (228.0, round(z0 + 6.0, 4)),
+                (388.0, round(z0 + 7.5, 4)),
+                (408.0, round(z0 + 80.0, 4)),
+            ]
+            mann = [
+                (0.0, 0.085),
+                (100.0, 0.050),
+                (180.0, 0.060),
+                (189.0, 0.025),
+                (204.0, 0.042),
+                (219.0, 0.055),
+                (228.0, 0.065),
+                (310.0, 0.110),
+            ]
+            banks = (180.0, 228.0)
+        else:
+            # 2H:1V banks, bank height 6 ft (run 12 ft), wide bottom 44 ft -> bank-to-mid-bed = 34 ft > 5*6 = 30 ft!
+            # LOB 0..20..180, Ch 180..192..236..248, ROB 248..408..428
+            pts = [
+                (0.0, round(z0 + 80.0, 4)),
+                (20.0, round(z0 + 7.5, 4)),
+                (180.0, round(z0 + 6.0, 4)),
+                (192.0, z0),
+                (236.0, z0),
+                (248.0, round(z0 + 6.0, 4)),
+                (408.0, round(z0 + 7.5, 4)),
+                (428.0, round(z0 + 80.0, 4)),
+            ]
+            mann = [
+                (0.0, 0.085),
+                (100.0, 0.050),
+                (180.0, 0.025),
+                (214.0, 0.055),
+                (248.0, 0.065),
+                (330.0, 0.110),
+            ]
+            banks = (180.0, 248.0)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                horiz_n=True,
+            )
+        )
+    return _write_a06_project(
+        work_root / "lad_A06_chan_steep_comp",
+        "A06 Steep Channel Banks - Composite n and Overbank n",
+        "A06_Steep",
+        sections,
+        flows=[100.0, 400.0, 1000.0, 2500.0, 7000.0, 18000.0],
+        dn_slope=0.0006,
+    )
+
+
+def build_a06_chan_flat_subdiv(work_root: Path = WORK_ROOT) -> Path:
+    """A06 case 3: multiple n values inside flat-sided main channel (>5H:1V, subdivided) and overbanks."""
+    n_sec = 11
+    dx = 450.0
+    s0 = 0.0005
+    z_down = 100.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        # Left bank 7H:1V (rise 5 -> run 35), bottom 30, right bank 6H:1V (rise 5 -> run 30)
+        # LOB 0..20..180, Ch 180..215..245..275, ROB 275..435..455
+        pts = [
+            (0.0, round(z0 + 80.0, 4)),
+            (20.0, round(z0 + 6.5, 4)),
+            (180.0, round(z0 + 5.0, 4)),
+            (215.0, z0),
+            (245.0, z0),
+            (275.0, round(z0 + 5.0, 4)),
+            (435.0, round(z0 + 6.5, 4)),
+            (455.0, round(z0 + 80.0, 4)),
+        ]
+        mann = [
+            (0.0, 0.090),
+            (100.0, 0.055),
+            (180.0, 0.060),
+            (215.0, 0.024),
+            (230.0, 0.045),
+            (245.0, 0.055),
+            (275.0, 0.050),
+            (355.0, 0.100),
+        ]
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=mann,
+                banks=(180.0, 275.0),
+                exp_contr=(0.3, 0.1),
+                horiz_n=True,
+            )
+        )
+    return _write_a06_project(
+        work_root / "lad_A06_chan_flat_subdiv",
+        "A06 Flat Channel Banks - Subdivided Channel n and Overbank n",
+        "A06_Flat",
+        sections,
+        flows=[100.0, 400.0, 1200.0, 3500.0, 9000.0, 22000.0],
+        dn_slope=0.0012,
+    )
+
+
+def build_a06_threshold_mixed(work_root: Path = WORK_ROOT) -> Path:
+    """A06 case 4: 12 sections probing HEC-RAS 5H:1V composite-n trigger and n-break edge cases."""
+    n_sec = 12
+    dx = 350.0
+    s0 = 0.0005
+    z_down = 100.0
+    sections: list[CrossSection] = []
+
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        z_top = round(z0 + 80.0, 4)
+
+        if k == 0:
+            # Steep 2H:1V banks, wide flat bed (60 ft), single n-break at mid-bed (chord 8:1, bank 2:1)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (160.0, z0), (220.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.025), (190.0, 0.060), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 1:
+            # Asymmetric banks: left 2H:1V (steep), right 8H:1V (flat)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (160.0, z0), (190.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.060), (160.0, 0.025), (190.0, 0.050), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 2:
+            # Asymmetric banks: left 8H:1V (flat), right 2H:1V (steep)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (190.0, z0), (220.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.050), (190.0, 0.025), (220.0, 0.060), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 3:
+            # Exact 5.0H:1V banks on both sides
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (175.0, z0), (205.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.060), (175.0, 0.025), (205.0, 0.055), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 4:
+            # Just steeper than 5:1 (4.8H:1V banks: run 24, rise 5)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (174.0, z0), (206.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.060), (174.0, 0.025), (206.0, 0.055), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 5:
+            # Just flatter than 5:1 (5.2H:1V banks: run 26, rise 5)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (176.0, z0), (204.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.060), (176.0, 0.025), (204.0, 0.055), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 6:
+            # Flat outer banks (7H:1V) + steep inner low-flow notch (1.5H:1V) inside channel
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (171.0, round(z0 + 2.0, 4)), (174.0, z0), (206.0, z0),
+                (209.0, round(z0 + 2.0, 4)), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.055), (174.0, 0.025), (206.0, 0.055), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 7:
+            # Vertical channel banks (0H:1V) with multiple n values inside the channel
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (150.0, z0), (210.0, z0), (210.0, round(z0 + 5.0, 4)),
+                (340.0, round(z0 + 6.5, 4)), (360.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.050), (180.0, 0.025), (210.0, 0.075)]
+            banks = (150.0, 210.0)
+        elif k == 8:
+            # Two-tier bank: upper 3 ft is steep (1.5H:1V), lower 2.5 ft is flat (7H:1V)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 7.0, 4)), (150.0, round(z0 + 5.5, 4)),
+                (154.5, round(z0 + 2.5, 4)), (172.0, z0), (208.0, z0),
+                (225.5, round(z0 + 2.5, 4)), (230.0, round(z0 + 5.5, 4)),
+                (360.0, round(z0 + 7.0, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.055), (172.0, 0.025), (208.0, 0.050), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 9:
+            # Two-tier bank reversed: upper 3 ft is flat (7H:1V), lower 2.5 ft is steep (1.5H:1V)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 7.0, 4)), (150.0, round(z0 + 5.5, 4)),
+                (171.0, round(z0 + 2.5, 4)), (174.75, z0), (205.25, z0),
+                (209.0, round(z0 + 2.5, 4)), (230.0, round(z0 + 5.5, 4)),
+                (360.0, round(z0 + 7.0, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.080), (150.0, 0.055), (190.0, 0.025), (230.0, 0.075)]
+            banks = (150.0, 230.0)
+        elif k == 10:
+            # n-stations NOT coinciding with bank stations (150, 230)
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (160.0, z0), (220.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.085), (160.0, 0.028), (220.0, 0.050), (300.0, 0.095)]
+            banks = (150.0, 230.0)
+        else:
+            # k == 11: Steep 2H:1V banks, n-breaks mid-segment in channel and overbanks
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (160.0, z0), (220.0, z0), (230.0, round(z0 + 5.0, 4)),
+                (360.0, round(z0 + 6.5, 4)), (380.0, z_top),
+            ]
+            mann = [(0.0, 0.090), (85.0, 0.055), (155.0, 0.026), (195.0, 0.044), (225.0, 0.062), (295.0, 0.105)]
+            banks = (150.0, 230.0)
+
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                horiz_n=True,
+            )
+        )
+
+    return _write_a06_project(
+        work_root / "lad_A06_threshold_mixed",
+        "A06 Composite n Trigger Threshold and Edge Cases",
+        "A06_Mixed",
+        sections,
+        flows=[60.0, 250.0, 800.0, 2200.0, 6000.0, 16000.0],
+        dn_slope=0.00025,
+    )
+
+
+def build_a06_curbs_and_pure(work_root: Path = WORK_ROOT) -> Path:
+    """A06 case 5: pure channels (steep composite vs flat subdivided), vertical curbs at n breaks, and overbank swales."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    sections: list[CrossSection] = []
+
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        z_top = round(z0 + 80.0, 4)
+
+        mode = k % 4
+        if mode == 0:
+            # Pure steep 1.5H:1V channel (no overbanks), 4 distinct n values -> composite n
+            pts = [(0.0, round(z0 + 40.0, 4)), (60.0, z0), (110.0, z0), (170.0, round(z0 + 40.0, 4))]
+            mann = [(0.0, 0.060), (60.0, 0.025), (85.0, 0.045), (110.0, 0.055)]
+            banks = (0.0, 170.0)
+        elif mode == 1:
+            # Pure flat 6H:1V channel (no overbanks), 4 distinct n values -> subdivided channel
+            pts = [(0.0, round(z0 + 40.0, 4)), (240.0, z0), (290.0, z0), (530.0, round(z0 + 40.0, 4))]
+            mann = [(0.0, 0.060), (240.0, 0.025), (265.0, 0.045), (290.0, 0.055)]
+            banks = (0.0, 530.0)
+        elif mode == 2:
+            # Vertical curbs inside channel (180, 210) and inside LOB/ROB (80, 310) with n changing at curbs
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 8.0, 4)), (80.0, round(z0 + 7.5, 4)),
+                (80.0, round(z0 + 5.2, 4)), (150.0, round(z0 + 5.0, 4)),
+                (180.0, round(z0 + 3.0, 4)), (180.0, z0), (210.0, z0),
+                (210.0, round(z0 + 3.0, 4)), (240.0, round(z0 + 5.0, 4)),
+                (310.0, round(z0 + 5.2, 4)), (310.0, round(z0 + 7.5, 4)),
+                (370.0, round(z0 + 8.0, 4)), (390.0, z_top),
+            ]
+            mann = [
+                (0.0, 0.110), (80.0, 0.050), (150.0, 0.060), (180.0, 0.025),
+                (210.0, 0.055), (240.0, 0.048), (310.0, 0.105),
+            ]
+            banks = (150.0, 240.0)
+        else:
+            # Overbank swales (dry humps in LOB and ROB) + steep 2H:1V composite-n channel
+            pts = [
+                (0.0, z_top), (20.0, round(z0 + 7.5, 4)), (50.0, round(z0 + 5.2, 4)),
+                (80.0, round(z0 + 5.2, 4)), (100.0, round(z0 + 6.5, 4)), (150.0, round(z0 + 5.0, 4)),
+                (160.0, z0), (200.0, z0), (210.0, round(z0 + 5.0, 4)),
+                (260.0, round(z0 + 6.5, 4)), (285.0, round(z0 + 5.3, 4)), (325.0, round(z0 + 7.5, 4)),
+                (345.0, z_top),
+            ]
+            mann = [
+                (0.0, 0.095), (65.0, 0.045), (125.0, 0.075), (150.0, 0.058),
+                (160.0, 0.026), (180.0, 0.042), (200.0, 0.055), (210.0, 0.052), (275.0, 0.110),
+            ]
+            banks = (150.0, 210.0)
+
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                horiz_n=True,
+            )
+        )
+
+    return _write_a06_project(
+        work_root / "lad_A06_curbs_and_pure",
+        "A06 Pure Channels, Vertical Curbs, and Overbank Swales",
+        "A06_CurbPur",
+        sections,
+        flows=[100.0, 500.0, 1500.0, 4000.0, 10000.0, 22000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a06(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A06: n changing inside the channel and the overbanks (composite n and subdivision)."""
+    return [
+        build_a06_overbank_n(work_root=work_root),
+        build_a06_chan_steep_comp(work_root=work_root),
+        build_a06_chan_flat_subdiv(work_root=work_root),
+        build_a06_threshold_mixed(work_root=work_root),
+        build_a06_curbs_and_pure(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -1439,6 +1922,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A03": build_a03,
     "A04": build_a04,
     "A05": build_a05,
+    "A06": build_a06,
     "A16": build_a16,
 }
 
