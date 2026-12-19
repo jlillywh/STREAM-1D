@@ -958,15 +958,20 @@ fn minimum_energy_depth(
 /// Depth of critical flow via HEC-RAS's slice/secant method (`CRIT_SEC`, Hydraulic Reference
 /// Manual Ch. 2).
 ///
-/// Slices each elevation segment (partitioned at active levee crest elevations) into uniform
-/// ~25-slice intervals matching HEC-RAS's secant table so sub-slice geometry ripples cannot
-/// create spurious minima, and returns the first (lowest-elevation) smooth interior local minimum
-/// (`E[k] <= E[k-1] && E[k] < E[k+1]`), refined by ternary search within `[w[k-1], w[k+1]]`.
-/// Falls back to [`minimum_energy_depth`] if no interior local minimum exists.
+/// Slices each elevation segment (partitioned at active levee crest and non-permanent ineffective
+/// trigger elevations) into uniform ~25-slice intervals matching HEC-RAS's secant table so
+/// sub-slice geometry ripples cannot create spurious minima, and returns the first
+/// (lowest-elevation) valid local minimum. At each discontinuity break `zl`, HEC-RAS's `CRIT_SEC`
+/// evaluates the 0.01 ft secant cliff offset `dw = h * s2 / (s2 - s1)` (`h = 0.01 ft`,
+/// `s1 = (E(zl + h) - E(zl-)) / h`, `s2 = (E(zl + 2h) - E(zl + h)) / h`), filtering out cliff
+/// minima within `4 * crit_tol` of `zl` as break artifacts unless no valid minimum exists
+/// anywhere in the section (verified against HEC-RAS 7.0.2 level-6 logs across `Critical Tol`
+/// 0.0001..0.00021 ft). Falls back to the lowest-energy cliff minimum or [`minimum_energy_depth`].
 fn smooth_minimum_energy_depth(
     table: &GeometryTable,
     xs_metric: Option<&CrossSection>,
     q: f64,
+    crit_tol_m: f64,
 ) -> Option<f64> {
     let energy = |elev: f64| {
         let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
@@ -988,86 +993,168 @@ fn smooth_minimum_energy_depth(
     let z_max = rows[rows.len() - 1].elevation;
     let eps = 0.005 * FT_TO_M;
 
-    // Build continuous elevation segments split at active levee crest elevations and the survey top,
-    // matching HEC-RAS's CRIT_SEC slice table (25 intervals inside the surveyed section, plus
-    // extrapolated vertical-wall range above the survey top when needed).
+    // Build continuous elevation regions split only at true discontinuities (active levee crests,
+    // non-permanent ineffective triggers, and the survey top), matching HEC-RAS's CRIT_SEC slice
+    // table: 35 slices across the lower channel zone (z_min .. z_min + 1.5 * bank_height) and 15
+    // slices above it in one contiguous slice grid so a minimum near z_chan_top is never missed.
+    let bank_min_elev = xs_metric
+        .and_then(|xs| xs.min_bank_elevation())
+        .or(table.bank_min)
+        .filter(|&b| b.is_finite() && b > z_min + 0.5 && b < z_survey_max - 0.5);
+    let chan_zone_top = bank_min_elev
+        .map(|b| z_min + 1.5 * (b - z_min))
+        .filter(|&z| z > z_min + 4.0 * eps && z < z_survey_max - 4.0 * eps);
+
     let mut breaks: Vec<f64> = [table.levee_left, table.levee_right]
         .into_iter()
         .flatten()
         .filter_map(|(x, z)| z.or_else(|| xs_metric.and_then(|xs| xs.ground_elevation_at(x))))
         .filter(|&z| z.is_finite() && z > z_min + 4.0 * eps && z < z_survey_max - 4.0 * eps)
         .collect();
+    if let Some(xs) = xs_metric {
+        if let Some(ref ineff) = xs.ineffective_flow_areas {
+            breaks.extend(
+                ineff
+                    .non_permanent_elevations()
+                    .filter(|&z| z.is_finite() && z > z_min + 4.0 * eps && z < z_survey_max - 4.0 * eps),
+            );
+        }
+    }
     breaks.sort_by(f64::total_cmp);
     breaks.dedup_by(|a, b| (*a - *b).abs() < 4.0 * eps);
 
-    let mut segments: Vec<(f64, f64, usize)> = Vec::new();
-    let mut lo = z_min + eps;
-    for zl in breaks {
-        if zl - eps > lo + 2.0 * eps {
-            segments.push((lo, zl - eps, 24));
+    let push_uniform = |grid: &mut Vec<f64>, a: f64, b: f64, n: usize| {
+        if n == 0 || b - a <= 1e-6 {
+            return;
         }
+        let start = if grid.is_empty() { 0 } else { 1 };
+        let step = (b - a) / n as f64;
+        for k in start..=n {
+            grid.push((a + k as f64 * step).min(b));
+        }
+    };
+
+    let mut regions: Vec<(Vec<f64>, Option<f64>)> = Vec::new();
+    let mut lo = z_min + eps;
+    for (idx, zl) in breaks.into_iter().enumerate() {
+        let mut grid = Vec::new();
+        let hi = zl - eps;
+        if hi > lo + 2.0 * eps {
+            if idx == 0 {
+                if let Some(zt) = chan_zone_top {
+                    if hi >= zt + 1.4 * FT_TO_M {
+                        push_uniform(&mut grid, lo, zt, 35);
+                        push_uniform(&mut grid, zt, hi, 15);
+                    } else if hi < zt {
+                        let n = (35.0 * (hi - lo) / (zt - lo)).floor().clamp(15.0, 35.0) as usize;
+                        push_uniform(&mut grid, lo, hi, n);
+                    } else {
+                        push_uniform(&mut grid, lo, hi, 35);
+                    }
+                } else {
+                    push_uniform(&mut grid, lo, hi, 24);
+                }
+            } else {
+                push_uniform(&mut grid, lo, hi, 15);
+            }
+        }
+        regions.push((grid, Some(zl)));
         lo = zl + eps;
     }
     if z_survey_max > lo + 2.0 * eps {
-        let bank_top = xs_metric
-            .and_then(|xs| xs.min_bank_elevation())
-            .or(table.bank_min)
-            .filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
+        let mut grid = Vec::new();
+        let bank_top = bank_min_elev.filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
         if let Some(bt) = bank_top {
-            segments.push((lo, bt, 20));
-            segments.push((bt, z_survey_max, 25));
+            push_uniform(&mut grid, lo, bt, 20);
+            push_uniform(&mut grid, bt, z_survey_max, 25);
         } else {
-            segments.push((lo, z_survey_max, 25));
+            push_uniform(&mut grid, lo, z_survey_max, 25);
         }
+        regions.push((grid, None));
         lo = z_survey_max;
     }
     if z_max > lo + 2.0 * eps {
-        segments.push((lo, z_max, 25));
+        let mut grid = Vec::new();
+        push_uniform(&mut grid, lo, z_max, 25);
+        regions.push((grid, None));
     }
 
-    for (seg_lo, seg_hi, n_slices) in segments {
-        let step = (seg_hi - seg_lo) / n_slices as f64;
-        if step <= 1e-6 {
-            continue;
-        }
-        let samples: Vec<(f64, f64)> = (0..=n_slices)
-            .map(|k| {
-                let w = (seg_lo + k as f64 * step).min(seg_hi);
-                (w, energy(w))
-            })
-            .collect();
-        let refine_interval = |mut low: f64, mut high: f64| {
-            for _ in 0..50 {
-                let third = (high - low) / 3.0;
-                if energy(low + third) < energy(high - third) {
-                    high -= third;
-                } else {
-                    low += third;
+    let cliff_h = 0.01 * FT_TO_M;
+    let cliff_tol = 4.0 * crit_tol_m;
+    let mut cliff_fallback: Option<(f64, f64)> = None;
+
+    for (grid, break_after) in regions {
+        if grid.len() >= 3 {
+            let samples: Vec<(f64, f64)> = grid.into_iter().map(|w| (w, energy(w))).collect();
+            let refine_interval = |mut low: f64, mut high: f64| {
+                for _ in 0..50 {
+                    let third = (high - low) / 3.0;
+                    if energy(low + third) < energy(high - third) {
+                        high -= third;
+                    } else {
+                        low += third;
+                    }
+                }
+                0.5 * (low + high)
+            };
+            // Check for a smooth local minimum inside the first sub-interval (e.g. just above a
+            // levee crest where the true minimum lies within one slice of the levee elevation).
+            if samples[0].1.is_finite()
+                && samples[1].1.is_finite()
+                && samples[0].1 < samples[1].1
+            {
+                let w_min = refine_interval(samples[0].0, samples[1].0);
+                if w_min > samples[0].0 + 1e-4 && energy(w_min) < samples[0].1 {
+                    return Some(w_min - z_min);
                 }
             }
-            0.5 * (low + high)
-        };
-        // Check for a smooth local minimum inside the first sub-interval (e.g. just above a levee
-        // crest where the true minimum lies within one slice of the levee elevation).
-        if samples[0].1.is_finite() && samples[1].1.is_finite() && samples[0].1 < samples[1].1 {
-            let w_min = refine_interval(samples[0].0, samples[1].0);
-            if w_min > samples[0].0 + 1e-4 && energy(w_min) < samples[0].1 {
-                return Some(w_min - z_min);
+            for k in 1..samples.len() - 1 {
+                let e_prev = samples[k - 1].1;
+                let e_curr = samples[k].1;
+                let e_next = samples[k + 1].1;
+                if e_curr.is_finite()
+                    && e_prev.is_finite()
+                    && e_next.is_finite()
+                    && e_curr <= e_prev
+                    && e_curr < e_next
+                {
+                    return Some(refine_interval(samples[k - 1].0, samples[k + 1].0) - z_min);
+                }
             }
         }
-        for k in 1..n_slices {
-            let e_prev = samples[k - 1].1;
-            let e_curr = samples[k].1;
-            let e_next = samples[k + 1].1;
-            if e_curr.is_finite()
-                && e_prev.is_finite()
-                && e_next.is_finite()
-                && e_curr <= e_prev
-                && e_curr < e_next
+        if let Some(zl) = break_after {
+            let e0 = energy(zl - 1e-7);
+            let e_plus = energy(zl + 1e-7);
+            let e1 = energy(zl + cliff_h);
+            let e2 = energy(zl + 2.0 * cliff_h);
+            if e0.is_finite()
+                && e_plus.is_finite()
+                && e1.is_finite()
+                && e2.is_finite()
+                && e_plus < e0
+                && e_plus < e1
+                && e1 < e2
             {
-                return Some(refine_interval(samples[k - 1].0, samples[k + 1].0) - z_min);
+                let s1 = (e1 - e0) / cliff_h;
+                let s2 = (e2 - e1) / cliff_h;
+                if s1 < 0.0 && s2 > 0.0 {
+                    let dw = cliff_h * s2 / (s2 - s1);
+                    let w_cand = zl + dw;
+                    if dw > cliff_tol {
+                        return Some(w_cand - z_min);
+                    }
+                    let e_cand = energy(w_cand);
+                    if e_cand.is_finite()
+                        && cliff_fallback.is_none_or(|(_, best_e)| e_cand < best_e)
+                    {
+                        cliff_fallback = Some((w_cand, e_cand));
+                    }
+                }
             }
         }
+    }
+    if let Some((w_cliff, _)) = cliff_fallback {
+        return Some(w_cliff - z_min);
     }
     minimum_energy_depth(table, xs_metric, q)
 }
@@ -1124,9 +1211,15 @@ fn solve_critical_depth_with_options(
     let has_levee = table.levee_left.is_some() || table.levee_right.is_some();
     let has_blocked = xs_metric
         .is_some_and(|xs| xs.blocked_obstructions.as_ref().is_some_and(|b| !b.is_empty()));
-    // Per HEC-RAS Ch. 2 and Level-6 Wailupe logs, sections with levees or blocked obstructions
-    // bypass parabolic CRIT_PAR and use slice/secant critical-depth search.
-    let force_secant = has_levee || has_blocked;
+    let has_nonperm_ineff = xs_metric.is_some_and(|xs| {
+        xs.ineffective_flow_areas
+            .as_ref()
+            .is_some_and(|i| i.has_non_permanent())
+    });
+    // Per HEC-RAS Ch. 2 and Level-6 logs (Wailupe and A08), sections with levees, blocked
+    // obstructions, or non-permanent ineffective areas bypass parabolic CRIT_PAR and use
+    // slice/secant critical-depth search; permanent-only ineffective areas stay on CRIT_PAR.
+    let force_secant = has_levee || has_blocked || has_nonperm_ineff;
     let needs_dynamic = xs_metric.is_some_and(|xs| section_needs_dynamic_geometry(xs, None));
     // With alpha = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
     // Steady profile runs with HEC-RAS Parabolic Critical Depth still execute CRIT_PAR on all
@@ -1180,7 +1273,7 @@ fn solve_critical_depth_with_options(
 
     if needs_energy_min {
         let fallback_depth = if force_secant {
-            smooth_minimum_energy_depth(table, xs_metric, q)
+            smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m)
         } else {
             minimum_energy_depth(table, xs_metric, q)
         };
@@ -1337,8 +1430,11 @@ fn solve_normal_depth(
         let mid = 0.5 * (lo + hi);
         let km = k_at(mid);
         let rel = (km - target_k).abs() / target_k;
-        if rel <= 0.001 || (hi - lo).abs() < 1e-9 {
+        if rel <= 0.001 {
             return mid;
+        }
+        if (hi - lo).abs() < 1e-9 {
+            break;
         }
         if km < target_k {
             lo = mid;
@@ -1365,8 +1461,11 @@ fn solve_normal_depth(
             0.5 * (lo + hi)
         };
         let kw = k_at(w);
-        if (kw - target_k).abs() <= 0.001 * target_k || (hi - lo).abs() < 1e-9 {
+        if (kw - target_k).abs() <= 0.001 * target_k {
             return w;
+        }
+        if (hi - lo).abs() < 1e-9 {
+            break;
         }
         if kw < target_k {
             lo = w;
@@ -1376,7 +1475,23 @@ fn solve_normal_depth(
             khi = kw;
         }
     }
-    0.5 * (lo + hi)
+    let mid = 0.5 * (lo + hi);
+    if (klo - target_k).abs() <= 0.001 * target_k {
+        return lo;
+    }
+    if (khi - target_k).abs() <= 0.001 * target_k {
+        return hi;
+    }
+    if (k_at(mid) - target_k).abs() <= 0.001 * target_k {
+        return mid;
+    }
+    // HEC-RAS STRWSE defaults to critical depth (WENT CRITICAL? T) when normal depth cannot
+    // converge within 0.1% of target conveyance, e.g. when target K falls inside a conveyance
+    // jump at a non-permanent ineffective trigger elevation.
+    if let Some(wc) = critical_wsel.filter(|wc| wc.is_finite() && *wc > y_min) {
+        return wc;
+    }
+    mid
 }
 
 /// Solves normal depth (yn) for a given cross section lookup table.
@@ -10424,12 +10539,97 @@ mod tests {
         };
         let table = xs.generate_lookup_table_with_levees(100, None, Some((20.0, Some(3.0))));
         let q = 400.0;
-        let yc = smooth_minimum_energy_depth(&table, Some(&xs), q).expect("critical depth");
+        let yc = smooth_minimum_energy_depth(&table, Some(&xs), q, 0.01 * FT_TO_M)
+            .expect("critical depth");
         // First minimum sits near ~3.86 m (below the 3.9 m second floodplain terrace, which creates
         // a second local minimum near ~4.31 m).
         assert!(
             yc > 3.70 && yc < 3.95,
             "expected first critical depth near 3.86 m below 3.9 m terrace, got {yc:.4} m"
+        );
+    }
+
+    #[test]
+    fn crit_sec_cliff_filter_matches_four_times_critical_tol() {
+        // lad_A08_blocks_nonperm RS 400 (Q = 4500 cfs): two non-permanent ineffective blocks at
+        // 108.20 ft and 110.20 ft create two cliff minima with dw = 0.000040 ft and 0.000770 ft.
+        // HEC-RAS 7.0.2 CRIT_SEC filters cliffs with dw <= 4 * crit_tol:
+        //   crit_tol = 0.00019 ft (4 * tol = 0.00076 ft): selects 110.200768 ft
+        //   crit_tol = 0.00020 ft (4 * tol = 0.00080 ft): filters both, falls back to 108.200035 ft
+        let z0 = 100.2_f64;
+        let xs = CrossSection {
+            station: 400.0,
+            x: vec![0.0, 20.0, 120.0, 220.0, 230.0, 260.0, 270.0, 370.0, 470.0, 490.0],
+            y: vec![
+                z0 + 50.0,
+                z0 + 7.5,
+                z0 + 6.0,
+                z0 + 5.0,
+                z0,
+                z0,
+                z0 + 5.0,
+                z0 + 6.0,
+                z0 + 7.5,
+                z0 + 50.0,
+            ],
+            n_stations: vec![0.0, 220.0, 270.0],
+            n_values: vec![0.055, 0.030, 0.065],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![
+                true, true, true, false, false, false, false, true, true, true,
+            ]),
+            ineffective_flow_areas: Some(IneffectiveFlowAreas {
+                left_blocks: vec![
+                    crate::geometry::IneffectiveBlock {
+                        station: 150.0,
+                        elevation: 110.2,
+                        start: Some(0.0),
+                        permanent: false,
+                    },
+                    crate::geometry::IneffectiveBlock {
+                        station: 255.0,
+                        elevation: 108.2,
+                        start: Some(235.0),
+                        permanent: false,
+                    },
+                ],
+                right_blocks: vec![],
+            }),
+            ..Default::default()
+        };
+        let xs_m = xs.to_metric();
+        let table = xs_m.generate_lookup_table(100);
+        let q_m = 4500.0 * CFS_TO_CMS;
+
+        let yc_tight = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00019 * FT_TO_M)
+            .expect("critical depth at 0.00019 ft");
+        let ws_tight_ft = (table.rows[0].elevation + yc_tight) / FT_TO_M;
+        assert!(
+            (ws_tight_ft - 110.200768).abs() < 1e-4,
+            "expected 110.200768 ft at crit_tol=0.00019, got {ws_tight_ft:.6} ft"
+        );
+
+        let yc_filtered = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00020 * FT_TO_M)
+            .expect("critical depth at 0.00020 ft");
+        let ws_filtered_ft = (table.rows[0].elevation + yc_filtered) / FT_TO_M;
+        assert!(
+            (ws_filtered_ft - 108.200035).abs() < 1e-4,
+            "expected 108.200035 ft at crit_tol=0.00020, got {ws_filtered_ft:.6} ft"
+        );
+
+        // At Q = 3200 cfs on the same section, a smooth local minimum sits at 108.05 ft
+        // (0.15 ft below the 108.20 ft trigger); HEC-RAS CRIT_SEC finds 108.05 ft.
+        let yc_3200 = smooth_minimum_energy_depth(
+            &table,
+            Some(&xs_m),
+            3200.0 * CFS_TO_CMS,
+            0.0001 * FT_TO_M,
+        )
+        .expect("critical depth at Q=3200 cfs");
+        let ws_3200_ft = (table.rows[0].elevation + yc_3200) / FT_TO_M;
+        assert!(
+            (ws_3200_ft - 108.05).abs() < 0.01,
+            "expected ~108.05 ft at Q=3200 cfs, got {ws_3200_ft:.6} ft"
         );
     }
 

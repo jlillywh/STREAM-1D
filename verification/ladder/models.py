@@ -32,6 +32,13 @@ def fmt8(val: float) -> str:
     return f"{s:>8s}"
 
 
+def fmt8_opt(val: float | None) -> str:
+    """Format an optional number in an 8-character HEC-RAS fixed-width field."""
+    if val is None:
+        return " " * 8
+    return fmt8(val)
+
+
 def format_fixed8_lines(values: Sequence[float], per_line: int = 10) -> list[str]:
     lines: list[str] = []
     for i in range(0, len(values), per_line):
@@ -40,9 +47,25 @@ def format_fixed8_lines(values: Sequence[float], per_line: int = 10) -> list[str
     return lines
 
 
+def format_fixed8_opt_lines(values: Sequence[float | None], per_line: int = 9) -> list[str]:
+    lines: list[str] = []
+    for i in range(0, len(values), per_line):
+        chunk = values[i : i + per_line]
+        lines.append("".join(fmt8_opt(v) for v in chunk))
+    return lines
+
+
 def write_crlf(path: Path, lines: Sequence[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((CRLF.join(lines) + CRLF).encode("utf-8"))
+
+
+@dataclass(frozen=True)
+class IneffectiveArea:
+    left_sta: float | None
+    right_sta: float | None
+    elev: float | None
+    permanent: bool = False
 
 
 @dataclass(frozen=True)
@@ -55,6 +78,8 @@ class CrossSection:
     exp_contr: tuple[float, float] = (0.3, 0.1)
     description: str = ""
     horiz_n: bool = False
+    ineff: tuple[IneffectiveArea, ...] = ()
+    ineff_blocks_mode: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +164,18 @@ def write_geometry(
         horiz_flag = -1 if xs.horiz_n else 0
         lines.append(f"#Mann= {len(xs.mann)} ,{horiz_flag:2d} , 0 ")
         lines.extend(format_fixed8_lines(flat_mann, per_line=9))
+
+        if xs.ineff:
+            mode_flag = -1 if xs.ineff_blocks_mode else 0
+            lines.append(f"#XS Ineff= {len(xs.ineff)} ,{mode_flag:2d} ")
+            flat_ineff: list[float | None] = []
+            for blk in xs.ineff:
+                flat_ineff.extend((blk.left_sta, blk.right_sta, blk.elev))
+            lines.extend(format_fixed8_opt_lines(flat_ineff, per_line=9))
+            lines.append("Permanent Ineff=")
+            perm_flags = [f"{('T' if blk.permanent else 'F'):>8s}" for blk in xs.ineff]
+            for i in range(0, len(perm_flags), 10):
+                lines.append("".join(perm_flags[i : i + 10]))
 
         lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
         lines.append("XS Rating Curve= 0 ,0")
@@ -2064,6 +2101,440 @@ def build_a07(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _a08_compound_section(
+    z0: float,
+    *,
+    x_offset: float = 0.0,
+    lob_mid_rise: float = 1.0,
+    lob_outer_rise: float = 2.5,
+    rob_mid_rise: float = 1.0,
+    rob_outer_rise: float = 2.5,
+) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    """10-point compound section with wide sloping overbanks for A08 ineffective area tests."""
+    pts = [
+        (x_offset + 0.0, round(z0 + 50.0, 4)),
+        (x_offset + 20.0, round(z0 + 5.0 + lob_outer_rise, 4)),
+        (x_offset + 120.0, round(z0 + 5.0 + lob_mid_rise, 4)),
+        (x_offset + 220.0, round(z0 + 5.0, 4)),
+        (x_offset + 230.0, round(z0, 4)),
+        (x_offset + 260.0, round(z0, 4)),
+        (x_offset + 270.0, round(z0 + 5.0, 4)),
+        (x_offset + 370.0, round(z0 + 5.0 + rob_mid_rise, 4)),
+        (x_offset + 470.0, round(z0 + 5.0 + rob_outer_rise, 4)),
+        (x_offset + 490.0, round(z0 + 50.0, 4)),
+    ]
+    return pts, (x_offset + 220.0, x_offset + 270.0)
+
+
+def _write_a08_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    dn_slope: float,
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A08"
+    river = "IneffChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a08_normal_nonperm(work_root: Path = WORK_ROOT) -> Path:
+    """A08 case 1: Normal-form non-permanent ineffective areas (both sides, one side, mid-OB, in-channel)."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (480.0, 400.0, 320.0),
+        (480.0, 400.0, 320.0),
+        (320.0, 400.0, 480.0),
+        (320.0, 400.0, 480.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        pts, banks = _a08_compound_section(z0)
+        mann = [(0.0, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (1, 2):
+            # Left and right at banks, different triggers
+            ineff = (
+                IneffectiveArea(None, 220.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(270.0, None, round(z0 + 11.0, 4), False),
+            )
+        elif k in (3, 4):
+            # Mid-overbank on both sides
+            ineff = (
+                IneffectiveArea(None, 140.0, round(z0 + 9.0, 4), False),
+                IneffectiveArea(350.0, None, round(z0 + 10.5, 4), False),
+            )
+        elif k == 5:
+            # Left-only normal ineffective
+            ineff = (
+                IneffectiveArea(None, 220.0, round(z0 + 9.5, 4), False),
+                IneffectiveArea(None, None, None, False),
+            )
+        elif k == 6:
+            # Right-only normal ineffective
+            ineff = (
+                IneffectiveArea(None, None, None, False),
+                IneffectiveArea(270.0, None, round(z0 + 9.5, 4), False),
+            )
+        elif k in (7, 8):
+            # Encroaching slightly inside channel banks
+            ineff = (
+                IneffectiveArea(None, 226.0, round(z0 + 8.0, 4), False),
+                IneffectiveArea(264.0, None, round(z0 + 10.0, 4), False),
+            )
+        elif k == 9:
+            ineff = (
+                IneffectiveArea(None, 180.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(310.0, None, round(z0 + 11.0, 4), False),
+            )
+        elif k == 10:
+            # Downstream boundary section also has normal ineffective areas
+            ineff = (
+                IneffectiveArea(None, 160.0, round(z0 + 9.0, 4), False),
+                IneffectiveArea(330.0, None, round(z0 + 11.0, 4), False),
+            )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                ineff=ineff,
+                ineff_blocks_mode=False,
+            )
+        )
+    return _write_a08_project(
+        work_root / "lad_A08_normal_nonperm",
+        "A08 Normal Ineffective Areas - Non-Permanent",
+        "A08_NormNP",
+        sections,
+        flows=[300.0, 1200.0, 2600.0, 4200.0, 8000.0, 18000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a08_normal_perm(work_root: Path = WORK_ROOT) -> Path:
+    """A08 case 2: Normal-form permanent and mixed permanent/non-permanent ineffective areas."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (460.0, 400.0, 340.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (340.0, 400.0, 460.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        # Steeper overbank slope (rise 4.5 ft across 200 ft) so permanent triggers intersect ground
+        pts, banks = _a08_compound_section(
+            z0,
+            lob_mid_rise=2.0,
+            lob_outer_rise=4.5,
+            rob_mid_rise=2.0,
+            rob_outer_rise=4.5,
+        )
+        mann = [(0.0, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (1, 2):
+            # Both permanent
+            ineff = (
+                IneffectiveArea(None, 220.0, round(z0 + 7.5, 4), True),
+                IneffectiveArea(270.0, None, round(z0 + 9.0, 4), True),
+            )
+        elif k in (3, 4):
+            # Left permanent, right non-permanent
+            ineff = (
+                IneffectiveArea(None, 160.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(330.0, None, round(z0 + 10.0, 4), False),
+            )
+        elif k in (5, 6):
+            # Left non-permanent, right permanent
+            ineff = (
+                IneffectiveArea(None, 220.0, round(z0 + 9.5, 4), False),
+                IneffectiveArea(270.0, None, round(z0 + 7.5, 4), True),
+            )
+        elif k in (7, 8):
+            # Both permanent, encroaching into main channel slopes
+            ineff = (
+                IneffectiveArea(None, 225.0, round(z0 + 7.5, 4), True),
+                IneffectiveArea(265.0, None, round(z0 + 8.5, 4), True),
+            )
+        elif k in (9, 10):
+            # Both permanent, including downstream boundary section
+            ineff = (
+                IneffectiveArea(None, 200.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(290.0, None, round(z0 + 9.5, 4), True),
+            )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                ineff=ineff,
+                ineff_blocks_mode=False,
+            )
+        )
+    return _write_a08_project(
+        work_root / "lad_A08_normal_perm",
+        "A08 Normal Ineffective Areas - Permanent and Mixed",
+        "A08_NormP",
+        sections,
+        flows=[300.0, 1200.0, 2600.0, 4500.0, 9000.0, 20000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a08_blocks_nonperm(work_root: Path = WORK_ROOT) -> Path:
+    """A08 case 3: Multiple-block non-permanent ineffective areas (outer, interior, multi-OB, overlapping, in-channel)."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (350.0, 400.0, 450.0),
+        (470.0, 400.0, 330.0),
+        (330.0, 400.0, 470.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        pts, banks = _a08_compound_section(z0)
+        mann = [(0.0, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (1, 2):
+            # Two outer blocks
+            ineff = (
+                IneffectiveArea(0.0, 180.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(310.0, 490.0, round(z0 + 10.5, 4), False),
+            )
+        elif k in (3, 4):
+            # Two interior blocks leaving active flow on both sides in LOB and ROB
+            ineff = (
+                IneffectiveArea(60.0, 160.0, round(z0 + 9.0, 4), False),
+                IneffectiveArea(330.0, 430.0, round(z0 + 10.5, 4), False),
+            )
+        elif k in (5, 6):
+            # Three blocks: two separate blocks in LOB + one interior block in ROB
+            ineff = (
+                IneffectiveArea(0.0, 80.0, round(z0 + 11.0, 4), False),
+                IneffectiveArea(130.0, 210.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(290.0, 410.0, round(z0 + 9.5, 4), False),
+            )
+        elif k in (7, 8):
+            # Adjacent stepped blocks in LOB + block spanning right bank into channel
+            ineff = (
+                IneffectiveArea(0.0, 120.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(120.0, 220.0, round(z0 + 10.5, 4), False),
+                IneffectiveArea(255.0, 360.0, round(z0 + 9.0, 4), False),
+            )
+        elif k == 9:
+            # Interior block strictly inside main channel + outer LOB block
+            ineff = (
+                IneffectiveArea(0.0, 150.0, round(z0 + 10.0, 4), False),
+                IneffectiveArea(235.0, 255.0, round(z0 + 8.0, 4), False),
+            )
+        elif k == 10:
+            # Downstream boundary with outer blocks
+            ineff = (
+                IneffectiveArea(0.0, 180.0, round(z0 + 8.5, 4), False),
+                IneffectiveArea(310.0, 490.0, round(z0 + 10.5, 4), False),
+            )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                ineff=ineff,
+                ineff_blocks_mode=True,
+            )
+        )
+    return _write_a08_project(
+        work_root / "lad_A08_blocks_nonperm",
+        "A08 Block Ineffective Areas - Non-Permanent",
+        "A08_BlkNP",
+        sections,
+        flows=[300.0, 1200.0, 2600.0, 4500.0, 9000.0, 18000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a08_blocks_perm_mixed(work_root: Path = WORK_ROOT) -> Path:
+    """A08 case 4: Multiple-block permanent and mixed blocks, stepped/overlapping, negative/shifted stations."""
+    n_sec = 11
+    dx = 400.0
+    s0 = 0.0005
+    z_down = 100.0
+    reach_lens = [
+        (450.0, 400.0, 350.0),
+        (450.0, 400.0, 350.0),
+        (350.0, 400.0, 450.0),
+        (350.0, 400.0, 450.0),
+        (460.0, 400.0, 340.0),
+        (340.0, 400.0, 460.0),
+        (440.0, 400.0, 360.0),
+        (360.0, 400.0, 440.0),
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        if k in (0, 1, 2):
+            x_off = -100.0
+        elif k in (3, 4):
+            x_off = 100.0
+        else:
+            x_off = 0.0
+        pts, banks = _a08_compound_section(
+            z0,
+            x_offset=x_off,
+            lob_mid_rise=1.8,
+            lob_outer_rise=4.0,
+            rob_mid_rise=1.8,
+            rob_outer_rise=4.0,
+        )
+        mann = [(x_off, 0.055), (banks[0], 0.030), (banks[1], 0.065)]
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (1, 2):
+            # Permanent outer blocks with negative stations
+            ineff = (
+                IneffectiveArea(-100.0, 120.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(170.0, 390.0, round(z0 + 9.5, 4), True),
+            )
+        elif k in (3, 4):
+            # Permanent interior blocks with shifted positive starting station (x0=100)
+            ineff = (
+                IneffectiveArea(160.0, 260.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(430.0, 530.0, round(z0 + 9.5, 4), True),
+            )
+        elif k in (5, 6):
+            # Adjacent stepped permanent blocks
+            ineff = (
+                IneffectiveArea(0.0, 110.0, round(z0 + 10.0, 4), True),
+                IneffectiveArea(110.0, 220.0, round(z0 + 7.5, 4), True),
+                IneffectiveArea(270.0, 380.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(380.0, 490.0, round(z0 + 10.5, 4), True),
+            )
+        elif k in (7, 8):
+            # Adjacent permanent + non-permanent blocks in LOB and ROB
+            ineff = (
+                IneffectiveArea(0.0, 110.0, round(z0 + 7.5, 4), True),
+                IneffectiveArea(110.0, 220.0, round(z0 + 10.0, 4), False),
+                IneffectiveArea(270.0, 380.0, round(z0 + 10.5, 4), False),
+                IneffectiveArea(380.0, 490.0, round(z0 + 8.0, 4), True),
+            )
+        elif k == 9:
+            # Permanent block encroaching into channel + non-permanent outer LOB block
+            ineff = (
+                IneffectiveArea(0.0, 180.0, round(z0 + 9.5, 4), False),
+                IneffectiveArea(245.0, 360.0, round(z0 + 7.5, 4), True),
+            )
+        elif k == 10:
+            # Downstream boundary with permanent outer blocks
+            ineff = (
+                IneffectiveArea(0.0, 200.0, round(z0 + 8.0, 4), True),
+                IneffectiveArea(290.0, 490.0, round(z0 + 9.5, 4), True),
+            )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=mann,
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+                ineff=ineff,
+                ineff_blocks_mode=True,
+            )
+        )
+    return _write_a08_project(
+        work_root / "lad_A08_blocks_perm_mixed",
+        "A08 Block Ineffective Areas - Permanent and Mixed",
+        "A08_BlkPM",
+        sections,
+        flows=[300.0, 1200.0, 2600.0, 4500.0, 9000.0, 18000.0],
+        dn_slope=0.0005,
+    )
+
+
+def build_a08(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A08: Ineffective areas (normal and block form, permanent and not, below and above trigger)."""
+    return [
+        build_a08_normal_nonperm(work_root=work_root),
+        build_a08_normal_perm(work_root=work_root),
+        build_a08_blocks_nonperm(work_root=work_root),
+        build_a08_blocks_perm_mixed(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -2073,6 +2544,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A05": build_a05,
     "A06": build_a06,
     "A07": build_a07,
+    "A08": build_a08,
     "A16": build_a16,
 }
 

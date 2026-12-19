@@ -444,10 +444,22 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     out, levees = [], []
     for xs, s in zip(sections, at):
         left, right = xs["banks"]
-        # A blank end, or one left of the start, means the end of the section.
-        blocks = [{"station": b[1] if (b[1] or 0.0) > (b[0] or 0.0) else xs["x"][-1],
-                   "elevation": b[2] if b[2] is not None else 1e6, "start": b[0] or 0.0, "permanent": b[3]}
-                  for b in xs["ineffective"] if b[0] or b[1]]
+        # A blank start means the left end of the section; a blank end, or one not right of the
+        # start, means the right end of the section.
+        blocks = []
+        for b in xs["ineffective"]:
+            if b[0] is None and b[1] is None:
+                continue
+            if b[0] is None:
+                start, end = None, b[1]
+            elif b[1] is None or b[1] <= b[0]:
+                start, end = b[0], xs["x"][-1]
+            else:
+                start, end = b[0], b[1]
+            blk = {"station": end, "elevation": b[2] if b[2] is not None else 1e6, "permanent": b[3]}
+            if start is not None:
+                blk["start"] = start
+            blocks.append(blk)
         out.append({
             "station": s, "x": xs["x"], "y": xs["y"], "unit_system": units,
             "n_stations": xs["n_stations"], "n_values": xs["n_values"],

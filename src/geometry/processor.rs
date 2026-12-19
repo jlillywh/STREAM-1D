@@ -222,6 +222,23 @@ impl IneffectiveFlowAreas {
         blocks.flat_map(|b| b.start.into_iter().chain([b.station]))
     }
 
+    /// True when at least one configured block is non-permanent (causing a jump in conveyance).
+    pub fn has_non_permanent(&self) -> bool {
+        self.left_blocks
+            .iter()
+            .chain(&self.right_blocks)
+            .any(|b| !b.permanent)
+    }
+
+    /// Trigger elevations of all non-permanent ineffective blocks.
+    pub fn non_permanent_elevations(&self) -> impl Iterator<Item = f64> + '_ {
+        self.left_blocks
+            .iter()
+            .chain(&self.right_blocks)
+            .filter(|b| !b.permanent)
+            .map(|b| b.elevation)
+    }
+
     fn blocks_at(&self, x: f64) -> impl Iterator<Item = &IneffectiveBlock> {
         let left = self
             .left_blocks
@@ -809,6 +826,23 @@ impl CrossSection {
                 self.sub_perimeter += wetted * scale;
                 self.sub_pn15 += wetted * n.powf(1.5) * scale;
             }
+
+            /// Records a wetted ineffective piece so it does not create a dry-ground subarea split.
+            /// HEC-RAS combines active overbank slices on both sides of an active interior
+            /// ineffective block when they share the same Manning's n (only dry ground or an n
+            /// change closes an overbank conveyance slice).
+            fn mark_wet_ineffective(&mut self, xa: f64, xb: f64, n: f64, split: Split) {
+                if split != Split::Never {
+                    if let Some((end, last_n)) = self.last_end {
+                        let gap = split == Split::GapsAndN && xa > end + 1e-6;
+                        if gap || (n - last_n).abs() > 1e-9 {
+                            self.closed_conveyance += self.subarea_conveyance();
+                            (self.sub_area, self.sub_perimeter, self.sub_pn15) = (0.0, 0.0, 0.0);
+                        }
+                    }
+                }
+                self.last_end = Some((xb, n));
+            }
         }
 
         let mut lob = ZoneProperties::default();
@@ -875,7 +909,13 @@ impl CrossSection {
                 (&mut lob, &mut lob_active)
             };
             zone.add_wall(wall_h, n_left);
-            zone_active.add_wall(wall_h, n_left);
+            let left_edge_inactive = ineffective_active
+                .is_some_and(|inf| inf.is_ineffective_at(self.x[0] + 1e-9, elev))
+                || left_levee_active.is_some_and(|sta| self.x[0] < sta)
+                || right_levee_active.is_some_and(|sta| self.x[0] > sta);
+            if !left_edge_inactive {
+                zone_active.add_wall(wall_h, n_left);
+            }
         }
 
         let mut splits: Vec<f64> = Vec::new();
@@ -1000,6 +1040,8 @@ impl CrossSection {
                         .and_then(|inf| inf.permanent_top_at(x_mid, elev))
                         .map_or(0.0, |top| mean_depth_below(top, ya, yb) * seg_width);
                     zone_active.add(xa, xb, seg_area - idle, seg_wetted_len, n_val, active_scale, split);
+                } else if is_ineffective && !is_levee_inactive {
+                    zone_active.mark_wet_ineffective(xa, xb, n_val, split);
                 }
             };
 
@@ -1058,7 +1100,13 @@ impl CrossSection {
                 (&mut rob, &mut rob_active)
             };
             zone.add_wall(wall_h, n_right);
-            zone_active.add_wall(wall_h, n_right);
+            let right_edge_inactive = ineffective_active
+                .is_some_and(|inf| inf.is_ineffective_at(self.x[n_pts - 1] - 1e-9, elev))
+                || left_levee_active.is_some_and(|sta| self.x[n_pts - 1] < sta)
+                || right_levee_active.is_some_and(|sta| self.x[n_pts - 1] > sta);
+            if !right_edge_inactive {
+                zone_active.add_wall(wall_h, n_right);
+            }
         }
 
         let clip_active = ineffective.filter(|i| i.is_configured()).is_some()
