@@ -1204,14 +1204,32 @@ impl FourSectionBridge<'_> {
         }
         // While the downstream face is open, pressure flow only takes over once it needs more energy
         // than open flow. An opening that is full on both sides has no open flow.
-        if q_weir <= 0.0 && energy < low_energy && !self.full_downstream(tailwater, q) {
+        let full_down = self.full_downstream(tailwater, q);
+        if q_weir <= 0.0 && energy < low_energy && !full_down {
             return low_result;
         }
+        // In HEC-RAS B_DRIVER, sluice-gate pressure flow (no weir flow, downstream face open)
+        // only computes Section 3 upstream; when the preceding Energy pass (B_D_SS) went through
+        // critical depth inside the opening below the low chord (Class B) and B_D_S_MX found a
+        // controlling supercritical exit at Section 2, HEC-RAS keeps that Energy exit (not the
+        // Momentum exit). When weir flow or a submerged downstream face controls (as at Wailupe
+        // 0.105 P3), the B_D_S_MX exit is not kept.
+        let pressure_super_exit = if mixed_flow && q_weir <= 0.0 && !full_down {
+            let (bd_e, bu_e, _) = self.energy_profile(tailwater, q);
+            let deck_low_bd = self.low_chord_max(Section::Bd);
+            if bu_e < deck_low && bd_e < deck_low_bd {
+                self.mixed_downstream_exit(tailwater, q, bd_e, bu_e, false)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         FourSectionResult {
             wsel: self.level_for_energy(energy, q),
             regime: if q_weir > 0.0 { "weir" } else { "pressure" },
             q_weir,
-            downstream_super_wsel: None,
+            downstream_super_wsel: pressure_super_exit,
         }
     }
 
@@ -2400,16 +2418,29 @@ mod tests {
         assert_eq!(res_touch.regime, "energy");
 
         // With high_flow_energy = false (Pressure/Weir, like Putah Creek Plan 2), upstream EGL
-        // above low_chord = 4.2 m triggers Pressure/Weir takeover.
+        // above low_chord = 4.2 m triggers sluice-gate pressure takeover while keeping the Energy
+        // (B_D_SS) Class B supercritical exit (not the Momentum exit).
         let br_p2 = build(4.2, LowFlowChoice::Highest { momentum: true, yarnell: false }, false);
         let res_p2 = br_p2.solve_upstream_with_mixed(tw, q, true);
-        assert!(
-            matches!(res_p2.regime, "pressure" | "weir"),
-            "expected pressure/weir takeover for high_flow_energy=false, got {}",
-            res_p2.regime
-        );
+        assert_eq!(res_p2.regime, "pressure");
         assert!(res_p2.wsel > res_p1.wsel);
-        assert!(res_p2.downstream_super_wsel.is_none());
+        let p2_exit = res_p2
+            .downstream_super_wsel
+            .expect("sluice pressure after Class B low flow must keep B_D_SS supercritical exit");
+        let eng_exit = res_eng_only
+            .downstream_super_wsel
+            .expect("energy pass must produce supercritical exit");
+        let mom_exit = res_mom_only
+            .downstream_super_wsel
+            .expect("momentum pass must produce supercritical exit");
+        assert!(
+            (p2_exit - eng_exit).abs() < 1e-9,
+            "sluice pressure exit ({p2_exit:.5}) must match Energy exit ({eng_exit:.5}), not Momentum ({mom_exit:.5})"
+        );
+        assert!(
+            (p2_exit - mom_exit).abs() > 1e-3,
+            "test geometry should distinguish Energy ({eng_exit:.5}) and Momentum ({mom_exit:.5}) exits"
+        );
     }
 
     #[test]

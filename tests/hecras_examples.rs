@@ -596,3 +596,50 @@ fn hecras_wailupe_mixed() {
         }
     }
 }
+
+/// Example 9 Plan 2 (`ex_mix9b`, MIXFLOW.g02/p02.hdf): sluice-gate pressure sets the upstream
+/// level at RS 8 (1284.389 ft) while RS 6 keeps the Energy (`B_D_S_MX`) supercritical exit
+/// (1277.951 ft, below critical depth 1279.09 ft and distinct from Plan 1's Momentum exit
+/// 1277.805 ft).
+#[test]
+fn putah_creek_mixed_flow_pressure_keeps_supercritical_exit() {
+    let json = include_str!("../verification/fixtures/hecras_examples.json");
+    let fixture: Fixture = serde_json::from_str(json).expect("fixture");
+    let p1 = fixture
+        .cases
+        .iter()
+        .find(|c| c.name == "putah_creek_mixed_flow")
+        .expect("putah_creek_mixed_flow");
+    let p2 = fixture
+        .cases
+        .iter()
+        .find(|c| c.name == "putah_creek_mixed_flow_pressure")
+        .expect("putah_creek_mixed_flow_pressure");
+
+    let r1 = solve_steady(&p1.payload);
+    let r2 = solve_steady(&p2.payload);
+
+    assert_eq!(r2.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    // Index 8 is RS 8 (just above bridge 7); index 9 is RS 6 (just below bridge 7).
+    assert!(
+        (r2.wsel[8] - 1284.3889).abs() < 0.01,
+        "RS 8 expected ~1284.3889 ft, got {:.4} ft",
+        r2.wsel[8]
+    );
+    assert!(
+        (r2.wsel[9] - 1277.9509).abs() < 0.01,
+        "RS 6 expected ~1277.9509 ft (Energy B_D_S_MX exit), got {:.4} ft",
+        r2.wsel[9]
+    );
+    assert!(
+        r2.wsel[9] < 1279.0,
+        "RS 6 must remain supercritical below critical depth (~1279.09 ft), got {:.4} ft",
+        r2.wsel[9]
+    );
+    assert!(
+        r2.wsel[9] > r1.wsel[9] + 0.05,
+        "Plan 2 Energy exit ({:.4} ft) must be higher than Plan 1 Momentum exit ({:.4} ft)",
+        r2.wsel[9],
+        r1.wsel[9]
+    );
+}

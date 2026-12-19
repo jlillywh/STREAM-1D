@@ -88,6 +88,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Channel modification, existing (`ex_chan1`, CHANMOD.g01/p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
 | Channel modification, modified (`ex_chan2`, CHANMOD.g02/p02, 12 sections, mixed flow) | 0.001 ft mean, 0.005 ft maximum |
 | Example 9, Putah Creek in HEC-RAS 7.0.2 (`ex_mix9`, MIXFLOW.g01/p01, 20 sections, mixed flow with bridge) | 0.019 ft mean, 0.068 ft maximum vs HEC-RAS 7.0.2 (both keep Class B Momentum `1282.10/1277.81` ft when `BU`/`BD` remain below the `1282.00` ft low chord under High Flow Energy Only; fixture `putah_creek_mixed_flow` updated to all 20 HEC-RAS 7.0.2 sections, replacing older 2-decimal printed Applications Guide values) |
+| Example 9, Putah Creek Plan 2 in HEC-RAS 7.0.2 (`ex_mix9b`, MIXFLOW.g02/p02, 20 sections, mixed flow with pressure bridge) | 0.004 ft mean, 0.016 ft maximum vs HEC-RAS 7.0.2 (sluice-gate pressure sets upstream RS `8` at `1284.39` ft while RS `6` keeps the Energy `B_D_S_MX` supercritical exit `1277.95` ft; fixture `putah_creek_mixed_flow_pressure`) |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 
@@ -112,6 +113,7 @@ Known differences:
 - Weir flow over a submerged road comes out 2 to 5% higher than in HEC-RAS (0.03 to 0.06 ft lower upstream at Baxter River).
 - HEC-RAS reads the submergence of an ogee crest from a chart (EM 1110-2-1603, plate 3-5). The engine uses a formula that was fitted to Example 12.
 - In the Baxter River flood, the levels that HEC-RAS stores at 25928 miss its own energy balance by 0.07 ft; most of the 0.09 ft maximum comes from there.
+- At Wailupe bridge `.595` in supercritical flow (`new_w0_75` P3, `new_w0_82` P3, `new_w0_9` P3, `new_w1_2` P2, `new_w1_5` P1), after `B_D_SUP` computes a supercritical level at `.59*` (`32.68` to `33.15` ft), HEC-RAS 7.0.2 is observed to leave `.59*` at its subcritical-pass level (`34.12` to `34.60` ft) and step on to `.58*` from the subcritical-pass energy (next section `EG + HL = 35.44` to `35.96` ft) rather than from the level it just computed in `B_D_SUP`. STREAM-1D continues from the supercritical level computed through the bridge.
 
 To compare any solved steady HEC-RAS project: `python verification/oracle/compare_steady_project.py project.g01 project.p01.hdf`.
 
