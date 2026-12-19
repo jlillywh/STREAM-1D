@@ -424,13 +424,13 @@ struct WailupeFixture {
     cases: Vec<WailupeCase>,
 }
 
-/// Wailupe River (HEC-RAS mixed-flow examples WAILUPE.g01/p01 and WAILUPE.g02/p02 with three
-/// bridges and leveed reaches across three profiles).
+/// Wailupe River (HEC-RAS mixed-flow examples WAILUPE.g01/p01, WAILUPE.g02/p02, and five
+/// scaled-flow runs 0.5x to 1.5x of WAILUPE.g02/p02 with three bridges and leveed reaches).
 #[test]
 fn hecras_wailupe_mixed() {
     let json = include_str!("../verification/fixtures/hecras_wailupe.json");
     let fixture: WailupeFixture = serde_json::from_str(json).expect("fixture");
-    assert_eq!(fixture.cases.len(), 18, "expected 18 Wailupe reach/profile cases");
+    assert_eq!(fixture.cases.len(), 63, "expected 63 Wailupe reach/profile cases");
 
     // Per-case (name, max_mean_ft, max_non_exempt_ft, exempted_sections).
     let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
@@ -491,6 +491,52 @@ fn hecras_wailupe_mixed() {
                 (".391429", 0.14, "slice critical-depth difference below 0.40"),
             ],
         ),
+        // Scaled-flow WAILUPE.g02/p02 runs (0.5x, 0.75x, 0.9x, 1.2x, 1.5x).
+        ("w0_5_wailupe_upper_p1", 0.008, 0.04, &[]),
+        ("w0_5_wailupe_upper_p2", 0.008, 0.055, &[]),
+        ("w0_5_wailupe_upper_p3", 0.007, 0.035, &[]),
+        ("w0_5_kului_gorge_headwaters_p1", 0.012, 0.04, &[]),
+        ("w0_5_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
+        ("w0_5_kului_gorge_headwaters_p3", 0.010, 0.035, &[]),
+        ("w0_5_wailupe_lower_p1", 0.016, 0.28, &[]),
+        ("w0_5_wailupe_lower_p2", 0.014, 0.17, &[]),
+        ("w0_5_wailupe_lower_p3", 0.018, 0.13, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_upper_p1", 0.008, 0.06, &[]),
+        ("w0_75_wailupe_upper_p2", 0.006, 0.02, &[]),
+        ("w0_75_wailupe_upper_p3", 0.008, 0.04, &[]),
+        ("w0_75_kului_gorge_headwaters_p1", 0.014, 0.055, &[]),
+        ("w0_75_kului_gorge_headwaters_p2", 0.009, 0.035, &[]),
+        ("w0_75_kului_gorge_headwaters_p3", 0.014, 0.04, &[]),
+        ("w0_75_wailupe_lower_p1", 0.019, 0.45, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p2", 0.020, 0.22, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p3", 0.115, 2.80, &[("0.12", 0.025, "pressure+weir at bridge 0.105")]),
+        ("w0_9_wailupe_upper_p1", 0.006, 0.025, &[]),
+        ("w0_9_wailupe_upper_p2", 0.005, 0.02, &[]),
+        ("w0_9_wailupe_upper_p3", 0.008, 0.06, &[]),
+        ("w0_9_kului_gorge_headwaters_p1", 0.010, 0.05, &[]),
+        ("w0_9_kului_gorge_headwaters_p2", 0.011, 0.04, &[]),
+        ("w0_9_kului_gorge_headwaters_p3", 0.011, 0.035, &[]),
+        ("w0_9_wailupe_lower_p1", 0.019, 0.20, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_9_wailupe_lower_p2", 0.022, 0.62, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w0_9_wailupe_lower_p3", 0.225, 4.65, &[("0.12", 0.015, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_upper_p1", 0.007, 0.035, &[]),
+        ("w1_2_wailupe_upper_p2", 0.008, 0.04, &[]),
+        ("w1_2_wailupe_upper_p3", 0.008, 0.035, &[]),
+        ("w1_2_kului_gorge_headwaters_p1", 0.011, 0.04, &[]),
+        ("w1_2_kului_gorge_headwaters_p2", 0.013, 0.04, &[]),
+        ("w1_2_kului_gorge_headwaters_p3", 0.009, 0.03, &[]),
+        ("w1_2_wailupe_lower_p1", 0.033, 0.48, &[("0.12", 0.01, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_lower_p2", 0.102, 2.15, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_lower_p3", 0.010, 0.10, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
+        ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
+        ("w1_5_wailupe_upper_p3", 0.008, 0.05, &[]),
+        ("w1_5_kului_gorge_headwaters_p1", 0.014, 0.045, &[]),
+        ("w1_5_kului_gorge_headwaters_p2", 0.010, 0.035, &[]),
+        ("w1_5_kului_gorge_headwaters_p3", 0.007, 0.035, &[]),
+        ("w1_5_wailupe_lower_p1", 0.360, 3.65, &[]),
+        ("w1_5_wailupe_lower_p2", 0.012, 0.095, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_lower_p3", 0.017, 0.51, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
     ];
 
     for &(case_name, max_mean, max_section, exemptions) in bounds {

@@ -54,7 +54,7 @@ pub struct FacePier {
 impl FacePier {
     fn width_at(&self, z: f64) -> f64 {
         let n = self.elevations.len();
-        if n == 0 || z > self.elevations[n - 1] + 1e-9 {
+        if n == 0 {
             return 0.0;
         }
         if z <= self.elevations[0] {
@@ -70,6 +70,7 @@ impl FacePier {
                 return self.widths[i - 1] + t * (self.widths[i] - self.widths[i - 1]);
             }
         }
+        // HEC-RAS extends the top pier width vertically up to the deck low chord.
         self.widths[n - 1]
     }
 
@@ -162,6 +163,8 @@ pub(crate) struct Props {
     pier_moment: f64,
     /// Momentum coefficient of the channel and overbanks together.
     beta: f64,
+    /// Mean elevation of the wetted open ground (excluding pier footprints at the bed).
+    bed_elevation: f64,
 }
 
 /// Area, conveyance, first moment of area and momentum coefficient of a section at `wsel` (metric).
@@ -191,6 +194,7 @@ impl Props {
             pier_area: f(self.pier_area, other.pier_area),
             pier_moment: f(self.pier_moment, other.pier_moment),
             beta: f(self.beta, other.beta),
+            bed_elevation: f(self.bed_elevation, other.bed_elevation),
         }
     }
 
@@ -799,8 +803,8 @@ impl FourSectionBridge<'_> {
             return self.orifice_coeff * area * (2.0 * G_METRIC * head).sqrt();
         }
         // Sluice gate flow: only the upstream side of the deck touches the water.
-        let z = (open.area + open.pier_area) / (open.top_width + self.pier_width(low)).max(1e-3);
-        let bed = low - z;
+        let bed = open.bed_elevation;
+        let z = (low - bed).max(1e-3);
         let depth = energy - bed;
         let coeff = if self.inlet_coeff > 1e-6 {
             self.inlet_coeff
@@ -808,10 +812,6 @@ impl FourSectionBridge<'_> {
             sluice_coeff((self.level_for_energy(energy, q) - bed) / z)
         };
         coeff * open.area * (2.0 * G_METRIC * (depth - 0.5 * z).max(0.0)).sqrt()
-    }
-
-    fn pier_width(&self, z: f64) -> f64 {
-        self.piers.iter().map(|p| p.width_at(z)).sum()
     }
 
     /// Weir flow over the road and its effective submergence for upstream energy `energy` (HEC-RAS
@@ -1315,10 +1315,21 @@ fn refine((mut a, mut ra): (f64, f64), (mut b, mut rb): (f64, f64), residual: im
     }
 }
 
-/// HEC-RAS sluice gate coefficient for a depth over opening height ratio.
+/// HEC-RAS sluice gate coefficient (Hydraulic Reference Manual Figure 5-5 / FHWA 1978) for a
+/// depth over opening height ratio `Y3 / Z`.
 fn sluice_coeff(ratio: f64) -> f64 {
-    const CURVE: [(f64, f64); 6] =
-        [(1.1, 0.27), (1.2, 0.37), (1.3, 0.43), (1.4, 0.47), (1.5, 0.49), (1.6, 0.5)];
+    const CURVE: [(f64, f64); 10] = [
+        (1.05, 0.270),
+        (1.10, 0.350),
+        (1.15, 0.418),
+        (1.20, 0.443),
+        (1.25, 0.461),
+        (1.30, 0.474),
+        (1.40, 0.485),
+        (1.50, 0.494),
+        (1.60, 0.497),
+        (1.70, 0.500),
+    ];
     if ratio <= CURVE[0].0 {
         return CURVE[0].1;
     }
@@ -1414,6 +1425,8 @@ fn integrate(
 
     let mut parts: Vec<Part> = Vec::new();
     let mut out = Props { alpha: 1.0, beta: 1.0, ..Props::default() };
+    let mut bed_sum = 0.0;
+    let mut bed_width = 0.0;
     // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
     let mut previous = [None::<(f64, f64)>; 2];
     let mut previous_n15 = 0.0f64;
@@ -1528,6 +1541,10 @@ fn integrate(
                 });
                 let part = parts.last_mut().expect("a wet piece has a part");
                 part.end = x_mid + 0.5 * width;
+                if k == 0 {
+                    bed_sum += width * heights[1].0;
+                    bed_width += width;
+                }
                 out.area += width * (heights[1].1 - heights[1].0);
                 part.flow.area += width * (heights[1].1 - heights[1].0);
                 let m = heights.map(|(b, t)| 0.5 * ((wsel - b).powi(2) - (wsel - t).powi(2)));
@@ -1577,8 +1594,11 @@ fn integrate(
         out.pier_area += area;
         out.pier_moment += moment;
         part.flow.area -= area;
+        let w_bed = pier.width_at(bottom);
+        bed_sum -= w_bed * bottom;
+        bed_width -= w_bed;
         // The sides of the pier are wet instead of the bed under it.
-        let wetted = pier.side_length(bottom, top) - pier.width_at(bottom);
+        let wetted = pier.side_length(bottom, top) - w_bed;
         let wetted = wetted.max(0.01 * part.flow.perimeter - part.flow.perimeter);
         part.flow.perimeter += wetted;
         part.flow.pn15 = (part.flow.pn15 + wetted * n15).max(0.0);
@@ -1588,6 +1608,7 @@ fn integrate(
     }
     out.area -= out.pier_area;
     out.moment -= out.pier_moment;
+    out.bed_elevation = if bed_width > 1e-9 { bed_sum / bed_width } else { 0.0 };
 
     // Conveyance and area of the left overbank, channel and right overbank.
     let mut k = [0.0; 3];
@@ -1920,6 +1941,136 @@ mod tests {
         assert!(
             res_pressure.downstream_super_wsel.is_none(),
             "pressure/weir high flow must not overwrite downstream section with supercritical exit"
+        );
+    }
+
+    #[test]
+    fn sluice_coeff_matches_hecras_figure_5_5_and_wailupe_trials() {
+        // HEC-RAS 7.0.2 Figure 5-5 / B_PR_SL table values across 1.05..2.0.
+        assert!((sluice_coeff(1.0497) - 0.270).abs() < 1e-6);
+        assert!((sluice_coeff(1.1808) - 0.4334).abs() < 0.001);
+        assert!((sluice_coeff(1.20) - 0.443).abs() < 1e-6);
+        assert!((sluice_coeff(1.2790) - 0.4685).abs() < 0.001);
+        assert!((sluice_coeff(1.30) - 0.474).abs() < 1e-6);
+        assert!((sluice_coeff(1.40) - 0.485).abs() < 1e-6);
+        assert!((sluice_coeff(1.50) - 0.494).abs() < 1e-6);
+        assert!((sluice_coeff(1.70) - 0.500).abs() < 1e-6);
+        assert!((sluice_coeff(2.05) - 0.500).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stepped_pier_extends_to_low_chord_and_mean_bed_excludes_pier_footprint() {
+        // Trapezoidal channel: bed at 0.0 from x=2..8, sloping banks to y=4.0 at x=0 and x=10.
+        // Deck low chord at y=4.0 across [0, 10].
+        // Stepped pier at x=5.0: width 1.0 from z=-1..2, width 2.0 from z=2..3 (top entered
+        // below low chord 4.0). HEC-RAS extends width 2.0 from z=3 up to low chord 4.0.
+        // Gross area below 4.0 = 0.5 * (6 + 10) * 4 = 32.0 m^2.
+        // Pier area = 1.0 * (2 - 0) + 2.0 * (4 - 2) = 6.0 m^2 -> net area = 26.0 m^2.
+        // Gross bed integral = 2 * (0.5 * 2 * 4) + 6 * 0 = 8.0 m^2 over width 10.0 m.
+        // Excluding pier bed footprint (width 1.0 at y=0.0): mean bed = 8.0 / 9.0 m.
+        let xs = CrossSection {
+            station: 20.0,
+            x: vec![0.0, 2.0, 8.0, 10.0],
+            y: vec![4.0, 0.0, 0.0, 4.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let deck = FaceDeck {
+            stations: vec![0.0, 10.0],
+            low: vec![4.0, 4.0],
+            high: vec![6.0, 6.0],
+        };
+        let pier = FacePier {
+            station: 5.0,
+            elevations: vec![-1.0, 2.0, 2.0, 3.0],
+            widths: vec![1.0, 1.0, 2.0, 2.0],
+        };
+        assert!((pier.width_at(3.8) - 2.0).abs() < 1e-9);
+
+        let p = integrate(&xs, &deck, &[pier], &[], 4.0 - 1e-6, true);
+        assert!(
+            (p.area - 26.0).abs() < 1e-3,
+            "net opening area with pier extended to low chord should be 26.0, got {:.4}",
+            p.area
+        );
+        assert!(
+            (p.pier_area - 6.0).abs() < 1e-3,
+            "pier area extended from z=3 to low chord 4 should be 6.0, got {:.4}",
+            p.pier_area
+        );
+        let expected_bed = 8.0 / 9.0;
+        assert!(
+            (p.bed_elevation - expected_bed).abs() < 1e-3,
+            "mean open bed excluding pier footprint should be {expected_bed:.4}, got {:.4}",
+            p.bed_elevation
+        );
+    }
+
+    #[test]
+    fn sluice_pressure_flow_matches_hand_worked_balance() {
+        // Rectangular channel width 10 m, bed 0 m, deck low chord 4 m, high chord 10 m, no piers.
+        // At WSEL_3 = 5.0 m (Y3/Z = 5/4 = 1.25 -> Cd = 0.461), A_3 = 50 m^2, A_bu = 40 m^2.
+        // Pick Q so that E_3 = WSEL_3 + (Q/50)^2 / (2g) and Q = Cd * 40 * sqrt(2g * (E_3 - 2.0)).
+        // Solving Q^2 = (0.461 * 40)^2 * 2g * (3.0 + Q^2 / (2g * 2500)):
+        //   Q^2 * (1 - (18.44 / 50)^2) = 18.44^2 * 2g * 3.0 -> Q = 152.1426 m^3/s.
+        let make_rect = |station: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 10.0, 10.0],
+                y: vec![12.0, 0.0, 0.0, 12.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.02],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            let table = xs.generate_lookup_table(120);
+            (xs, table)
+        };
+        let (xs_up, tbl_up) = make_rect(20.0);
+        let (xs_dn, tbl_dn) = make_rect(0.0);
+        let bridge = FourSectionBridge {
+            upstream: ReachSection { table: &tbl_up, xs: &xs_up },
+            downstream: ReachSection { table: &tbl_dn, xs: &xs_dn },
+            deck_up: FaceDeck {
+                stations: vec![0.0, 10.0],
+                low: vec![4.0, 4.0],
+                high: vec![10.0, 10.0],
+            },
+            deck_down: FaceDeck {
+                stations: vec![0.0, 10.0],
+                low: vec![4.0, 4.0],
+                high: vec![10.0, 10.0],
+            },
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [2.0, 16.0, 2.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: false,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 0.0,
+            yarnell_k: 0.0,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            critical_levels: std::cell::RefCell::new(Vec::new()),
+        };
+
+        let c_a = 0.461 * 40.0;
+        let q = (c_a * c_a * 2.0 * G_METRIC * 3.0 / (1.0 - (c_a / 50.0).powi(2))).sqrt();
+        let res = bridge.solve_upstream(3.5, q);
+        assert_eq!(res.regime, "pressure");
+        assert!(
+            (res.wsel - 5.0).abs() < 1e-3,
+            "sluice pressure WSEL should match analytical 5.000 m, got {:.4} m",
+            res.wsel
         );
     }
 }
