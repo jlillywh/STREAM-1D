@@ -351,6 +351,24 @@ impl IneffectiveFlowAreas {
     }
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+/// HEC-RAS momentum coefficient beta = (A_m / K_t^2) * sum(K_j^2 / A_j) across LOB, CH, ROB.
+pub(crate) fn momentum_beta(k: [f64; 3], areas: [f64; 3], total_k: f64, total_area: f64) -> f64 {
+    if total_k <= 1e-9 || total_area <= 1e-9 {
+        return 1.0;
+    }
+    let sum: f64 = k
+        .iter()
+        .zip(&areas)
+        .filter(|(_, &a)| a > 1e-9)
+        .map(|(k, a)| k.powi(2) / a)
+        .sum();
+    (sum * total_area / total_k.powi(2)).max(1.0)
+}
+
 /// A single row in the hydraulic lookup table.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GeometryRow {
@@ -367,6 +385,9 @@ pub struct GeometryRow {
     pub active_channel_area: f64,
     /// Velocity distribution coefficient alpha.
     pub alpha: f64,
+    /// Momentum distribution coefficient beta.
+    #[serde(default = "default_one")]
+    pub beta: f64,
     /// Share of `conveyance` carried by the left overbank (0 when not subdivided).
     #[serde(default)]
     pub conveyance_left: f64,
@@ -398,12 +419,16 @@ pub struct GeometryTable {
     pub levee_left: Option<(f64, Option<f64>)>,
     #[serde(default)]
     pub levee_right: Option<(f64, Option<f64>)>,
+    /// Minimum of left and right main-channel bank elevations in metric (`min(z_LB, z_RB)`),
+    /// used to seed HEC-RAS's parabolic critical-depth search (`CRIT_PAR`).
+    #[serde(default)]
+    pub bank_min: Option<f64>,
 }
 
 /// Shallowest depth (m) a lookup table is read at.
 const MIN_DEPTH: f64 = 0.001;
 /// Distance (m) between the table rows just below and just above a jump.
-const JUMP_WIDTH: f64 = 1e-6;
+pub(crate) const JUMP_WIDTH: f64 = 1e-6;
 
 /// Heights above the top of a section where its table has rows, as fractions of its depth.
 const HEIGHTS_ABOVE: [f64; 10] = [0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1.0, 2.0, 4.0];
@@ -669,6 +694,7 @@ impl CrossSection {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             };
@@ -998,6 +1024,12 @@ impl CrossSection {
             1.0
         };
 
+        let beta = if is_subdivided {
+            momentum_beta([k_lob, k_ch, k_rob], [a_lob, a_ch, a_rob], conveyance, active_area)
+        } else {
+            1.0
+        };
+
         let zones = ZoneSplit {
             storage,
             active: [a_lob, a_ch, a_rob],
@@ -1013,6 +1045,7 @@ impl CrossSection {
             active_area,
             active_channel_area,
             alpha,
+            beta,
             conveyance_left: if is_subdivided { k_lob } else { 0.0 },
             conveyance_right: if is_subdivided { k_rob } else { 0.0 },
         };
@@ -1210,7 +1243,8 @@ pub fn conveyance_derivative_at_elevation(
     (k_plus - k_minus) / (2.0 * dy)
 }
 
-/// Specific force M = Q²/(g·A_flow) + ∫ A(y) dy (ineffective-aware when modifiers apply).
+/// Specific force SF = beta * Q^2 / (g * A_m) + A_t * y_bar (HEC-RAS Ch. 4 definition,
+/// using active flow area A_m and total submerged area moment A_t * y_bar including ineffective storage).
 pub fn specific_force_at_elevation(
     table: &GeometryTable,
     xs: Option<&CrossSection>,
@@ -1225,10 +1259,50 @@ pub fn specific_force_at_elevation(
         return f64::INFINITY;
     }
     let area_moment = area_moment_at_elevation(table, xs, elev, ineffective_override, guide_banks);
-    (q * q) / (G_METRIC * flow_area) + area_moment
+    (row.beta * q * q) / (G_METRIC * flow_area) + area_moment
 }
 
 impl CrossSection {
+    /// Minimum of the left and right main-channel bank elevations (in the section's own units),
+    /// matching HEC-RAS's `min(z_LB, z_RB)` used to seed the parabolic critical-depth search.
+    pub fn min_bank_elevation(&self) -> Option<f64> {
+        let n_pts = self.x.len().min(self.y.len());
+        if n_pts < 2 {
+            return None;
+        }
+        if let Some(ref overbank_flags) = self.is_overbank {
+            if overbank_flags.len() == n_pts {
+                let first_false = overbank_flags.iter().position(|&flag| !flag);
+                let last_false = overbank_flags.iter().rposition(|&flag| !flag);
+                if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
+                    return Some(self.y[l_idx].min(self.y[r_idx]));
+                }
+            }
+        }
+        None
+    }
+
+    /// Lowest ground elevation between the left and right channel bank stations, if defined.
+    pub fn channel_min_elevation(&self) -> Option<f64> {
+        let n_pts = self.x.len().min(self.y.len());
+        if n_pts < 2 {
+            return None;
+        }
+        if let Some(ref overbank_flags) = self.is_overbank {
+            if overbank_flags.len() == n_pts {
+                let first_false = overbank_flags.iter().position(|&flag| !flag);
+                let last_false = overbank_flags.iter().rposition(|&flag| !flag);
+                if let (Some(l_idx), Some(r_idx)) = (first_false, last_false) {
+                    return self.y[l_idx..=r_idx]
+                        .iter()
+                        .copied()
+                        .reduce(f64::min);
+                }
+            }
+        }
+        None
+    }
+
     /// Linearly interpolates the ground elevation at lateral station `x`.
     pub fn ground_elevation_at(&self, target_x: f64) -> Option<f64> {
         let n = self.x.len();
@@ -1292,6 +1366,9 @@ impl CrossSection {
         let (bed, top) = (elevs.first().copied(), elevs.last().copied());
         for z in metric_xs.jump_elevations(levee_left, levee_right) {
             if bed.is_some_and(|bed| z > bed) && top.is_some_and(|top| z < top - JUMP_WIDTH) {
+                if bed.is_some_and(|bed| z > bed + JUMP_WIDTH) {
+                    elevs.push(z - JUMP_WIDTH);
+                }
                 elevs.extend([z, z + JUMP_WIDTH]);
             }
         }
@@ -1304,7 +1381,8 @@ impl CrossSection {
         }
 
         let above = metric_xs.rows_above(&elevs, levee_left, levee_right);
-        GeometryTable { rows, above, levee_left, levee_right }
+        let bank_min = metric_xs.min_bank_elevation();
+        GeometryTable { rows, above, levee_left, levee_right, bank_min }
     }
 
     pub fn compute_properties_at_elevation_with_levees(
@@ -1343,6 +1421,7 @@ impl GeometryRow {
             active_area: mix(self.active_area, upper.active_area),
             active_channel_area: mix(self.active_channel_area, upper.active_channel_area),
             alpha: mix(self.alpha, upper.alpha),
+            beta: mix(self.beta, upper.beta),
             conveyance_left: mix(self.conveyance_left, upper.conveyance_left),
             conveyance_right: mix(self.conveyance_right, upper.conveyance_right),
         }
@@ -1365,6 +1444,7 @@ impl GeometryTable {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             };
@@ -1414,6 +1494,7 @@ impl GeometryTable {
                 active_area: last.active_area + last.top_width * dy,
                 active_channel_area: last.active_channel_area + last.top_width * dy,
                 alpha: last.alpha,
+                beta: last.beta,
                 conveyance_left: last.conveyance_left * conveyance_ratio,
                 conveyance_right: last.conveyance_right * conveyance_ratio,
             };
@@ -1435,6 +1516,37 @@ impl GeometryTable {
         let r2 = self.rows[high];
 
         r1.towards(&r2, target_elev)
+    }
+
+    /// Returns `Some((z_lo, z_hi))` when `elev` falls inside a jump-delimiter row pair inserted by
+    /// `generate_lookup_table_with_levees` (`z_hi - z_lo <= 2 * JUMP_WIDTH`), or `None` otherwise.
+    pub(crate) fn jump_interval_at(&self, elev: f64) -> Option<(f64, f64)> {
+        let n_rows = self.rows.len();
+        if n_rows < 2 {
+            return None;
+        }
+        let min_elev = self.rows[0].elevation + MIN_DEPTH;
+        let target_elev = elev.max(min_elev);
+        if target_elev >= self.rows[n_rows - 1].elevation {
+            return None;
+        }
+        let mut low = 0;
+        let mut high = n_rows - 1;
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if self.rows[mid].elevation <= target_elev {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let z_lo = self.rows[low].elevation;
+        let z_hi = self.rows[high].elevation;
+        if z_hi - z_lo <= 2.0 * JUMP_WIDTH {
+            Some((z_lo, z_hi))
+        } else {
+            None
+        }
     }
 
     /// First moment of submerged area about the water surface: ∫ A(y) dy from bed to elev.
@@ -1512,6 +1624,7 @@ pub fn interpolate_geometry_table(
             active_area: mix(|r| r.active_area),
             active_channel_area: mix(|r| r.active_channel_area),
             alpha: mix(|r| r.alpha),
+            beta: mix(|r| r.beta),
             conveyance_left: mix(|r| r.conveyance_left),
             conveyance_right: mix(|r| r.conveyance_right),
         }
@@ -1527,8 +1640,12 @@ pub fn interpolate_geometry_table(
     depths.extend((1..num_slices.max(2)).map(|i| i as f64 * step));
     let rows = depths.into_iter().map(row_at).collect();
     let above = HEIGHTS_ABOVE.iter().map(|h| row_at(max_d + h * max_d.max(1.0))).collect();
+    let bank_min = match (table1.bank_min, table2.bank_min) {
+        (Some(b1), Some(b2)) => Some((1.0 - t) * b1 + t * b2),
+        _ => None,
+    };
 
-    (GeometryTable { rows, above, levee_left: None, levee_right: None }, z_interp)
+    (GeometryTable { rows, above, levee_left: None, levee_right: None, bank_min }, z_interp)
 }
 
 #[cfg(test)]
@@ -2245,6 +2362,7 @@ mod tests {
             above: vec![],
             levee_left: None,
             levee_right: None,
+            bank_min: None,
             rows: vec![GeometryRow {
                 elevation: 1.0,
                 area: 0.0,
@@ -2255,6 +2373,7 @@ mod tests {
                 active_area: 0.0,
                 active_channel_area: 0.0,
                 alpha: 1.0,
+                beta: 1.0,
                 conveyance_left: 0.0,
                 conveyance_right: 0.0,
             }],
@@ -2314,6 +2433,56 @@ mod tests {
         // Total Area = 4.0 * (7.0 - 2.0) [channel] + 3.0 * (7.0 - 6.0) [left ob] + 3.0 * (7.0 - 6.0) [right ob] = 20.0 + 3.0 + 3.0 = 26.0 m2.
         let row_default = xs.compute_properties_at_elevation_with_levees(7.0, Some((3.0, None)), Some((7.0, None)));
         assert!((row_default.active_area - 26.0).abs() < 1e-3, "Expected defaulted overtopped area 26.0, got {}", row_default.active_area);
+    }
+
+    #[test]
+    fn peak_jump_brackets_below_peak_without_smearing() {
+        // Two left-overbank sub-channels separated by an interior ridge peaking at y = 3.0 m.
+        // At elev == 3.0 m the pools already touch and merge into one panel (dropping conveyance),
+        // so the lookup table must insert a row at `3.0 - JUMP_WIDTH` to keep the unmerged
+        // conveyance intact right up to the peak.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0],
+            y: vec![6.0, 1.0, 3.0, 0.5, 4.0, 0.0, 0.0, 6.0],
+            n_stations: vec![0.0, 40.0],
+            n_values: vec![0.08, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, true, false, false, false, true]),
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table(40);
+        let z_peak = 3.0;
+        let below = z_peak - 0.01;
+        let exact_below = xs.compute_properties_at_elevation(below);
+        let interp_below = table.interpolate(below);
+        assert!(
+            (interp_below.conveyance - exact_below.conveyance).abs() / exact_below.conveyance < 1e-3,
+            "smeared peak jump below z_peak: interp K={} vs exact K={}",
+            interp_below.conveyance,
+            exact_below.conveyance
+        );
+        let jump = table
+            .jump_interval_at(z_peak - 0.5 * JUMP_WIDTH)
+            .expect("expected jump interval strictly below peak");
+        assert!((jump.0 - (z_peak - JUMP_WIDTH)).abs() < 1e-9);
+        assert!((jump.1 - z_peak).abs() < 1e-9);
+    }
+
+    #[test]
+    fn channel_min_elevation_ignores_lower_overbank_depression() {
+        // LOB depression reaches 1.0 m while main channel bed sits at 2.0 m.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            y: vec![6.0, 1.0, 5.0, 2.0, 2.0, 5.0, 6.0],
+            n_stations: vec![0.0, 20.0, 50.0],
+            n_values: vec![0.08, 0.035, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true]),
+            ..Default::default()
+        };
+        assert_eq!(xs.channel_min_elevation(), Some(2.0));
     }
 }
 

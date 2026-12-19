@@ -110,6 +110,9 @@ def read_bridge(g, i):
             b["abutments"].append((x, z))
         elif line.startswith("BR Coef="):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
+        elif line.startswith("Bridge Culvert-"):
+            f = line[len("Bridge Culvert-"):].split(",")
+            b["add_weight"] = bool(number(f[1], 1)) if len(f) > 1 else True
     return b
 
 
@@ -293,13 +296,14 @@ def read_geometry(path):
 def bridge_fields(bridges, station):
     """Four-section bridge inputs; `station` gives the position of a bridge on the reach."""
     c = [[v or 0 for v in b["coef"]] for _, b in bridges]
-    # Momentum and Yarnell are computed where their flag is -1; 1 means that they are switched off.
-    method = lambda c: {0: 4 + (1 if c[1] == -1 else 0) + (2 if c[2] == -1 else 0), 1: 3, 2: 2, 3: 1}[int(c[10])]
+    # Momentum and Yarnell are computed whenever their flag is non-zero (1 or -1 in HEC-RAS).
+    method = lambda c: {0: 4 + (1 if c[1] else 0) + (2 if c[2] else 0), 1: 3, 2: 2, 3: 1}[int(c[10])]
     out = {
         "bridge_stations": [station(k, b) for k, b in bridges],
         "bridge_computation_methods": [1] * len(bridges),
         "bridge_low_flow_methods": [3 if method(v) == 4 else method(v) for v in c],
         "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
+        "bridge_momentum_add_weight": [x.get("add_weight", True) for _, x in bridges],
         "bridge_pressure_flow_coeffs_inlet": [v[6] for v in c],
         "bridge_orifice_coeffs": [v[7] for v in c],
         "bridge_pier_drag_coeffs": [v[9] for v in c],
@@ -377,6 +381,19 @@ def friction_method(path):
     return 0
 
 
+def flow_regime(path):
+    """Engine value of the steady flow regime in a plan file (0=Subcritical, 1=Supercritical, 2=Mixed)."""
+    for line in Lines(path).lines:
+        s = line.strip()
+        if s == "Subcritical Flow":
+            return 0
+        if s == "Supercritical Flow":
+            return 1
+        if s == "Mixed Flow":
+            return 2
+    return 0
+
+
 def hecras_results(path):
     """Values per (river, reach, section) for every profile."""
     import h5py  # only needed here, so reading geometry works without it
@@ -410,6 +427,7 @@ def main():
     openings = read_gate_openings(args.flow) if args.flow else None
     plan = args.results.removesuffix(".hdf")
     friction = friction_method(plan) if os.path.exists(plan) else 0
+    regime = flow_regime(plan) if os.path.exists(plan) else 0
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -421,6 +439,9 @@ def main():
             levels = get("wsel")
             p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
             p["friction_slope_method"] = friction
+            p["regime"] = regime
+            if regime in (1, 2):
+                p["upstream_wsel"] = float(levels[0])
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0

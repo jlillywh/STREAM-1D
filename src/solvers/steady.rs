@@ -259,6 +259,10 @@ pub struct SteadyInputs {
     /// High-flow method per bridge: 0 = pressure/weir, 1 = energy.
     #[serde(default)]
     pub bridge_high_flow_methods: Option<Vec<i32>>,
+    /// Include the channel bed weight term in bridge momentum calculations (`Add Weight` in HEC-RAS;
+    /// defaults to true when omitted).
+    #[serde(default)]
+    pub bridge_momentum_add_weight: Option<Vec<bool>>,
     /// Reach length through each bridge for friction (user units). 0 uses interval spacing.
     #[serde(default)]
     pub bridge_lengths: Option<Vec<f64>>,
@@ -563,6 +567,10 @@ pub struct SteadyInputs {
     /// 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean.
     #[serde(default)]
     pub friction_slope_method: Option<u8>,
+    /// Critical depth search method: 0 = HEC-RAS parabolic search (`CRIT_PAR`) with automatic
+    /// fallback to global minimum energy scan (default), 1 = global minimum energy table scan.
+    #[serde(default)]
+    pub critical_depth_method: Option<u8>,
 
     /// Optional tributary reach joining the main channel (steady subcritical today).
     #[serde(default)]
@@ -709,21 +717,153 @@ pub struct SteadyResult {
 }
 
 impl GeometryTable {
-    /// Calculates momentum force (Specific Force) M = Q^2 / (g * A) + A * y_bar
+    /// Calculates momentum force (Specific Force) SF = beta * Q^2 / (g * A) + A * y_bar
     pub fn calculate_specific_force(&self, elev: f64, q: f64) -> f64 {
         let row = self.interpolate(elev);
         if row.area < 1e-6 {
             return f64::INFINITY;
         }
         let area_moment = self.calculate_area_moment(elev);
-        (q * q) / (G_METRIC * row.area) + area_moment
+        (row.beta * q * q) / (G_METRIC * row.area) + area_moment
     }
+}
+
+/// Critical depth search method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriticalDepthMethod {
+    /// HEC-RAS default: 3-point parabolic search (`CRIT_PAR`) with automatic fallback to
+    /// global minimum energy search when parabolic search fails to converge.
+    Parabolic,
+    /// Global minimum specific energy scan over the geometry lookup table.
+    GlobalMin,
+}
+
+impl CriticalDepthMethod {
+    fn from_option(value: Option<u8>) -> Self {
+        match value.unwrap_or(0) {
+            1 => Self::GlobalMin,
+            _ => Self::Parabolic,
+        }
+    }
+}
+
+/// HEC-RAS parabolic critical-depth search (`CRIT_PAR`, Hydraulic Reference Manual Ch. 2).
+///
+/// Evaluates specific energy `E(w) = w + α(w) Q² / (2 g A_flow(w)²)` on a 3-point equally spaced
+/// stencil `(w1, w1 + h, w1 + 2h)` and steps to the fitted parabola's minimum with 70% relaxation
+/// toward `w1` whenever energy rises. Returns `Some(yc)` (depth above `z_min`) on convergence or
+/// `None` when it fails to converge so the caller falls back to `minimum_energy_depth`.
+fn parabolic_critical_depth(
+    energy: impl Fn(f64) -> f64,
+    z_min: f64,
+    start_depth: f64,
+) -> Option<f64> {
+    // HEC-RAS default Critical Tol = 0.01 ft (0.003048 m; manual states 0.003 m in SI).
+    // Level-6 CRIT_PAR logs show X = 0.0100 ft (energy tol), Y = 2*X = 0.0200 ft (WSEL tol),
+    // and starting elevation offset delta0 = +0.01 ft (= tol).
+    const CRIT_TOL_M: f64 = 0.01 * FT_TO_M;
+    const WSEL_TOL_M: f64 = 2.0 * CRIT_TOL_M;
+    const DELTA0_M: f64 = CRIT_TOL_M;
+    // Exact NTRY cap is not documented in the HEC-RAS manual; 60 total evaluations matches
+    // Critical Creek and deep-flood sections (e.g. Baxter RS 45411) while falling back if stuck.
+    const MAX_NTRY: usize = 60;
+    // Cap on consecutive 70% relaxation sub-steps per outer parabolic iteration
+    // (CRITCREK.LOG RS 3 uses 7 evaluations IPAR 5..11 and sits on the 0.01 ft energy edge;
+    // 20 avoids prematurely aborting borderline double-precision convergence).
+    const MAX_DAMP_STEPS: usize = 20;
+
+    if !start_depth.is_finite() || start_depth <= 1e-6 {
+        return None;
+    }
+
+    let min_wsel = z_min + DELTA0_M;
+    let mut w1 = z_min + start_depth + DELTA0_M;
+    let mut e1 = energy(w1);
+    if !e1.is_finite() {
+        return None;
+    }
+
+    let mut ntry: usize = 2; // matches HEC-RAS CRIT_PAR log NTRY=2 at initial evaluation
+    while ntry < MAX_NTRY {
+        // Level-6 CRIT_PAR log uses HTINC = 0.05 * (WSEL1 - z_min - 0.01 ft) at each new
+        // 3-point stencil (IPAR=3). Clamp below to CRIT_TOL_M so the stencil never collapses.
+        let htinc = (0.05 * (w1 - min_wsel)).max(CRIT_TOL_M);
+        let e2 = energy(w1 + htinc);
+        let e3 = energy(w1 + 2.0 * htinc);
+        ntry += 2;
+        if !e2.is_finite() || !e3.is_finite() {
+            return None;
+        }
+
+        let d1 = e2 - e1;
+        let d2 = e3 - e2;
+        let dd = d2 - d1;
+
+        // Convex upward (dd > 0): parabolic vertex at u = 0.5 - d1 / dd, clamped to [-10, +10]
+        // (verified against CRITCREK.LOG RS 1 NTRY 20 and RS 4 NTRY 5 where u clamps at +10).
+        // Concave down or flat (dd <= 0): step +/-10 * htinc along -sign(d1)
+        // (verified against RS 2 NTRY 8, RS 3 NTRY 14, RS 7 NTRY 20).
+        let u = if dd > 1e-12 {
+            (0.5 - d1 / dd).clamp(-10.0, 10.0)
+        } else if d1 < 0.0 {
+            10.0
+        } else {
+            -10.0
+        };
+
+        let mut w_new = (w1 + u * htinc).max(min_wsel);
+        let mut accepted = false;
+        let mut damp_steps = 0;
+
+        while ntry < MAX_NTRY && damp_steps <= MAX_DAMP_STEPS {
+            let mut e_new = energy(w_new);
+            ntry += 1;
+            if !e_new.is_finite() {
+                return None;
+            }
+
+            // Converged when |W_new - W1| < 2*tol (Y = 0.02 ft) and |E_new - E1| < tol (X = 0.01 ft),
+            // verified on all 12 Critical Creek sections (including RS 3 NTRY 19 vs 20).
+            if (w_new - w1).abs() < WSEL_TOL_M && (e_new - e1).abs() < CRIT_TOL_M {
+                return Some((w_new - z_min).max(0.0));
+            }
+
+            if e_new <= e1 {
+                // If a damped upward overshoot step lands right past a conveyance-drop ridge
+                // (within WSEL_TOL_M) where energy jumped up by > CRIT_TOL_M, step back onto
+                // the lower-energy side of the ridge instead of entering a higher-energy pocket.
+                if damp_steps > 0 && w_new > w1 + WSEL_TOL_M {
+                    let w_back = w_new - WSEL_TOL_M;
+                    let e_back = energy(w_back);
+                    if e_back.is_finite() && e_back < e_new - CRIT_TOL_M {
+                        w_new = w_back;
+                        e_new = e_back;
+                    }
+                }
+                w1 = w_new;
+                e1 = e_new;
+                accepted = true;
+                break;
+            }
+
+            // Energy rose above EG1: damp 70% back toward WSEL1 (IPAR = 6, 7, ...).
+            w_new = (w_new + 0.7 * (w1 - w_new)).max(min_wsel);
+            damp_steps += 1;
+        }
+
+        if !accepted {
+            return None;
+        }
+    }
+
+    None
 }
 
 /// Depth of minimum specific energy `y + αQ²/(2gA²)`, or `None` when it is not inside the table.
 ///
-/// Overbanks make α change with depth and can give several local minima; as in HEC-RAS the one
-/// with the lowest energy is used.
+/// Overbanks make α change with depth and can give several local minima; this scans the table
+/// for the global minimum energy (used as fallback when `CRIT_PAR` fails to converge, or when
+/// `critical_depth_method == 1`).
 fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
     let energy = |elev: f64| {
         let row = table.interpolate(elev);
@@ -751,6 +891,118 @@ fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
     Some(0.5 * (low + high) - rows[0].elevation)
 }
 
+/// Depth of critical flow via HEC-RAS's slice/secant method (`CRIT_SEC`, Hydraulic Reference
+/// Manual Ch. 2).
+///
+/// Slices each elevation segment (partitioned at active levee crest elevations) into uniform
+/// ~25-slice intervals matching HEC-RAS's secant table so sub-slice geometry ripples cannot
+/// create spurious minima, and returns the first (lowest-elevation) smooth interior local minimum
+/// (`E[k] <= E[k-1] && E[k] < E[k+1]`), refined by ternary search within `[w[k-1], w[k+1]]`.
+/// Falls back to [`minimum_energy_depth`] if no interior local minimum exists.
+fn smooth_minimum_energy_depth(
+    table: &GeometryTable,
+    xs_metric: Option<&CrossSection>,
+    q: f64,
+) -> Option<f64> {
+    let energy = |elev: f64| {
+        let row = if let Some(xs) = xs_metric {
+            xs.compute_properties_at_elevation_with_modifiers(
+                elev,
+                xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()),
+                xs.blocked_obstructions.as_deref(),
+                xs.guide_banks.as_ref().filter(|g| g.is_configured()),
+                table.levee_left,
+                table.levee_right,
+            )
+        } else {
+            table.interpolate(elev)
+        };
+        let area = flow_area_for_row(&row);
+        if area < 1e-6 {
+            return f64::INFINITY;
+        }
+        elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
+    };
+    let rows: Vec<&GeometryRow> = table.rows.iter().chain(&table.above).collect();
+    if rows.len() < 3 {
+        return minimum_energy_depth(table, q);
+    }
+    let z_min = rows[0].elevation;
+    let z_max = rows[rows.len() - 1].elevation;
+    let eps = 0.005 * FT_TO_M;
+
+    // Build continuous elevation segments split at active levee crest elevations (and bank top),
+    // matching HEC-RAS's CRIT_SEC slice table (25 intervals below levee/bank, 20 above).
+    let mut breaks: Vec<f64> = [table.levee_left, table.levee_right]
+        .into_iter()
+        .flatten()
+        .filter_map(|(x, z)| z.or_else(|| xs_metric.and_then(|xs| xs.ground_elevation_at(x))))
+        .filter(|&z| z.is_finite() && z > z_min + 4.0 * eps && z < z_max - 4.0 * eps)
+        .collect();
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 4.0 * eps);
+
+    let mut segments: Vec<(f64, f64, usize)> = Vec::new();
+    let mut lo = z_min + eps;
+    for zl in breaks {
+        if zl - eps > lo + 2.0 * eps {
+            segments.push((lo, zl - eps, 24));
+        }
+        lo = zl + eps;
+    }
+    if z_max > lo + 2.0 * eps {
+        // Use finer slicing near the main channel/levee top and coarser slicing above, matching
+        // HEC-RAS's 25-slice main-channel + 5-15 overbank secant table.
+        let bank_top = xs_metric
+            .and_then(|xs| xs.min_bank_elevation())
+            .or(table.bank_min)
+            .filter(|&b| b > lo + 0.5 && b < z_max - 0.5);
+        if let Some(bt) = bank_top {
+            segments.push((lo, bt, 20));
+            segments.push((bt, z_max, 15));
+        } else {
+            segments.push((lo, z_max, 25));
+        }
+    }
+
+    for (seg_lo, seg_hi, n_slices) in segments {
+        let step = (seg_hi - seg_lo) / n_slices as f64;
+        if step <= 1e-6 {
+            continue;
+        }
+        let samples: Vec<(f64, f64)> = (0..=n_slices)
+            .map(|k| {
+                let w = (seg_lo + k as f64 * step).min(seg_hi);
+                (w, energy(w))
+            })
+            .collect();
+        for k in 1..n_slices {
+            let e_prev = samples[k - 1].1;
+            let e_curr = samples[k].1;
+            let e_next = samples[k + 1].1;
+            if e_curr.is_finite()
+                && e_prev.is_finite()
+                && e_next.is_finite()
+                && e_curr <= e_prev
+                && e_curr < e_next
+            {
+                let mut low = samples[k - 1].0;
+                let mut high = samples[k + 1].0;
+                for _ in 0..50 {
+                    let third = (high - low) / 3.0;
+                    if energy(low + third) < energy(high - third) {
+                        high -= third;
+                    } else {
+                        low += third;
+                    }
+                }
+                return Some(0.5 * (low + high) - z_min);
+            }
+        }
+    }
+    minimum_energy_depth(table, q)
+}
+
 /// `table` with the ineffective areas, obstructions and guide banks of `xs` applied to every row.
 fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
     let row = |r: &GeometryRow| geometry_row_at_elevation(table, Some(xs), r.elevation, None, None);
@@ -761,24 +1013,116 @@ fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
     }
 }
 
-/// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
-pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
-    if table.rows.is_empty() {
-        return 0.0;
-    }
-    // With α = 1 and no clipped area, minimum energy is the Froude condition solved below.
-    if q.abs() > 1e-9
-        && table
-            .rows
-            .iter()
-            .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area)
-    {
-        if let Some(depth) = minimum_energy_depth(table, q) {
-            return depth;
-        }
+/// Solves critical depth (yc) relative to bottom elevation with optional exact cross-section
+/// geometry, critical-depth search method, and downstream-boundary starting-depth state.
+///
+/// Returns `(yc, next_carry_depth)`, where `next_carry_depth` is the depth carried into the next
+/// upstream section's `CRIT_PAR` start (matching HEC-RAS's `CRITWS`, where each interior section
+/// starts at `min(prev_yc_channel, 0.9 * bank_height)` when `CRIT_PAR` converged at the previous
+/// section, or retains the previous starting depth when `CRIT_PAR` fell back to `CRIT_SEC`).
+///
+/// `xs_metric` (if provided) must already be in metric units.
+fn solve_critical_depth_with_options(
+    xs_metric: Option<&CrossSection>,
+    table: &GeometryTable,
+    q: f64,
+    method: CriticalDepthMethod,
+    is_downstream_boundary: bool,
+    prev_carry_depth: Option<f64>,
+) -> (f64, Option<f64>) {
+    if table.rows.is_empty() || q.abs() <= 1e-9 {
+        return (0.0, prev_carry_depth);
     }
     let y_min = table.rows[0].elevation;
     let y_max = table.rows[table.rows.len() - 1].elevation;
+    let ch_min = xs_metric
+        .and_then(|xs| xs.channel_min_elevation())
+        .filter(|&c| c.is_finite() && c >= y_min)
+        .unwrap_or(y_min);
+    let has_levee = table.levee_left.is_some() || table.levee_right.is_some();
+    let has_blocked = xs_metric
+        .is_some_and(|xs| xs.blocked_obstructions.as_ref().is_some_and(|b| !b.is_empty()));
+    // Per HEC-RAS Ch. 2 and Level-6 Wailupe logs, sections with levees or blocked obstructions
+    // bypass parabolic CRIT_PAR and use slice/secant critical-depth search.
+    let force_secant = has_levee || has_blocked;
+    let needs_dynamic = xs_metric.is_some_and(|xs| section_needs_dynamic_geometry(xs, None));
+    // With α = 1 and no clipped area, minimum energy is the exact Froude condition solved below.
+    let needs_energy_min = needs_dynamic
+        || has_levee
+        || table
+            .rows
+            .iter()
+            .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area);
+
+    let mut next_carry = prev_carry_depth;
+    if needs_energy_min {
+        if method == CriticalDepthMethod::Parabolic && !force_secant {
+            // HEC-RAS seeds CRIT_PAR from min(z_LB, z_RB); fall back to table top when no
+            // overbank subdivision is defined or banks sit at/below bed.
+            let bank_min = xs_metric
+                .and_then(|xs| xs.min_bank_elevation())
+                .or(table.bank_min)
+                .filter(|&b| b > y_min + 1e-6)
+                .unwrap_or(y_max);
+            let bank_height = (bank_min - y_min).max(0.0);
+            // Level-6 CRITCREK.LOG uses 0.2 * bank_height at the downstream boundary XS (STRWSE),
+            // and min(prev_yc_channel, 0.9 * bank_height) at interior cross sections (BCKWTR).
+            let start_depth = if is_downstream_boundary {
+                0.2 * bank_height
+            } else {
+                let cap = 0.9 * bank_height;
+                match prev_carry_depth {
+                    Some(prev) if prev > 1e-6 => prev.min(cap),
+                    _ => cap,
+                }
+            };
+            let energy = |elev: f64| {
+                let row = if let Some(xs) = xs_metric {
+                    xs.compute_properties_at_elevation_with_modifiers(
+                        elev,
+                        xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()),
+                        xs.blocked_obstructions.as_deref(),
+                        xs.guide_banks.as_ref().filter(|g| g.is_configured()),
+                        table.levee_left,
+                        table.levee_right,
+                    )
+                } else {
+                    table.interpolate(elev)
+                };
+                let area = flow_area_for_row(&row);
+                if area < 1e-6 {
+                    return f64::INFINITY;
+                }
+                elev + row.alpha * (q / area).powi(2) / (2.0 * G_METRIC)
+            };
+            if let Some(depth) = parabolic_critical_depth(energy, y_min, start_depth) {
+                let yc_ch = ((y_min + depth) - ch_min).max(0.0);
+                return (depth, Some(yc_ch));
+            }
+            // Parabolic search did not converge: automatically fall back to global minimum energy
+            // scan (matching HEC-RAS's CRIT_PAR -> CRIT_SEC fallback) and keep start_depth as the
+            // carried depth for the next section.
+            next_carry = Some(start_depth);
+        }
+
+        let effective = xs_metric
+            .filter(|_| needs_dynamic)
+            .map(|xs| effective_table(table, xs));
+        let fallback_table = effective.as_ref().unwrap_or(table);
+        let fallback_depth = if force_secant {
+            smooth_minimum_energy_depth(fallback_table, xs_metric, q)
+        } else {
+            minimum_energy_depth(fallback_table, q)
+        };
+        if let Some(depth) = fallback_depth {
+            if force_secant {
+                let yc_ch = ((y_min + depth) - ch_min).max(0.0);
+                next_carry = Some(yc_ch);
+            }
+            return (depth, next_carry);
+        }
+    }
+
     let survey_depth = (y_max - y_min).max(1.0);
 
     let mut low = 0.0;
@@ -815,12 +1159,27 @@ pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
         }
         best_yc = mid;
     }
-    best_yc
+    let yc_ch = ((y_min + best_yc) - ch_min).max(0.0);
+    (best_yc, Some(yc_ch))
+}
+
+/// Solves critical depth (yc) relative to bottom elevation for a cross section lookup table.
+pub fn solve_critical_depth_table(table: &GeometryTable, q: f64) -> f64 {
+    solve_critical_depth_with_options(None, table, q, CriticalDepthMethod::Parabolic, false, None).0
 }
 
 /// Solves critical depth (yc) relative to bottom elevation for a cross section.
-pub fn solve_critical_depth(_xs: &CrossSection, table: &GeometryTable, q: f64) -> f64 {
-    solve_critical_depth_table(table, q)
+pub fn solve_critical_depth(xs: &CrossSection, table: &GeometryTable, q: f64) -> f64 {
+    let xs_metric = xs.to_metric();
+    solve_critical_depth_with_options(
+        Some(&xs_metric),
+        table,
+        q,
+        CriticalDepthMethod::Parabolic,
+        false,
+        None,
+    )
+    .0
 }
 
 /// Solves normal depth (yn) for a given cross section lookup table using bisection search.
@@ -1090,6 +1449,63 @@ pub fn solve_step(
     )
 }
 
+/// HEC-RAS "Water surface calculation tolerance" (`Std Step Tol`, default 0.01 ft = 0.003048 m).
+const HEC_STD_STEP_TOL: f64 = 0.01 * FT_TO_M;
+
+/// HEC-RAS "Maximum difference tolerance" (`Max Error Tol`, default 0.30 ft = 0.09144 m).
+///
+/// HEC-RAS Hydraulic Reference Manual, Chapter 2, "Computation Procedure"
+/// (<https://www.hec.usace.army.mil/confluence/rasdocs/ras1dtechref/latest/theoretical-basis-for-one-dimensional-and-two-dimensional-hydrodynamic-calculations/1d-steady-flow-water-surface-profiles/computation-procedure>):
+///
+/// > "The program is constrained by a maximum number of iterations (the default is 20) for
+/// > balancing the water surface. While the program is iterating, it keeps track of the water
+/// > surface that produces the minimum amount of error between the assumed and computed values.
+/// > This water surface is called the minimum error water surface. If the maximum number of
+/// > iterations is reached before a balanced water surface is achieved, the program will then
+/// > calculate critical depth (if this has not already been done). The program then checks to
+/// > see if the error associated with the minimum error water surface is within a predefined
+/// > tolerance (the default is 0.3 ft or 0.1 m). If the minimum error water surface has an
+/// > associated error less than the predefined tolerance, and this water surface is on the
+/// > correct side of critical depth, then the program will use this water surface as the final
+/// > answer and set a warning message that it has done so. If the minimum error water surface
+/// > has an associated error that is greater than the predefined tolerance, or it is on the
+/// > wrong side of critical depth, the program will use critical depth as the final answer for
+/// > the cross section and set a warning message that it has done so."
+const HEC_MAX_ERROR_TOL: f64 = 0.3 * FT_TO_M;
+
+/// HEC-RAS 7.0.2 supercritical WSCHECK limit on minimum-error acceptance (0.10 ft):
+/// across all 31 supercritical N=20 events in the 12 Critical Creek Level-6 logs (plus mx_q75
+/// RS 7.8), all 18 events with error <= 0.0842 ft keep ws_comp (proven by logged supercritical
+/// momentum matching SF(ws_comp)), while all 14 events with error >= 0.1016 ft default to
+/// critical depth (logged supercritical momentum matching SF(ws_crit)).
+const HEC_SUPER_MIN_ERROR_TOL: f64 = 0.10 * FT_TO_M;
+
+/// Half-width (m) used to probe on both sides of a discontinuity in `solve_step_varying_flow`,
+/// wider than `geometry::processor::JUMP_WIDTH` (`1e-6 m`) so both samples sit strictly outside
+/// the linearly interpolated jump ramp.
+const JUMP_PROBE: f64 = 2.0 * crate::geometry::processor::JUMP_WIDTH;
+
+/// Residual threshold (m) distinguishing a balanced standard-step root from a discontinuity jump.
+const JUMP_RESIDUAL_TOL: f64 = 1e-3;
+
+/// Convergence outcome of a single standard step, corresponding to HEC-RAS's `Std Stp Case`:
+/// - `Balanced`: `Std Stp Case = 1` (energy equation balanced within tolerance)
+/// - `MinimumError`: `Std Stp Case = 2` (minimum-error water surface within `HEC_MAX_ERROR_TOL`
+///   on the valid side of critical depth was assumed)
+/// - `CriticalDepth`: `Std Stp Case = 3` (critical depth assumed)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StandardStepCase {
+    Balanced,
+    MinimumError,
+    CriticalDepth,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StepOutcome {
+    wsel: f64,
+    case: StandardStepCase,
+}
+
 /// Steps from section 1 (known WSEL) to section 2 (unknown WSEL) using the Standard Step Method.
 ///
 /// Each velocity head uses the discharge at its own section. Subcritical steps run against the
@@ -1111,43 +1527,146 @@ pub fn solve_step_varying_flow(
     use_channel1: bool,
     use_channel2: bool,
 ) -> Option<f64> {
-    let row1 = interpolate_step_row(table1, xs1, ineffective1, y1);
-    let area1 = step_flow_area(&row1, use_channel1, ineffective1);
-    if area1 < 1e-6 {
-        return None;
-    }
-    let hv1 = step_alpha(&row1, use_channel1) * (q1 * q1) / (2.0 * G_METRIC * area1 * area1);
-    let k1 = row1.conveyance;
+    solve_step_varying_flow_outcome(
+        table1,
+        xs1,
+        ineffective1,
+        y1,
+        table2,
+        xs2,
+        ineffective2,
+        z2_min,
+        yc2,
+        q1,
+        q2,
+        reach,
+        is_subcritical,
+        use_channel1,
+        use_channel2,
+    )
+    .map(|outcome| outcome.wsel)
+}
 
-    let target_residual = |y2: f64| -> Option<f64> {
-        let row2 = interpolate_step_row(table2, xs2, ineffective2, y2);
-        let area2 = step_flow_area(&row2, use_channel2, ineffective2);
-        if area2 < 1e-6 {
+#[allow(clippy::too_many_arguments)]
+fn solve_step_varying_flow_outcome(
+    table1: &GeometryTable,
+    xs1: Option<&CrossSection>,
+    ineffective1: Option<&IneffectiveFlowAreas>,
+    y1: f64, // WSEL 1
+    table2: &GeometryTable,
+    xs2: Option<&CrossSection>,
+    ineffective2: Option<&IneffectiveFlowAreas>,
+    z2_min: f64,
+    yc2: f64,
+    q1: f64, // discharge magnitude at section 1
+    q2: f64, // discharge magnitude at section 2
+    reach: &StepReach,
+    is_subcritical: bool,
+    use_channel1: bool,
+    use_channel2: bool,
+) -> Option<StepOutcome> {
+    let step_residual = |r1: &GeometryRow, y2: f64, r2: &GeometryRow| -> Option<f64> {
+        let a1 = step_flow_area(r1, use_channel1, ineffective1);
+        let a2 = step_flow_area(r2, use_channel2, ineffective2);
+        if a1 < 1e-6 || a2 < 1e-6 {
             return None;
         }
-        let hv2 = step_alpha(&row2, use_channel2) * (q2 * q2) / (2.0 * G_METRIC * area2 * area2);
-        let k2 = row2.conveyance;
-
-        let sf = reach.friction.slope(q1, k1, q2, k2)?;
-        let hf = reach.weighted_length(q1, &row1, q2, &row2) * sf;
-
-        let (hv_upstream, hv_downstream) = if is_subcritical { (hv2, hv1) } else { (hv1, hv2) };
+        let h1 = step_alpha(r1, use_channel1) * (q1 * q1) / (2.0 * G_METRIC * a1 * a1);
+        let h2 = step_alpha(r2, use_channel2) * (q2 * q2) / (2.0 * G_METRIC * a2 * a2);
+        let sf = reach.friction.slope(q1, r1.conveyance, q2, r2.conveyance)?;
+        let hf = reach.weighted_length(q1, r1, q2, r2) * sf;
+        let (hv_upstream, hv_downstream) = if is_subcritical { (h2, h1) } else { (h1, h2) };
         let c_ec = if hv_downstream > hv_upstream {
             reach.contraction
         } else {
             reach.expansion
         };
-        let ho = c_ec * (hv2 - hv1).abs();
-
+        let ho = c_ec * (h2 - h1).abs();
         if is_subcritical {
             // Upstream step: H2 = H1 + hf + ho
-            Some(y2 + hv2 - (y1 + hv1 + hf + ho))
+            Some(y2 + h2 - (y1 + h1 + hf + ho))
         } else {
             // Downstream step: H2 = H1 - hf - ho
-            Some(y2 + hv2 - (y1 + hv1 - hf - ho))
+            Some(y2 + h2 - (y1 + h1 - hf - ho))
         }
     };
 
+    let row1 = interpolate_step_row(table1, xs1, ineffective1, y1);
+    if step_flow_area(&row1, use_channel1, ineffective1) < 1e-6 {
+        return None;
+    }
+
+    let target_residual = |y2: f64| -> Option<f64> {
+        let row2 = interpolate_step_row(table2, xs2, ineffective2, y2);
+        step_residual(&row1, y2, &row2)
+    };
+
+    let ws_crit = z2_min + yc2;
+
+    // HEC-RAS WSCHECK fallback for a minimum-error trial `(y_trial, r_trial)`.
+    // Since `target_residual(y) = (y + hv) - EG_req = y - WS_computed`, HEC-RAS's
+    // `error = WS_computed - WS_assumed = -r_trial`, so `WS_computed = y_trial - r_trial`.
+    // Across all 44 N=20 events in the Critical Creek Level-6 logs:
+    // - Subcritical keeps MinimumError iff err <= 0.30 ft AND ws_comp - ws_crit > 0.30 ft (13/13);
+    //   otherwise WSCHECK defaults to critical depth immediately.
+    // - Supercritical keeps MinimumError iff err <= 0.10 ft AND ws_comp <= ws_crit (31/31);
+    //   otherwise WSCHECK defaults to critical depth.
+    let minimum_error_fallback = |y_trial: f64, r_trial: f64, r_comp: Option<f64>| -> StepOutcome {
+        let ws_comp = y_trial - r_trial;
+        let err = r_trial.abs();
+        // A candidate is only Balanced if BOTH the trial residual and the residual evaluated
+        // at `ws_comp` itself stay within HEC-RAS's 0.01 ft standard-step tolerance (so a
+        // discontinuity jump whose `ws_comp` lands across the ridge with > 0.01 ft error is
+        // treated as MinimumError, matching HEC-RAS's final-iteration check).
+        if err <= HEC_STD_STEP_TOL && r_comp.is_some_and(|rc| rc.abs() <= HEC_STD_STEP_TOL) {
+            let on_valid_side = if is_subcritical {
+                ws_comp >= ws_crit
+            } else {
+                ws_comp <= ws_crit && ws_comp > z2_min + 1e-5
+            };
+            if on_valid_side {
+                return StepOutcome {
+                    wsel: ws_comp,
+                    case: StandardStepCase::Balanced,
+                };
+            }
+        }
+        let accepted_min_err = if is_subcritical {
+            err <= HEC_MAX_ERROR_TOL && ws_comp > ws_crit + HEC_MAX_ERROR_TOL
+        } else {
+            err <= HEC_SUPER_MIN_ERROR_TOL && ws_comp <= ws_crit && ws_comp > z2_min + 1e-5
+        };
+        if accepted_min_err {
+            StepOutcome {
+                wsel: ws_comp,
+                case: StandardStepCase::MinimumError,
+            }
+        } else {
+            StepOutcome {
+                wsel: ws_crit,
+                case: StandardStepCase::CriticalDepth,
+            }
+        }
+    };
+
+    // Refine the minimum-|residual| trial within `[lo_bound, hi_bound]`.
+    let refine_min_residual = |mut best_y: f64, mut best_r: f64, lo_bound: f64, hi_bound: f64, mut step: f64| -> (f64, f64) {
+        for _ in 0..25 {
+            step *= 0.5;
+            if step < 1e-7 {
+                break;
+            }
+            for cand in [(best_y - step).max(lo_bound), (best_y + step).min(hi_bound)] {
+                if let Some(r) = target_residual(cand) {
+                    if r.abs() < best_r.abs() {
+                        best_y = cand;
+                        best_r = r;
+                    }
+                }
+            }
+        }
+        (best_y, best_r)
+    };
 
     // Define search bounds based on flow regime to prevent conjugate depth crossing
     let upstream_has_reach_modifiers =
@@ -1157,15 +1676,15 @@ pub fn solve_step_varying_flow(
     let subcritical_floor = if ineffective2.is_some_and(|i| i.is_configured()) {
         y1.max(z2_min + 1e-5)
     } else {
-        z2_min + yc2 + 1e-5
+        ws_crit + 1e-5
     };
     let (mut low, mut high) = if is_subcritical {
         let l = subcritical_floor;
-        let h = y1.max(z2_min + yc2) + 20.0;
+        let h = y1.max(ws_crit) + 20.0;
         (l, h)
     } else {
         let l = z2_min + 1e-5;
-        let h = z2_min + yc2 - 1e-5;
+        let h = ws_crit - 1e-5;
         (l, h)
     };
 
@@ -1194,27 +1713,167 @@ pub fn solve_step_varying_flow(
         }
     };
 
+    // Subcritical flow with a levee: if a solution already brackets below the lowest active
+    // levee crest (`r(low) <= 0 <= r(z_lev - eps)`), solve inside the channel below the levee
+    // rather than jumping straight above the levee into an overbank solution.
+    let mut sub_levee_cap: Option<f64> = None;
+    if is_subcritical && res_low <= 0.0 {
+        let lowest_levee = [table2.levee_left, table2.levee_right]
+            .into_iter()
+            .flatten()
+            .filter_map(|(x, z)| z.or_else(|| xs2.and_then(|xs| xs.ground_elevation_at(x))))
+            .filter(|&z| z > low + JUMP_PROBE && z < high)
+            .reduce(f64::min);
+        if let Some(z_lev) = lowest_levee {
+            let below_lev = z_lev - JUMP_PROBE;
+            if let Some(r_below) = target_residual(below_lev) {
+                if r_below >= 0.0 {
+                    high = below_lev;
+                    res_high = r_below;
+                    sub_levee_cap = Some(below_lev);
+                }
+            }
+        }
+    }
+
+    // In supercritical flow, conveyance jumps (overbank ridges, levees) can create multiple
+    // balanced roots straddling a jump delimiter. Partition `[low, high]` at table jump
+    // delimiters, bisect each continuous sub-interval that changes sign, and when multiple
+    // balanced roots exist choose the one closest to HEC-RAS's Ch. 2 supercritical Trial 0
+    // depth projection.
+    if !is_subcritical && !upstream_has_reach_modifiers && high > low {
+        let mut pieces: Vec<(f64, f64)> = Vec::new();
+        let mut seg_lo = low;
+        let mut has_jump = false;
+        for pair in table2.rows.windows(2) {
+            let z_lo = pair[0].elevation;
+            let z_hi = pair[1].elevation;
+            if z_hi - z_lo <= 2.0 * crate::geometry::processor::JUMP_WIDTH {
+                if z_hi <= low || z_lo >= high {
+                    continue;
+                }
+                has_jump = true;
+                if z_lo > seg_lo {
+                    pieces.push((seg_lo, z_lo));
+                }
+                seg_lo = z_hi.min(high);
+            }
+        }
+        if has_jump {
+            if seg_lo < high {
+                pieces.push((seg_lo, high));
+            }
+            let mut roots: Vec<f64> = Vec::new();
+            for (a, b) in pieces {
+                let (Some(ra), Some(rb)) = (target_residual(a), target_residual(b)) else {
+                    continue;
+                };
+                if ra * rb <= 0.0 {
+                    let (mut lo_p, mut hi_p, mut r_lo_p) = (a, b, ra);
+                    for _ in 0..50 {
+                        let mid = 0.5 * (lo_p + hi_p);
+                        let Some(rm) = target_residual(mid) else {
+                            break;
+                        };
+                        if rm.abs() < 1e-8 {
+                            lo_p = mid;
+                            hi_p = mid;
+                            break;
+                        }
+                        if r_lo_p * rm <= 0.0 {
+                            hi_p = mid;
+                        } else {
+                            lo_p = mid;
+                            r_lo_p = rm;
+                        }
+                    }
+                    let cand = 0.5 * (lo_p + hi_p);
+                    if target_residual(cand).is_some_and(|r| r.abs() < JUMP_RESIDUAL_TOL) {
+                        roots.push(cand);
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                let chosen = if roots.len() == 1 {
+                    roots[0]
+                } else {
+                    let z1_min = table1.rows.first().map_or(z2_min, |r| r.elevation);
+                    let projected = z2_min + (y1 - z1_min).max(0.0);
+                    let y_trial0 = if projected < ws_crit - 1e-5 {
+                        projected
+                    } else {
+                        ws_crit - 0.1 * (ws_crit - z2_min)
+                    };
+                    roots
+                        .into_iter()
+                        .min_by(|a, b| (a - y_trial0).abs().total_cmp(&(b - y_trial0).abs()))
+                        .unwrap()
+                };
+                return Some(StepOutcome {
+                    wsel: chosen,
+                    case: StandardStepCase::Balanced,
+                });
+            }
+        }
+    }
+
     if res_low * res_high > 0.0 {
+        let mut unbracketed_best = if res_low.abs() <= res_high.abs() {
+            (low, res_low)
+        } else {
+            (high, res_high)
+        };
+        let mut unbracketed_step = 0.1;
+
         if is_subcritical {
             // Expand subcritical upper bound if needed
             for _ in 0..5 {
                 high += 20.0;
                 if let Some(r_high) = target_residual(high) {
                     res_high = r_high;
+                    if r_high.abs() < unbracketed_best.1.abs() {
+                        unbracketed_best = (high, r_high);
+                    }
                     if res_low * res_high <= 0.0 {
                         break;
                     }
                 }
             }
-            // Ineffective / low-conveyance reaches: scan upward from known downstream stage
+            // Ineffective / levee / low-conveyance reaches: scan upward from critical floor,
+            // including every table jump endpoint so narrow roots just above a levee crest
+            // cannot be stepped over by the uniform 0.1 m grid.
             if res_low * res_high > 0.0 {
+                let mut scan_pts: Vec<f64> = (1..=160)
+                    .map(|k| subcritical_floor + k as f64 * 0.1)
+                    .collect();
+                if !upstream_has_reach_modifiers {
+                    let scan_max = subcritical_floor + 16.0;
+                    for pair in table2.rows.windows(2) {
+                        let z_lo = pair[0].elevation;
+                        let z_hi = pair[1].elevation;
+                        if z_hi - z_lo <= 2.0 * crate::geometry::processor::JUMP_WIDTH {
+                            if z_lo > subcritical_floor && z_lo < scan_max {
+                                scan_pts.push(z_lo);
+                            }
+                            if z_hi > subcritical_floor && z_hi < scan_max {
+                                scan_pts.push(z_hi);
+                            }
+                        }
+                    }
+                    scan_pts.sort_by(f64::total_cmp);
+                    scan_pts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+                }
                 let mut scan_base = subcritical_floor;
                 if let Some(mut r_base) = target_residual(scan_base) {
-                    let mut scan_top = scan_base;
-                    for _ in 0..160 {
-                        scan_top += 0.1;
+                    if r_base.abs() < unbracketed_best.1.abs() {
+                        unbracketed_best = (scan_base, r_base);
+                    }
+                    for scan_top in scan_pts {
                         if let Some(r_top) = target_residual(scan_top) {
-                            if r_base * r_top <= 0.0 {
+                            if r_top.abs() < unbracketed_best.1.abs() {
+                                unbracketed_best = (scan_top, r_top);
+                            }
+                            if r_base <= 0.0 && r_top >= 0.0 {
                                 low = scan_base;
                                 high = scan_top;
                                 res_low = r_base;
@@ -1227,30 +1886,136 @@ pub fn solve_step_varying_flow(
                     }
                 }
             }
+        } else if high > low {
+            // Scan supercritical interval `[low, high]` for any interior sign change or
+            // minimum-error water surface.
+            const N_SUPER_GRID: usize = 40;
+            let step = (high - low) / N_SUPER_GRID as f64;
+            unbracketed_step = step;
+            let mut prev = (low, res_low);
+            for k in 1..=N_SUPER_GRID {
+                let y = (low + k as f64 * step).min(high);
+                if let Some(r) = target_residual(y) {
+                    if r.abs() < unbracketed_best.1.abs() {
+                        unbracketed_best = (y, r);
+                    }
+                    if prev.1 * r <= 0.0 {
+                        low = prev.0;
+                        high = y;
+                        res_low = prev.1;
+                        res_high = r;
+                        break;
+                    }
+                    prev = (y, r);
+                }
+            }
         }
+
         if res_low * res_high > 0.0 {
             if is_subcritical && upstream_has_reach_modifiers {
                 let mut best_y = subcritical_floor;
-                let mut best_abs = f64::INFINITY;
+                let mut best_r = f64::INFINITY;
                 let mut y_try = best_y;
                 for _ in 0..250 {
                     if let Some(r) = target_residual(y_try) {
-                        let abs_r = r.abs();
-                        if abs_r < best_abs {
-                            best_abs = abs_r;
+                        if r.abs() < best_r.abs() {
+                            best_r = r;
                             best_y = y_try;
                         }
-                        if abs_r < 1e-6 {
-                            return Some(y_try);
+                        if r.abs() < 1e-6 {
+                            return Some(StepOutcome {
+                                wsel: y_try,
+                                case: StandardStepCase::Balanced,
+                            });
                         }
                     }
                     y_try += 0.05;
                 }
-                if best_abs < 0.05 {
-                    return Some(best_y);
+                if best_r.abs() < 0.05 {
+                    return Some(StepOutcome {
+                        wsel: best_y,
+                        case: StandardStepCase::Balanced,
+                    });
+                }
+                if best_r.is_finite() {
+                    let (ry, rr) = refine_min_residual(
+                        best_y,
+                        best_r,
+                        subcritical_floor,
+                        subcritical_floor + 12.5,
+                        0.05,
+                    );
+                    return Some(minimum_error_fallback(ry, rr, target_residual(ry - rr)));
                 }
             }
-            return Some(z2_min + yc2);
+            if is_subcritical && res_low > 0.0 {
+                // Residual stays strictly positive everywhere above critical depth: upstream
+                // minimum energy exceeds available energy, so flow defaults to critical depth.
+                return Some(StepOutcome {
+                    wsel: ws_crit,
+                    case: StandardStepCase::CriticalDepth,
+                });
+            }
+            if !is_subcritical {
+                // Unbracketed supercritical minimum-error fallback: search only within the top
+                // continuous segment `[seg_lo, high]` ending at `ws_crit` (never crawling into a
+                // lower ridge jump cliff below `seg_lo`), matching both Critical Creek (where
+                // minimum error sits at `ws_crit`) and Wailupe (where minimum error sits smoothly
+                // below `ws_crit` on the top segment).
+                let seg_lo = if upstream_has_reach_modifiers {
+                    low
+                } else {
+                    table2
+                        .rows
+                        .windows(2)
+                        .filter_map(|p| {
+                            let (z_lo, z_hi) = (p[0].elevation, p[1].elevation);
+                            if z_hi - z_lo <= 2.0 * crate::geometry::processor::JUMP_WIDTH
+                                && z_hi > low
+                                && z_hi < high
+                            {
+                                let jumps = matches!(
+                                    (target_residual(z_lo), target_residual(z_hi)),
+                                    (Some(a), Some(b)) if (a - b).abs() >= JUMP_RESIDUAL_TOL
+                                );
+                                jumps.then_some(z_hi)
+                            } else {
+                                None
+                            }
+                        })
+                        .fold(low, f64::max)
+                };
+                let mut best_y = high;
+                let mut best_r = res_high;
+                if high > seg_lo {
+                    const N_TOP: usize = 24;
+                    let step = (high - seg_lo) / N_TOP as f64;
+                    for k in 0..=N_TOP {
+                        let y = (seg_lo + k as f64 * step).min(high);
+                        if let Some(r) = target_residual(y) {
+                            if r.abs() < best_r.abs() {
+                                best_y = y;
+                                best_r = r;
+                            }
+                        }
+                    }
+                    let (ry, rr) = refine_min_residual(best_y, best_r, seg_lo, high, step);
+                    return Some(minimum_error_fallback(ry, rr, target_residual(ry - rr)));
+                }
+                return Some(minimum_error_fallback(
+                    ws_crit,
+                    target_residual(ws_crit).unwrap_or(res_high),
+                    None,
+                ));
+            }
+            let (ry, rr) = refine_min_residual(
+                unbracketed_best.0,
+                unbracketed_best.1,
+                subcritical_floor,
+                high,
+                unbracketed_step,
+            );
+            return Some(minimum_error_fallback(ry, rr, target_residual(ry - rr)));
         }
     }
 
@@ -1286,20 +2051,49 @@ pub fn solve_step_varying_flow(
         best_y = mid;
     }
 
-    // Ineffective areas and levees switch on at one elevation, so the search can close in on the
-    // jump there instead of a level that balances. Look for the balance above it, then below.
-    let balanced = |y: f64| target_residual(y).is_some_and(|r| r.abs() < 1e-3);
-    if is_subcritical && !balanced(best_y) {
-        let floor = z2_min + yc2;
+    // Ineffective areas, levees, and flat-ridge / divided-overbank jump rows switch at one
+    // elevation, so bisection can close in on the jump (or converge to a phantom linear blend
+    // inside a table `[z, z + JUMP_WIDTH]` pair) instead of a level that balances. Look for a
+    // genuine balanced root above and below; if none exists, apply HEC-RAS's minimum-error rule.
+    let table_jump_at = |y: f64| -> Option<(f64, f64)> {
+        if upstream_has_reach_modifiers {
+            None
+        } else {
+            table2.jump_interval_at(y)
+        }
+    };
+    let is_table_jump_trap = |y: f64| -> bool {
+        let Some((z_lo, z_hi)) = table_jump_at(y) else {
+            return false;
+        };
+        matches!(
+            (target_residual(z_lo), target_residual(z_hi)),
+            (Some(a), Some(b))
+                if a * b < 0.0
+                    && a.abs() >= 1e-4
+                    && b.abs() >= 1e-4
+                    && (a - b).abs() >= JUMP_RESIDUAL_TOL
+        )
+    };
+    let balanced = |y: f64| {
+        target_residual(y).is_some_and(|r| r.abs() < JUMP_RESIDUAL_TOL) && !is_table_jump_trap(y)
+    };
+    if !balanced(best_y) {
         let scan = |direction: f64, limit: f64| {
             let mut a = best_y + direction * 1e-4;
+            if direction * (limit - a) <= 0.0 {
+                return None;
+            }
             let mut ra = target_residual(a)?;
             // At most 50 m: a runaway level would otherwise never reach the limit.
             for _ in 0..2500 {
                 if direction * (limit - a) <= 0.0 {
                     break;
                 }
-                let b = a + direction * 0.02;
+                let b = (a + direction * 0.02).clamp(a.min(limit), a.max(limit));
+                if (b - a).abs() < 1e-12 {
+                    break;
+                }
                 let rb = target_residual(b)?;
                 if ra * rb <= 0.0 {
                     let (mut lo, mut hi) = (a, b);
@@ -1311,18 +2105,79 @@ pub fn solve_step_varying_flow(
                             hi = mid;
                         }
                     }
-                    return Some(0.5 * (lo + hi)).filter(|&y| balanced(y));
+                    let cand = 0.5 * (lo + hi);
+                    if balanced(cand) {
+                        return Some(cand);
+                    }
                 }
                 (a, ra) = (b, rb);
             }
             None
         };
-        if let Some(y) = scan(1.0, best_y + 5.0).or_else(|| scan(-1.0, floor)) {
-            return Some(y);
+        let found = if is_subcritical {
+            let up_limit = sub_levee_cap.map_or(best_y + 5.0, |cap| (best_y + 5.0).min(cap));
+            scan(1.0, up_limit).or_else(|| scan(-1.0, ws_crit))
+        } else {
+            scan(-1.0, z2_min + 1e-5).or_else(|| scan(1.0, ws_crit))
+        };
+        if let Some(y) = found {
+            return Some(StepOutcome {
+                wsel: y,
+                case: StandardStepCase::Balanced,
+            });
         }
+
+        // No balanced root exists on either side of the discontinuity: evaluate the two physical
+        // sides (never the blended jump interior) using exact cross-section geometry when
+        // available so table-slice curvature near ridges does not flip which side has smaller
+        // residual, and apply HEC-RAS's WSCHECK rule.
+        let exact_row = |table: &GeometryTable,
+                         xs: Option<&CrossSection>,
+                         ineff: Option<&IneffectiveFlowAreas>,
+                         elev: f64|
+         -> GeometryRow {
+            match xs {
+                Some(xs) if !section_needs_dynamic_geometry(xs, ineff) => xs
+                    .compute_properties_at_elevation_with_modifiers(
+                        elev,
+                        None,
+                        xs.blocked_obstructions.as_deref(),
+                        xs.guide_banks.as_ref().filter(|g| g.is_configured()),
+                        table.levee_left,
+                        table.levee_right,
+                    ),
+                _ => interpolate_step_row(table, xs, ineff, elev),
+            }
+        };
+        let row1_exact = exact_row(table1, xs1, ineffective1, y1);
+        let exact_residual = |y2: f64| -> Option<f64> {
+            step_residual(&row1_exact, y2, &exact_row(table2, xs2, ineffective2, y2))
+        };
+        let (y_lo, y_hi) = table_jump_at(best_y)
+            .unwrap_or((best_y - JUMP_PROBE, best_y + JUMP_PROBE));
+        let y_lo = y_lo.max(z2_min + 1e-5);
+        let y_hi = if is_subcritical { y_hi } else { y_hi.min(ws_crit) };
+        let best_side = [(y_lo, exact_residual(y_lo)), (y_hi, exact_residual(y_hi))]
+            .into_iter()
+            .filter_map(|(y, r)| Some((y, r?)))
+            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        if let Some((y_trial, r_trial)) = best_side {
+            return Some(minimum_error_fallback(
+                y_trial,
+                r_trial,
+                exact_residual(y_trial - r_trial),
+            ));
+        }
+        return Some(StepOutcome {
+            wsel: ws_crit,
+            case: StandardStepCase::CriticalDepth,
+        });
     }
 
-    Some(best_y)
+    Some(StepOutcome {
+        wsel: best_y,
+        case: StandardStepCase::Balanced,
+    })
 }
 
 pub(crate) fn bridge_reach_fields(
@@ -1630,6 +2485,7 @@ fn four_section_bridge<'a>(
             _ => LowFlowChoice::Energy,
         },
         high_flow_energy: pick(&inputs.bridge_high_flow_methods, b_idx) == Some(1),
+        momentum_add_weight: pick(&inputs.bridge_momentum_add_weight, b_idx).unwrap_or(true),
         drag_coeff: positive(&inputs.bridge_pier_drag_coeffs)
             .unwrap_or_else(|| shape.drag_coefficient()),
         yarnell_k: positive(&inputs.bridge_yarnell_coeffs)
@@ -1647,6 +2503,72 @@ fn four_section_bridge<'a>(
             .map(|z| z * scale),
         critical_levels: Default::default(),
     }
+}
+
+/// Read-only diagnostic helper: builds the exact [`FourSectionBridge`] used by [`solve_steady`]
+/// for `bridge_idx` (when no densification splits its interval) and passes it to `f`.
+pub fn with_four_section_bridge<R>(
+    inputs: &SteadyInputs,
+    bridge_idx: usize,
+    f: impl FnOnce(&crate::solvers::bridge::four_section::FourSectionBridge<'_>) -> R,
+) -> Option<R> {
+    let inputs = crate::solvers::bridge_roadway_compose::composed_steady_inputs(inputs);
+    let raw_units = inputs
+        .cross_sections
+        .first()
+        .map(|xs| xs.unit_system)
+        .unwrap_or(UnitSystem::Metric);
+    let scale = if raw_units == UnitSystem::USCustomary { FT_TO_M } else { 1.0 };
+    let num_slices = inputs.num_slices.unwrap_or(100).max(2);
+    let c_contraction = inputs
+        .coeff_contraction
+        .unwrap_or(crate::geometry::DEFAULT_COEFF_CONTRACTION);
+    let c_expansion = inputs
+        .coeff_expansion
+        .unwrap_or(crate::geometry::DEFAULT_COEFF_EXPANSION);
+    let mut xs_with_indices: Vec<(usize, CrossSection)> = inputs
+        .cross_sections
+        .iter()
+        .enumerate()
+        .map(|(idx, xs)| (idx, xs.to_metric()))
+        .collect();
+    xs_with_indices.sort_by(|a, b| b.1.station.partial_cmp(&a.1.station).unwrap());
+    let bs = inputs.bridge_stations.as_ref()?.get(bridge_idx).copied()? * scale;
+    let i = xs_with_indices
+        .windows(2)
+        .position(|w| w[0].1.station >= bs && w[1].1.station <= bs)?;
+    let make_table = |(orig_idx, xs): &(usize, CrossSection)| {
+        let levee = |stations: &Option<Vec<f64>>, elevations: &Option<Vec<f64>>| {
+            let at = |v: &Option<Vec<f64>>| v.as_ref().and_then(|v| v.get(*orig_idx)).copied().unwrap_or(0.0);
+            let (station, elevation) = (at(stations), at(elevations));
+            (station != 0.0 || elevation != 0.0)
+                .then(|| (station * scale, (elevation != 0.0).then_some(elevation * scale)))
+        };
+        let left_levee = levee(&inputs.levee_left_stations, &inputs.levee_left_elevations);
+        let right_levee = levee(&inputs.levee_right_stations, &inputs.levee_right_elevations);
+        xs.generate_lookup_table_with_levees(num_slices, left_levee, right_levee)
+    };
+    let table_up = make_table(&xs_with_indices[i]);
+    let table_down = make_table(&xs_with_indices[i + 1]);
+    let length = xs_with_indices[i].1.station - xs_with_indices[i + 1].1.station;
+    let reach = StepReach {
+        length_channel: length,
+        length_left: length,
+        length_right: length,
+        contraction: xs_with_indices[i].1.coeff_contraction.unwrap_or(c_contraction),
+        expansion: xs_with_indices[i].1.coeff_expansion.unwrap_or(c_expansion),
+        friction: FrictionSlopeMethod::from_option(inputs.friction_slope_method),
+    };
+    let upstream = crate::solvers::bridge::four_section::ReachSection {
+        table: &table_up,
+        xs: &xs_with_indices[i].1,
+    };
+    let downstream = crate::solvers::bridge::four_section::ReachSection {
+        table: &table_down,
+        xs: &xs_with_indices[i + 1].1,
+    };
+    let bridge = four_section_bridge(&inputs, bridge_idx, raw_units, upstream, downstream, &reach, false);
+    Some(f(&bridge))
 }
 
 /// Checks the inputs and solves them, or says what is wrong with them.
@@ -1992,21 +2914,35 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         .collect();
     let step_reach = |i: usize| step_reaches[i];
     let mut unbalanced_nodes = std::collections::BTreeSet::new();
+    let mut min_error_nodes = std::collections::BTreeSet::new();
 
-    // Calculate critical depths and elevations for the densified grid
+    // Calculate critical depths and elevations in the subcritical sweep order (downstream to
+    // upstream for Q > 0; upstream to downstream for Q < 0) so CRIT_PAR carries the previous
+    // section's channel critical depth as its starting guess, matching HEC-RAS.
+    let crit_method = CriticalDepthMethod::from_option(inputs.critical_depth_method);
     let find_critical = || -> Vec<f64> {
-        densified_tables
-        .iter()
-        .enumerate()
-        .map(|(idx, table)| {
+        let mut ycs = vec![0.0; dm];
+        let mut carry_depth: Option<f64> = None;
+        let order: Box<dyn Iterator<Item = usize>> = if flow_reverses {
+            Box::new(0..dm)
+        } else {
+            Box::new((0..dm).rev())
+        };
+        for (step_k, idx) in order.enumerate() {
             let q_local_mag = densified_q[idx].abs();
-            let effective = densified_xs[idx]
-                .as_ref()
-                .filter(|xs| section_needs_dynamic_geometry(xs, None))
-                .map(|xs| effective_table(table, xs));
-            solve_critical_depth_table(effective.as_ref().unwrap_or(table), q_local_mag)
-        })
-        .collect()
+            let is_downstream_boundary = step_k == 0;
+            let (yc, next_carry) = solve_critical_depth_with_options(
+                densified_xs[idx].as_ref(),
+                &densified_tables[idx],
+                q_local_mag,
+                crit_method,
+                is_downstream_boundary,
+                carry_depth,
+            );
+            ycs[idx] = yc;
+            carry_depth = next_carry;
+        }
+        ycs
     };
     let ycs = memory.map_or_else(find_critical, |m| m.critical_depths(&densified_q, find_critical));
     let critical_wsels: Vec<f64> = densified_z_mins
@@ -2016,6 +2952,38 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         .collect();
 
     let regime = inputs.regime; // 0=Subcritical, 1=Supercritical, 2=Mixed
+    // During the supercritical pass, HEC-RAS calls CRITWS again marching in the downstream
+    // direction, carrying the channel critical depth from the previous upstream section.
+    let sup_ycs: Vec<f64> = if regime != 0 && crit_method == CriticalDepthMethod::Parabolic {
+        let mut sycs = vec![0.0; dm];
+        let mut carry_depth: Option<f64> = None;
+        let order: Box<dyn Iterator<Item = usize>> = if flow_reverses {
+            Box::new((0..dm).rev())
+        } else {
+            Box::new(0..dm)
+        };
+        for idx in order {
+            let q_local_mag = densified_q[idx].abs();
+            let (yc, next_carry) = solve_critical_depth_with_options(
+                densified_xs[idx].as_ref(),
+                &densified_tables[idx],
+                q_local_mag,
+                crit_method,
+                false,
+                carry_depth,
+            );
+            sycs[idx] = yc;
+            carry_depth = next_carry;
+        }
+        sycs
+    } else {
+        ycs.clone()
+    };
+    let sup_critical_wsels: Vec<f64> = densified_z_mins
+        .iter()
+        .zip(&sup_ycs)
+        .map(|(&z, &yc)| z + yc)
+        .collect();
     let mut wsel_metric = vec![0.0; dm];
 
     // Boundary conditions in metric
@@ -2152,8 +3120,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             inputs, b_idx, raw_units, section(up), section(down), &step_reach(i), flow_reverses,
         );
         let q = densified_q[up].abs();
+        let (crit_two, crit_three) = if known_is_downstream {
+            (critical_wsels[up], critical_wsels[down])
+        } else {
+            (sup_critical_wsels[up], sup_critical_wsels[down])
+        };
+        bridge.seed_critical(crate::solvers::bridge::four_section::Section::Two, q, crit_two);
+        bridge.seed_critical(crate::solvers::bridge::four_section::Section::Three, q, crit_three);
         if known_is_downstream {
-            bridge.solve_upstream(known, q)
+            bridge.solve_upstream_with_mixed(known, q, regime == 2)
         } else {
             bridge.solve_downstream(known, q)
         }
@@ -2239,11 +3214,17 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
     // SWEEP 1: SUBCRITICAL (Downstream to Upstream for Q>0; Upstream to Downstream for Q<0)
     let mut sub_wsel = vec![0.0; dm];
+    // Per HEC-RAS Ch. 2 and Ch. 4, only balanced subcritical answers are valid for mixed-flow
+    // specific-force comparison; critical-depth and minimum-error fallbacks are not valid solutions.
+    let mut sub_valid = vec![true; dm];
     if regime == 0 || regime == 2 {
         if !flow_reverses {
             sub_wsel[dm - 1] = ds_wsel_metric;
             if sub_wsel[dm - 1] < critical_wsels[dm - 1] {
                 sub_wsel[dm - 1] = critical_wsels[dm - 1];
+            }
+            if ds_bc_type == 1 || sub_wsel[dm - 1] <= critical_wsels[dm - 1] + 1e-6 {
+                sub_valid[dm - 1] = false;
             }
 
             for i in (0..dm - 1).rev() {
@@ -2258,6 +3239,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
                     let result = solve_four_sections(i, b_idx, sub_wsel[i + 1], true);
                     sub_wsel[i] = result.wsel;
+                    // A four-section bridge always establishes a subcritical control at its
+                    // upstream bounding section for MIX_CHCK specific-force comparison.
+                    sub_valid[i] = true;
                     sub_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
@@ -2354,18 +3338,21 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     } else {
                         coupled.wsel_up
                     };
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                 } else if let Some(c_indices) = culvert_indices {
                     let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i + 1]);
                     sub_wsel[i] = level;
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                     for (&c_idx, result) in c_indices.iter().zip(results) {
                         sub_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i + 1], raw_units);
                     sub_wsel[i] = level;
+                    sub_valid[i] = sub_wsel[i] > critical_wsels[i] + 1e-6;
                     sub_weirs[is_idx] = Some(result);
                 } else {
-                    sub_wsel[i] = solve_step_varying_flow(
+                    sub_wsel[i] = solve_step_varying_flow_outcome(
                         &densified_tables[i + 1],
                         densified_xs[i + 1].as_ref(),
                         structure_ineffective.get(&(i + 1)),
@@ -2382,8 +3369,16 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
                     )
+                    .map(|outcome| {
+                        if outcome.case == StandardStepCase::MinimumError {
+                            min_error_nodes.insert(i);
+                        }
+                        sub_valid[i] = outcome.case != StandardStepCase::CriticalDepth;
+                        outcome.wsel
+                    })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i);
+                        sub_valid[i] = false;
                         // solve_step failed — typically because the upstream XS needs a WSE
                         // above its geometry table maximum (e.g. survey is too short for the flow).
                         // Fallback: extrapolate the upstream WSE from the downstream EGL using
@@ -2430,6 +3425,9 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             if sub_wsel[0] < critical_wsels[0] {
                 sub_wsel[0] = critical_wsels[0];
             }
+            if us_bc_type == 1 || sub_wsel[0] <= critical_wsels[0] + 1e-6 {
+                sub_valid[0] = false;
+            }
 
             for i in 0..dm - 1 {
                 let q_local = densified_q[i];
@@ -2440,6 +3438,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
                     let result = solve_four_sections(i, b_idx, sub_wsel[i], true);
                     sub_wsel[i + 1] = result.wsel;
+                    sub_valid[i + 1] = true;
                     sub_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
                     let low_chord = inputs
@@ -2533,18 +3532,21 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     } else {
                         coupled.wsel_down
                     };
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                 } else if let Some(c_indices) = culvert_at_interval.get(&i) {
                     let (level, results) = culverts(i, c_indices).solve_inlet(sub_wsel[i]);
                     sub_wsel[i + 1] = level;
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                     for (&c_idx, result) in c_indices.iter().zip(results) {
                         sub_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_inlet(sub_wsel[i], raw_units);
                     sub_wsel[i + 1] = level;
+                    sub_valid[i + 1] = sub_wsel[i + 1] > critical_wsels[i + 1] + 1e-6;
                     sub_weirs[is_idx] = Some(result);
                 } else {
-                    sub_wsel[i + 1] = solve_step_varying_flow(
+                    sub_wsel[i + 1] = solve_step_varying_flow_outcome(
                         &densified_tables[i],
                         densified_xs[i].as_ref(),
                         structure_ineffective.get(&i),
@@ -2561,8 +3563,16 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
                     )
+                    .map(|outcome| {
+                        if outcome.case == StandardStepCase::MinimumError {
+                            min_error_nodes.insert(i + 1);
+                        }
+                        sub_valid[i + 1] = outcome.case != StandardStepCase::CriticalDepth;
+                        outcome.wsel
+                    })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i + 1);
+                        sub_valid[i + 1] = false;
                         critical_wsels[i + 1]
                     });
                 }
@@ -2570,14 +3580,104 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         }
     }
 
-    // SWEEP 2: SUPERCRITICAL (Upstream to Downstream for Q>0; Downstream to Upstream for Q<0)
+    let solve_legacy_bridge_tailwater =
+        |interval: usize, b_idx: usize, q_user: f64, length: f64, head_metric: f64| -> f64 {
+            let low_chord = inputs
+                .bridge_low_chords
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let high_chord = inputs
+                .bridge_high_chords
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let pier_width = inputs
+                .bridge_pier_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.0);
+            let num_piers = inputs
+                .bridge_num_piers
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0);
+            let pier_shape = inputs
+                .bridge_pier_shapes
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0);
+            let weir_coeff = inputs
+                .bridge_weir_coeffs
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(if raw_units == UnitSystem::USCustomary {
+                    2.6
+                } else {
+                    1.44
+                });
+            let orifice_coeff = inputs
+                .bridge_orifice_coeffs
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .copied()
+                .unwrap_or(0.5);
+            let coupling = bridge_coupling_for(inputs, b_idx);
+            let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
+            let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
+                head_metric / FT_TO_M
+            } else {
+                head_metric
+            };
+            let face_geo = bridge_face_geometry_for(
+                inputs,
+                b_idx,
+                interval,
+                raw_units,
+                num_slices,
+                &densified_stations,
+                &densified_tables,
+                &densified_xs,
+                &densified_z_mins,
+                length,
+            );
+            crate::solvers::bridge::solve_bridge_tailwater(
+                q_user,
+                low_chord,
+                high_chord,
+                pier_width,
+                num_piers,
+                pier_shape,
+                weir_coeff,
+                orifice_coeff,
+                face_geo.z_down_user,
+                face_geo.z_up_user,
+                hw_wsel_user,
+                raw_units,
+                &face_geo.table_up,
+                &face_geo.table_down,
+                &coupling,
+                length,
+                deck.as_ref(),
+                Some(&face_geo.sections),
+            )
+        };
+
+    // SWEEP 2: SUPERCRITICAL (regime 1 only; regime 2 runs coupled MIX_NEXT / MIX_CHCK below)
     let mut super_wsel = vec![0.0; dm];
     let sub_unbalanced_nodes = std::mem::take(&mut unbalanced_nodes);
-    if regime == 1 || regime == 2 {
+    let sub_min_error_nodes = std::mem::take(&mut min_error_nodes);
+    if regime == 1 {
         if !flow_reverses {
             super_wsel[0] = us_wsel_metric;
-            if super_wsel[0] > critical_wsels[0] {
-                super_wsel[0] = critical_wsels[0];
+            if super_wsel[0] > sup_critical_wsels[0] {
+                super_wsel[0] = sup_critical_wsels[0];
             }
 
             for i in 0..dm - 1 {
@@ -2596,114 +3696,18 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         super_culverts[c_idx] = Some(result);
                     }
                 } else if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
-                    // A hydraulic jump above the bridge leaves the higher, slower level at its face.
-                    let force = |w: f64| {
-                        specific_force_at_elevation(
-                            &densified_tables[i], densified_xs[i].as_ref(), w, q_local.abs(), None, None,
-                        )
-                    };
-                    let jumps = regime == 2 && force(sub_wsel[i]) >= force(super_wsel[i]);
-                    let head = if jumps { sub_wsel[i] } else { super_wsel[i] };
-                    let result = solve_four_sections(i, b_idx, head, false);
+                    let result = solve_four_sections(i, b_idx, super_wsel[i], false);
                     super_wsel[i + 1] = result.wsel;
                     super_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
-                    let low_chord = inputs
-                        .bridge_low_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let high_chord = inputs
-                        .bridge_high_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let pier_width = inputs
-                        .bridge_pier_widths
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let num_piers = inputs
-                        .bridge_num_piers
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let pier_shape = inputs
-                        .bridge_pier_shapes
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let weir_coeff = inputs
-                        .bridge_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let orifice_coeff = inputs
-                        .bridge_orifice_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.5);
-                    let coupling = bridge_coupling_for(inputs, b_idx);
-                    let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
-                    let deck_ref = deck.as_ref();
-
-                    let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                        super_wsel[i] / FT_TO_M
-                    } else {
-                        super_wsel[i]
-                    };
-
-                    let face_geo = bridge_face_geometry_for(
-                        inputs,
-                        b_idx,
-                        i,
-                        raw_units,
-                        num_slices,
-                        &densified_stations,
-                        &densified_tables,
-                        &densified_xs,
-                        &densified_z_mins,
-                        length,
-                    );
-                    let tw_wsel_user = crate::solvers::bridge::solve_bridge_tailwater(
-                        q_local_user,
-                        low_chord,
-                        high_chord,
-                        pier_width,
-                        num_piers,
-                        pier_shape,
-                        weir_coeff,
-                        orifice_coeff,
-                        face_geo.z_down_user,
-                        face_geo.z_up_user,
-                        hw_wsel_user,
-                        raw_units,
-                        &face_geo.table_up,
-                        &face_geo.table_down,
-                        &coupling,
-                        length,
-                        deck_ref,
-                        Some(&face_geo.sections),
-                    );
-
+                    let tw_wsel_user = solve_legacy_bridge_tailwater(i, b_idx, q_local_user, length, super_wsel[i]);
                     super_wsel[i + 1] = below_bridge(i, i + 1, super_wsel[i], tw_wsel_user);
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_outlet(super_wsel[i], raw_units);
                     super_wsel[i + 1] = level;
                     super_weirs[is_idx] = Some(result);
                 } else {
-                    super_wsel[i + 1] = solve_step_varying_flow(
+                    super_wsel[i + 1] = solve_step_varying_flow_outcome(
                         &densified_tables[i],
                         densified_xs[i].as_ref(),
                         structure_ineffective.get(&i),
@@ -2712,7 +3716,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         densified_xs[i + 1].as_ref(),
                         structure_ineffective.get(&(i + 1)),
                         densified_z_mins[i + 1],
-                        ycs[i + 1],
+                        sup_ycs[i + 1],
                         densified_q[i].abs(),
                         densified_q[i + 1].abs(),
                         &step_reach(i),
@@ -2720,9 +3724,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
                     )
+                    .map(|outcome| {
+                        if outcome.case == StandardStepCase::MinimumError {
+                            min_error_nodes.insert(i + 1);
+                        }
+                        outcome.wsel
+                    })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i + 1);
-                        critical_wsels[i + 1]
+                        sup_critical_wsels[i + 1]
                     });
                 }
             }
@@ -2730,8 +3740,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
 
         if flow_reverses {
             super_wsel[dm - 1] = ds_wsel_metric;
-            if super_wsel[dm - 1] > critical_wsels[dm - 1] {
-                super_wsel[dm - 1] = critical_wsels[dm - 1];
+            if super_wsel[dm - 1] > sup_critical_wsels[dm - 1] {
+                super_wsel[dm - 1] = sup_critical_wsels[dm - 1];
             }
 
             for i in (0..dm - 1).rev() {
@@ -2745,92 +3755,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     super_wsel[i] = result.wsel;
                     super_bridge_results[b_idx] = Some(result);
                 } else if let Some(b_idx) = bridge_idx {
-                    let low_chord = inputs
-                        .bridge_low_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let high_chord = inputs
-                        .bridge_high_chords
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let pier_width = inputs
-                        .bridge_pier_widths
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.0);
-                    let num_piers = inputs
-                        .bridge_num_piers
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let pier_shape = inputs
-                        .bridge_pier_shapes
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0);
-                    let weir_coeff = inputs
-                        .bridge_weir_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(if raw_units == UnitSystem::USCustomary {
-                            2.6
-                        } else {
-                            1.44
-                        });
-                    let orifice_coeff = inputs
-                        .bridge_orifice_coeffs
-                        .as_ref()
-                        .and_then(|v| v.get(b_idx))
-                        .copied()
-                        .unwrap_or(0.5);
-                    let coupling = bridge_coupling_for(inputs, b_idx);
-                    let deck = bridge_deck_profile_for(inputs, b_idx, raw_units);
-                    let deck_ref = deck.as_ref();
-                    let hw_wsel_user = if raw_units == UnitSystem::USCustomary {
-                        super_wsel[i + 1] / FT_TO_M
-                    } else {
-                        super_wsel[i + 1]
-                    };
-                    let face_geo = bridge_face_geometry_for(
-                        inputs,
-                        b_idx,
-                        i,
-                        raw_units,
-                        num_slices,
-                        &densified_stations,
-                        &densified_tables,
-                        &densified_xs,
-                        &densified_z_mins,
-                        length,
-                    );
-                    let tw_wsel_user = crate::solvers::bridge::solve_bridge_tailwater(
-                        q_local_user,
-                        low_chord,
-                        high_chord,
-                        pier_width,
-                        num_piers,
-                        pier_shape,
-                        weir_coeff,
-                        orifice_coeff,
-                        face_geo.z_down_user,
-                        face_geo.z_up_user,
-                        hw_wsel_user,
-                        raw_units,
-                        &face_geo.table_up,
-                        &face_geo.table_down,
-                        &coupling,
-                        length,
-                        deck_ref,
-                        Some(&face_geo.sections),
-                    );
+                    let tw_wsel_user = solve_legacy_bridge_tailwater(i, b_idx, q_local_user, length, super_wsel[i + 1]);
                     super_wsel[i] = below_bridge(i + 1, i, super_wsel[i + 1], tw_wsel_user);
                 } else if let Some(c_indices) = culvert_at_interval.get(&i) {
                     let (level, results) = culverts(i, c_indices).solve_outlet(super_wsel[i + 1]);
@@ -2843,7 +3768,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     super_wsel[i] = level;
                     super_weirs[is_idx] = Some(result);
                 } else {
-                    super_wsel[i] = solve_step_varying_flow(
+                    super_wsel[i] = solve_step_varying_flow_outcome(
                         &densified_tables[i + 1],
                         densified_xs[i + 1].as_ref(),
                         structure_ineffective.get(&(i + 1)),
@@ -2852,7 +3777,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         densified_xs[i].as_ref(),
                         structure_ineffective.get(&i),
                         densified_z_mins[i],
-                        ycs[i],
+                        sup_ycs[i],
                         densified_q[i + 1].abs(),
                         densified_q[i].abs(),
                         &step_reach(i),
@@ -2860,9 +3785,15 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
                     )
+                    .map(|outcome| {
+                        if outcome.case == StandardStepCase::MinimumError {
+                            min_error_nodes.insert(i);
+                        }
+                        outcome.wsel
+                    })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i);
-                        critical_wsels[i]
+                        sup_critical_wsels[i]
                     });
                 }
             }
@@ -2870,50 +3801,231 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     }
 
     // REGIME SELECTION / MIXED REGIME SOLVING
+    // Explicit record of whether each section's final level came from the subcritical sweep.
+    let mut chose_subcritical = vec![regime != 1; dm];
     if regime == 0 {
         wsel_metric = sub_wsel.clone();
     } else if regime == 1 {
         wsel_metric = super_wsel.clone();
     } else {
-        // Mixed regime selection
-        let mut super_failed = false;
-        for i in 0..dm {
-            let q_local_mag = densified_q[i].abs();
-            let sub_m = specific_force_at_elevation(
-                &densified_tables[i],
-                densified_xs[i].as_ref(),
-                sub_wsel[i],
-                q_local_mag,
-                structure_ineffective.get(&i),
+        // Mixed flow regime (HEC-RAS Hydraulic Reference Manual Ch. 4: MIX_PROF / MIX_NEXT / MIX_CHCK).
+        wsel_metric = sub_wsel.clone();
+        let specific_force = |k: usize, w: f64| {
+            specific_force_at_elevation(
+                &densified_tables[k],
+                densified_xs[k].as_ref(),
+                w,
+                densified_q[k].abs(),
+                structure_ineffective.get(&k),
                 None,
-            );
-            let super_m = specific_force_at_elevation(
-                &densified_tables[i],
-                densified_xs[i].as_ref(),
-                super_wsel[i],
-                q_local_mag,
-                structure_ineffective.get(&i),
-                None,
-            );
-
-            let yc_i = (critical_wsels[i] - densified_z_mins[i]).max(0.0);
-            let dry_threshold = 0.02_f64.min(0.1 * yc_i);
-
-            let sub_depth = sub_wsel[i] - densified_z_mins[i];
-            let super_depth = super_wsel[i] - densified_z_mins[i];
-
-            if super_depth < dry_threshold {
-                super_failed = true;
+            )
+        };
+        let super_controls = |k: usize, w_sup: f64| -> bool {
+            let yc_k = (sup_critical_wsels[k] - densified_z_mins[k]).max(0.0);
+            let dry_threshold = 0.02_f64.min(0.1 * yc_k);
+            let super_depth = w_sup - densified_z_mins[k];
+            if !w_sup.is_finite() || super_depth < dry_threshold {
+                return false;
             }
+            if !sub_valid[k] {
+                return true;
+            }
+            let sf_sub = specific_force(k, sub_wsel[k]);
+            let sf_sup = specific_force(k, w_sup);
+            sf_sup.is_finite() && (!sf_sub.is_finite() || sf_sup > sf_sub)
+        };
 
-            if super_failed && sub_depth >= dry_threshold {
-                wsel_metric[i] = sub_wsel[i];
-            } else if sub_depth < dry_threshold && super_depth >= dry_threshold {
-                wsel_metric[i] = super_wsel[i];
-            } else if sub_m >= super_m {
-                wsel_metric[i] = sub_wsel[i];
+        let (us_idx, us_bc) = if flow_reverses {
+            (dm - 1, ds_wsel_metric)
+        } else {
+            (0, us_wsel_metric)
+        };
+        let mut in_super = false;
+        let mut cur_super = 0.0;
+
+        if us_bc < sup_critical_wsels[us_idx] - 1e-6 {
+            if super_controls(us_idx, us_bc) {
+                wsel_metric[us_idx] = us_bc;
+                chose_subcritical[us_idx] = false;
+                in_super = true;
+                cur_super = us_bc;
+            }
+        } else if !sub_valid[us_idx] {
+            in_super = true;
+            cur_super = sup_critical_wsels[us_idx];
+        }
+
+        for step in 0..dm.saturating_sub(1) {
+            let (interval, inlet, outlet) = if flow_reverses {
+                let i = dm - 2 - step;
+                (i, i + 1, i)
             } else {
-                wsel_metric[i] = super_wsel[i];
+                (step, step, step + 1)
+            };
+            let q_inlet = densified_q[inlet];
+            let q_inlet_user = if raw_units == UnitSystem::USCustomary {
+                q_inlet / CFS_TO_CMS
+            } else {
+                q_inlet
+            };
+            let length = densified_stations[interval] - densified_stations[interval + 1];
+            let bridge_idx = bridge_at_interval.get(&interval).copied();
+            let culvert_indices = culvert_at_interval.get(&interval);
+            let inline_idx = inline_structure_at_interval.get(&interval).copied();
+
+            if let Some(c_indices) = culvert_indices {
+                let head = wsel_metric[inlet];
+                let (w_sup, results) = culverts(interval, c_indices).solve_outlet(head);
+                for (&c_idx, result) in c_indices.iter().zip(results) {
+                    super_culverts[c_idx] = Some(result);
+                }
+                if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                    wsel_metric[outlet] = w_sup;
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = w_sup;
+                } else if !sub_valid[outlet] {
+                    wsel_metric[outlet] = critical_wsels[outlet];
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = critical_wsels[outlet];
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(b_idx) = bridge_idx.filter(|&b| bridge_uses_four_sections(inputs, b)) {
+                if in_super {
+                    let result = solve_four_sections(interval, b_idx, cur_super, false);
+                    super_bridge_results[b_idx] = Some(result);
+                    let w_sup = result.wsel;
+                    if w_sup < sup_critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                        wsel_metric[outlet] = w_sup;
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = w_sup;
+                    } else if !sub_valid[outlet] {
+                        in_super = true;
+                        cur_super = sup_critical_wsels[outlet];
+                    } else {
+                        in_super = false;
+                    }
+                } else if let Some(w_exit) =
+                    sub_bridge_results[b_idx].and_then(|r| r.downstream_super_wsel)
+                {
+                    // Subcritical approach that passed through critical depth inside the bridge
+                    // (B_D_S_MX) with supercritical momentum controlling at the downstream face.
+                    wsel_metric[outlet] = w_exit;
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = w_exit;
+                } else if !sub_valid[outlet] {
+                    // MIX_NEXT: subcritical/pressure/weir bridge did not produce a supercritical
+                    // exit, so restart supercritical flow from critical depth at the downstream XS
+                    // while leaving the control section's own WSEL at its subcritical critical depth.
+                    in_super = true;
+                    cur_super = sup_critical_wsels[outlet];
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(b_idx) = bridge_idx {
+                if in_super || !sub_valid[outlet] {
+                    let head = wsel_metric[inlet];
+                    let tw_wsel_user =
+                        solve_legacy_bridge_tailwater(interval, b_idx, q_inlet_user, length, head);
+                    let w_sup = below_bridge(inlet, outlet, head, tw_wsel_user);
+                    if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                        wsel_metric[outlet] = w_sup;
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = w_sup;
+                    } else if !sub_valid[outlet] {
+                        wsel_metric[outlet] = critical_wsels[outlet];
+                        chose_subcritical[outlet] = false;
+                        in_super = true;
+                        cur_super = critical_wsels[outlet];
+                    } else {
+                        in_super = false;
+                    }
+                } else {
+                    in_super = false;
+                }
+            } else if let Some(is_idx) = inline_idx {
+                let head = wsel_metric[inlet];
+                let (w_sup, result) = weir(interval, is_idx).solve_outlet(head, raw_units);
+                super_weirs[is_idx] = Some(result);
+                if w_sup < critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                    wsel_metric[outlet] = w_sup;
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = w_sup;
+                } else if !sub_valid[outlet] {
+                    wsel_metric[outlet] = critical_wsels[outlet];
+                    chose_subcritical[outlet] = false;
+                    in_super = true;
+                    cur_super = critical_wsels[outlet];
+                } else {
+                    in_super = false;
+                }
+            } else if !in_super {
+                // MIX_NEXT: search downstream for the next section without a valid subcritical answer.
+                // Keep the control section's WSEL at its subcritical critical depth while seeding
+                // the downstream supercritical sweep with the supercritical-pass critical depth.
+                if !sub_valid[outlet] {
+                    in_super = true;
+                    cur_super = sup_critical_wsels[outlet];
+                }
+            } else {
+                match solve_step_varying_flow_outcome(
+                    &densified_tables[inlet],
+                    densified_xs[inlet].as_ref(),
+                    structure_ineffective.get(&inlet),
+                    cur_super,
+                    &densified_tables[outlet],
+                    densified_xs[outlet].as_ref(),
+                    structure_ineffective.get(&outlet),
+                    densified_z_mins[outlet],
+                    sup_ycs[outlet],
+                    densified_q[inlet].abs(),
+                    densified_q[outlet].abs(),
+                    &step_reach(interval),
+                    false,
+                    structure_adjacent_indices.contains(&inlet),
+                    structure_adjacent_indices.contains(&outlet),
+                ) {
+                    Some(outcome) if outcome.case != StandardStepCase::CriticalDepth => {
+                        if super_controls(outlet, outcome.wsel) {
+                            if outcome.case == StandardStepCase::MinimumError {
+                                min_error_nodes.insert(outlet);
+                            }
+                            wsel_metric[outlet] = outcome.wsel;
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = outcome.wsel;
+                        } else {
+                            in_super = false;
+                        }
+                    }
+                    Some(_) => {
+                        if sub_valid[outlet] {
+                            in_super = false;
+                        } else {
+                            wsel_metric[outlet] = sup_critical_wsels[outlet];
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = sup_critical_wsels[outlet];
+                        }
+                    }
+                    None => {
+                        if sub_valid[outlet] {
+                            in_super = false;
+                        } else {
+                            unbalanced_nodes.insert(outlet);
+                            wsel_metric[outlet] = sup_critical_wsels[outlet];
+                            chose_subcritical[outlet] = false;
+                            in_super = true;
+                            cur_super = sup_critical_wsels[outlet];
+                        }
+                    }
+                }
             }
         }
     }
@@ -2921,8 +4033,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     // Keep only the failed steps of the profile that was chosen at each section.
     let unbalanced_nodes: std::collections::BTreeSet<usize> = sub_unbalanced_nodes
         .into_iter()
-        .filter(|&i| wsel_metric[i] == sub_wsel[i])
-        .chain(unbalanced_nodes.into_iter().filter(|&i| wsel_metric[i] == super_wsel[i]))
+        .filter(|&i| chose_subcritical[i])
+        .chain(unbalanced_nodes.into_iter().filter(|&i| !chose_subcritical[i]))
+        .collect();
+    let min_error_nodes: std::collections::BTreeSet<usize> = sub_min_error_nodes
+        .into_iter()
+        .filter(|&i| chose_subcritical[i])
+        .chain(min_error_nodes.into_iter().filter(|&i| !chose_subcritical[i]))
         .collect();
 
     let bridge_results: Vec<Option<crate::solvers::bridge::four_section::FourSectionResult>> =
@@ -2930,30 +4047,31 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             .map(|b_idx| {
                 let i = bridge_face_intervals.get(b_idx).copied().flatten()?;
                 let solved = if flow_reverses { i + 1 } else { i };
-                let sub = regime == 0
-                    || (regime == 2
-                        && (wsel_metric[solved] - sub_wsel[solved]).abs()
-                            <= (wsel_metric[solved] - super_wsel[solved]).abs());
-                if sub { sub_bridge_results[b_idx] } else { super_bridge_results[b_idx] }
+                if chose_subcritical[solved] {
+                    sub_bridge_results[b_idx]
+                } else {
+                    super_bridge_results[b_idx]
+                }
             })
             .collect();
 
     // Report each structure from the profile chosen at its upstream section.
-    let from_subcritical = |i: usize| {
-        regime == 0
-            || (regime == 2
-                && (wsel_metric[i] - sub_wsel[i]).abs() < (wsel_metric[i] - super_wsel[i]).abs() + 1e-5)
-    };
     for (&i, c_indices) in &culvert_at_interval {
         let inlet = if flow_reverses { i + 1 } else { i };
-        for &c_idx in c_indices.iter().filter(|_| !from_subcritical(inlet)) {
-            sub_culverts[c_idx] = super_culverts[c_idx].take();
+        if !chose_subcritical[inlet] {
+            for &c_idx in c_indices {
+                if let Some(r) = super_culverts[c_idx].take() {
+                    sub_culverts[c_idx] = Some(r);
+                }
+            }
         }
     }
     for (&i, &is_idx) in &inline_structure_at_interval {
         let inlet = if flow_reverses { i + 1 } else { i };
-        if !from_subcritical(inlet) {
-            sub_weirs[is_idx] = super_weirs[is_idx];
+        if !chose_subcritical[inlet] {
+            if let Some(r) = super_weirs[is_idx] {
+                sub_weirs[is_idx] = Some(r);
+            }
         }
     }
     // A supercritical-only run never shows the deeper water a structure backs up.
@@ -3042,7 +4160,11 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         let sorted_idx = original_to_densified[sorted_xs_idx];
 
         let wsel_val = wsel_metric[sorted_idx];
-        let yc_val = critical_wsels[sorted_idx];
+        let yc_val = if chose_subcritical[sorted_idx] {
+            critical_wsels[sorted_idx]
+        } else {
+            sup_critical_wsels[sorted_idx]
+        };
         let table = &densified_tables[sorted_idx];
         let ineffective_override = structure_ineffective.get(&sorted_idx);
         let row = interpolate_step_row(
@@ -3099,6 +4221,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         &critical_wsels,
         ds_wsel_metric,
         &unbalanced_nodes,
+        &min_error_nodes,
         flow_reverses,
     ));
 
@@ -3154,6 +4277,7 @@ fn profile_warnings(
     critical: &[f64],
     downstream_boundary: f64,
     unbalanced: &std::collections::BTreeSet<usize>,
+    min_error_nodes: &std::collections::BTreeSet<usize>,
     flow_reverses: bool,
 ) -> Vec<String> {
     let us_units = inputs
@@ -3203,6 +4327,24 @@ fn profile_warnings(
             list(failed)
         ));
     }
+    // HEC-RAS Std Stp Case = 2 wording (Hydraulic Reference Manual, Ch. 2 / Steady Flow output):
+    // "The energy equation could not be balanced within the specified number of iterations.
+    //  The program selected the water surface that had the least amount of error between
+    //  computed and assumed values."
+    let min_error = sections_where(&|i, d| {
+        let end = original_to_densified.get(i + 1).copied().unwrap_or(last + 1);
+        min_error_nodes.range(d..end).next().is_some()
+    });
+    if !min_error.is_empty() {
+        warnings.push(format!(
+            "The energy equation could not be balanced at station {}; the minimum-error water surface was assumed.",
+            list(min_error)
+        ));
+    }
+    // HEC-RAS Std Stp Case = 3 wording:
+    // "The energy equation could not be balanced within the specified number of iterations.
+    //  The program used critical depth for the water surface and continued on with the
+    //  calculations."
     // The sections whose level is given rather than computed.
     let (down, up) = if flow_reverses { (0, last) } else { (last, 0) };
     let starts = match inputs.regime {
@@ -3656,6 +4798,9 @@ mod tests {
             regime: 0,
             downstream_wsel: Some(1.6),
             max_spacing: Some(50.0),
+            // Use GlobalMin so downstream critical depth lands above the 2.5 m trigger (~2.525 m)
+            // rather than CRIT_PAR's high-energy first local minimum, keeping ineffective blocks active.
+            critical_depth_method: Some(1),
             ..Default::default()
         };
         let mut upstream_policy = base.clone();
@@ -3667,6 +4812,39 @@ mod tests {
         assert!(
             (w_up - w_down).abs() > 1e-4,
             "downstream policy should change profile: {w_up} vs {w_down}"
+        );
+    }
+
+    #[test]
+    fn steady_densify_crit_par_picks_first_local_minimum_with_ineffective_area() {
+        use crate::geometry::IneffectiveFlowAreas;
+
+        let mut xs_us = metric_rect_channel(200.0, 0.1);
+        xs_us.ineffective_flow_areas =
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[9.0], &[2.5]).unwrap());
+        let mut xs_ds = metric_rect_channel(0.0, 0.0);
+        xs_ds.ineffective_flow_areas =
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[2.0], &[2.5]).unwrap());
+        let result = solve_steady(&SteadyInputs {
+            cross_sections: vec![xs_us, xs_ds],
+            flow_rate: 20.0,
+            num_slices: Some(50),
+            regime: 0,
+            downstream_wsel: Some(1.6),
+            max_spacing: Some(50.0),
+            ..Default::default()
+        });
+        // CRIT_PAR starts below the 2.5 m ineffective trigger and picks the first local minimum
+        // inside the 2.0 m active slot (y ≈ 2.168 m), matching HEC-RAS Chapter 2 behavior.
+        assert!(
+            (result.critical_wsel[1] - 2.168).abs() < 0.01,
+            "expected CRIT_PAR first local minimum near 2.168 m, got {}",
+            result.critical_wsel[1]
+        );
+        assert!(
+            (result.wsel[1] - 2.168).abs() < 0.01,
+            "downstream WSEL should default to CRIT_PAR critical depth near 2.168 m, got {}",
+            result.wsel[1]
         );
     }
 
@@ -5560,13 +6738,128 @@ mod tests {
         let lowest = (20..600)
             .map(|i| energy(i as f64 * 0.01))
             .fold(f64::INFINITY, f64::min);
-        assert!((energy(critical) - lowest).abs() < 1e-3);
+        // HEC-RAS CRIT_PAR stops within 0.01 ft (0.003048 m) of minimum specific energy.
+        assert!(
+            (energy(critical) - lowest).abs() < 0.01 * FT_TO_M,
+            "CRIT_PAR energy diff {} >= 0.01 ft",
+            (energy(critical) - lowest).abs()
+        );
+        // GlobalMin (critical_depth_method = Some(1)) stays within the tight 1e-3 m bound.
+        let critical_global = solve_critical_depth_with_options(
+            None,
+            &table,
+            q,
+            CriticalDepthMethod::from_option(Some(1)),
+            false,
+            None,
+        )
+        .0;
+        assert!(
+            (energy(critical_global) - lowest).abs() < 1e-3,
+            "GlobalMin energy diff {} >= 1e-3 m",
+            (energy(critical_global) - lowest).abs()
+        );
+        let steady_global = solve_steady(&SteadyInputs {
+            cross_sections: vec![compound_section(100.0), compound_section(0.0)],
+            flow_rate: q,
+            num_slices: Some(200),
+            downstream_wsel: Some(4.0),
+            critical_depth_method: Some(1),
+            ..Default::default()
+        });
+        assert!(
+            (energy(steady_global.critical_wsel[1]) - lowest).abs() < 1e-3,
+            "SteadyInputs critical_depth_method=Some(1) energy diff {} >= 1e-3 m",
+            (energy(steady_global.critical_wsel[1]) - lowest).abs()
+        );
         // A simple rectangle keeps the closed-form answer.
         let rect = metric_rect_channel(0.0, 0.0);
         let width = rect.x[2] - rect.x[1];
         let expected = ((30.0 / width).powi(2) / G_METRIC).cbrt();
         let got = solve_critical_depth_table(&rect.generate_lookup_table(200), 30.0);
         assert!((got - expected).abs() < 2e-3, "{got} vs {expected}");
+    }
+
+    #[test]
+    fn crit_par_matches_hecras_parabolic_and_supports_global_min_opt_in() {
+        // Compound section with a wide flat overbank at y = 2.0 m and high roughness contrast:
+        // wetting the overbank causes alpha to spike and creates two energy minima (inside the
+        // main channel just below the shelf and on the overbank above it).
+        let make_xs = |station: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 120.0, 120.0, 130.0, 130.0, 250.0, 250.0],
+            y: vec![6.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0, 6.0],
+            n_stations: vec![0.0, 120.0, 130.0],
+            n_values: vec![0.10, 0.035, 0.10],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let mut inputs = SteadyInputs {
+            cross_sections: vec![make_xs(100.0), make_xs(0.0)],
+            flow_rate: 80.0,
+            downstream_wsel: Some(3.5),
+            ..Default::default()
+        };
+        let par_default = solve_steady(&inputs);
+        inputs.critical_depth_method = Some(0);
+        let par_explicit = solve_steady(&inputs);
+        inputs.critical_depth_method = Some(1);
+        let global_min = solve_steady(&inputs);
+
+        assert_eq!(par_default.critical_wsel, par_explicit.critical_wsel);
+        // Parabolic search starts inside the main channel and converges on the first minimum near
+        // the bank break (~2.0 m), whereas GlobalMin locates the deeper minimum above the shelf.
+        assert!(par_default.critical_wsel[0].is_finite() && par_default.critical_wsel[0] > 0.5);
+        assert!(global_min.critical_wsel[0].is_finite() && global_min.critical_wsel[0] > 0.5);
+        assert!(
+            global_min.critical_wsel[0] > par_default.critical_wsel[0] + 0.05,
+            "expected global min ({}) above parabolic first minimum ({})",
+            global_min.critical_wsel[0],
+            par_default.critical_wsel[0]
+        );
+    }
+
+    #[test]
+    fn crit_par_falls_back_when_parabolic_search_fails_to_converge() {
+        // Degenerate start_depth <= 0 immediately returns None.
+        assert!(parabolic_critical_depth(|w| w + 1.0 / w, 0.0, 0.0).is_none());
+        // Non-finite energy immediately returns None.
+        assert!(parabolic_critical_depth(|_| f64::INFINITY, 0.0, 4.5).is_none());
+        // Strictly decreasing linear energy (no minimum) exhausts MAX_NTRY and returns None.
+        assert!(parabolic_critical_depth(|w| 1000.0 - w, 0.0, 4.5).is_none());
+
+        // End-to-end fallback: a blocked obstruction filling the channel up to the bank elevation
+        // makes the initial CRIT_PAR trial dry (E = inf -> None), so solve_critical_depth_with_options
+        // must automatically fall back to minimum_energy_depth and match GlobalMin.
+        let mut blocked_xs = compound_section(0.0);
+        blocked_xs.blocked_obstructions = Some(vec![crate::geometry::BlockedObstruction {
+            stations: vec![50.0, 60.0],
+            elevations: vec![2.0, 2.0],
+        }]);
+        let table = blocked_xs.generate_lookup_table(200);
+        let fallback_yc = solve_critical_depth_with_options(
+            Some(&blocked_xs),
+            &table,
+            120.0,
+            CriticalDepthMethod::Parabolic,
+            false,
+            None,
+        )
+        .0;
+        let global_yc = solve_critical_depth_with_options(
+            Some(&blocked_xs),
+            &table,
+            120.0,
+            CriticalDepthMethod::GlobalMin,
+            false,
+            None,
+        )
+        .0;
+        assert!(
+            fallback_yc > 2.0 && (fallback_yc - global_yc).abs() < 1e-9,
+            "fallback ({fallback_yc}) should match GlobalMin ({global_yc})"
+        );
     }
 
     #[test]
@@ -7054,5 +8347,1306 @@ mod tests {
 }"#;
         let inputs: SteadyInputs = serde_json::from_str(json_str).unwrap();
         let _result = solve_steady(&inputs);
+    }
+
+    #[test]
+    fn solve_step_table_jump_trap_uses_hecras_minimum_error_case2() {
+        // Compound cross section with a wide flat right-overbank ridge at y = 3.0 m separating an
+        // inner pocket from a deeper outer pocket. Crossing y = 3.0 m merges the two ROB subareas
+        // and adds dry ridge wetted perimeter at zero depth, causing K to drop and hv (hence EG)
+        // to jump upward so the energy residual jumps from negative to positive with no root.
+        let make_xs = |station: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 10.0, 10.0, 14.0, 44.0, 44.0, 50.0, 50.0],
+            y: vec![6.0, 0.0, 0.0, 1.5, 3.0, 3.0, 2.2, 2.2, 6.0],
+            n_stations: vec![0.0, 10.0],
+            n_values: vec![0.03, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![false, false, false, false, true, true, true, true, true]),
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let xs_ds = make_xs(0.0);
+        let xs_us = make_xs(50.0);
+        let table_ds = xs_ds.generate_lookup_table(100);
+        let table_us = xs_us.generate_lookup_table(100);
+
+        let q = 80.0;
+        let reach = StepReach {
+            length_channel: 50.0,
+            length_left: 50.0,
+            length_right: 50.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let yc2 = solve_critical_depth(&xs_us, &table_us, q);
+        let (z_lo, z_hi) = table_us
+            .jump_interval_at(3.0 + 0.5 * crate::geometry::processor::JUMP_WIDTH)
+            .expect("flat ridge at y = 3.0 m must produce a table jump interval");
+
+        // Evaluate the exact pre-jump and post-jump properties at y = 3.0 m to pick a downstream
+        // stage y1 that places the energy balance cleanly inside the unsolvable jump gap.
+        let r_lo_row = table_us.interpolate(z_lo);
+        let r_hi_row = table_us.interpolate(z_hi);
+        let hv = |row: &GeometryRow| row.alpha * q * q / (2.0 * G_METRIC * row.area * row.area);
+        let eg_lo = z_lo + hv(&r_lo_row);
+        let eg_hi = z_hi + hv(&r_hi_row);
+        assert!(eg_hi - eg_lo > 0.02, "expected upward EG jump across ridge: {eg_lo} -> {eg_hi}");
+
+        // Choose y1 so residual(z_lo) ≈ -0.02 m (within HEC_MAX_ERROR_TOL = 0.09144 m) and
+        // residual(z_hi) > 0, with |residual(z_lo)| < |residual(z_hi)|.
+        let target_eg_req = eg_lo + 0.35 * (eg_hi - eg_lo);
+        let mut y1 = 2.5;
+        for _ in 0..40 {
+            let row1 = table_ds.interpolate(y1);
+            let sf = reach.friction.slope(q, row1.conveyance, q, r_lo_row.conveyance).unwrap();
+            let hf = 50.0 * sf;
+            let hv1 = hv(&row1);
+            let ho = 0.1 * (hv(&r_lo_row) - hv1).abs();
+            let eg_req = y1 + hv1 + hf + ho;
+            y1 += 0.5 * (target_eg_req - eg_req);
+        }
+
+        let outcome = solve_step_varying_flow_outcome(
+            &table_ds,
+            Some(&xs_ds),
+            None,
+            y1,
+            &table_us,
+            Some(&xs_us),
+            None,
+            0.0,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+        )
+        .expect("Case 2 fallback must return a finite WSEL");
+
+        assert_eq!(outcome.case, StandardStepCase::MinimumError);
+        // Must NOT stay trapped on the blended ridge `[z_lo, z_hi]`: WS_computed = z_lo - r_lo > z_hi.
+        assert!(
+            outcome.wsel > z_hi + 0.005,
+            "expected WS_computed above jump ramp ({z_hi}), got {}",
+            outcome.wsel
+        );
+        assert!(outcome.wsel >= yc2);
+
+        // Full steady run must emit the Case 2 minimum-error warning naming station 50.00.
+        let result = solve_steady(&SteadyInputs {
+            cross_sections: vec![xs_us, xs_ds],
+            flow_rate: q,
+            num_slices: Some(100),
+            regime: 0,
+            downstream_wsel: Some(y1),
+            ..Default::default()
+        });
+        assert!(
+            result.warnings.iter().any(|w| w.contains("minimum-error water surface") && w.contains("50.00")),
+            "expected Case 2 warning naming station 50.00, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn solve_step_unsolvable_jump_exceeding_max_error_tol_defaults_to_critical_case3() {
+        // Deep compound section with a flat right-overbank ridge at y = 15.0 m separating two deep
+        // ROB pockets. Crossing y = 15.0 m jumps EG upward by more than 2 * HEC_MAX_ERROR_TOL with
+        // no balanced root on either side; at y1 = 16.6 m both sides of the jump exceed 0.3 ft
+        // (0.09144 m) -> HEC-RAS Std Stp Case 3 defaults to critical depth and warns.
+        let xs_ds = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 100.0, 100.0],
+            y: vec![25.0, 0.0, 0.0, 25.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.025],
+            unit_system: UnitSystem::Metric,
+            is_overbank: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let xs_us = CrossSection {
+            station: 1.0,
+            x: vec![0.0, 0.0, 20.0, 20.0, 40.0, 40.0, 240.0, 240.0, 270.0, 270.0],
+            y: vec![25.0, 0.0, 0.0, 1.0, 1.0, 15.0, 15.0, 3.0, 3.0, 25.0],
+            n_stations: vec![0.0, 20.0],
+            n_values: vec![0.020, 0.030],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![
+                false, false, false, true, true, true, true, true, true, true,
+            ]),
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let table_ds = xs_ds.generate_lookup_table(100);
+        let table_us = xs_us.generate_lookup_table(100);
+
+        let q = 6000.0;
+        let y1 = 16.6;
+        let reach = StepReach {
+            length_channel: 1.0,
+            length_left: 1.0,
+            length_right: 1.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let yc2 = solve_critical_depth(&xs_us, &table_us, q);
+        let outcome = solve_step_varying_flow_outcome(
+            &table_ds,
+            Some(&xs_ds),
+            None,
+            y1,
+            &table_us,
+            Some(&xs_us),
+            None,
+            0.0,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+        )
+        .expect("Case 3 fallback must return critical depth");
+
+        assert_eq!(outcome.case, StandardStepCase::CriticalDepth);
+        assert!((outcome.wsel - yc2).abs() < 1e-9);
+
+        let result = solve_steady(&SteadyInputs {
+            cross_sections: vec![xs_us, xs_ds],
+            flow_rate: q,
+            num_slices: Some(100),
+            regime: 0,
+            downstream_wsel: Some(y1),
+            ..Default::default()
+        });
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("defaulted to critical depth at station 1.00")),
+            "expected Case 3 critical-depth warning naming station 1.00, got {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn solve_step_minimum_error_below_critical_defaults_to_critical_case3() {
+        // Steep rectangular step where EG(yc) exceeds EG_ds + hf + ho by ~0.04 m (< HEC_MAX_ERROR_TOL):
+        // the minimum-error trial is at y ≈ yc with WS_computed = y - r < yc (wrong side of critical),
+        // so HEC-RAS Std Stp Case 3 must default to critical depth instead of returning below critical.
+        let xs_ds = metric_rect_channel(0.0, 0.0);
+        let xs_us = metric_rect_channel(10.0, 0.5);
+        let table_ds = xs_ds.generate_lookup_table(100);
+        let table_us = xs_us.generate_lookup_table(100);
+        let q = 30.0;
+        let yc2 = solve_critical_depth(&xs_us, &table_us, q);
+        let ws_crit = 0.5 + yc2;
+        let row_crit = table_us.interpolate(ws_crit);
+        let eg_crit = ws_crit + row_crit.alpha * q * q / (2.0 * G_METRIC * row_crit.area * row_crit.area);
+
+        // Pick downstream y1 so EG_ds + hf + ho is ~0.04 m below eg_crit (within 0.09144 m tolerance).
+        let reach = StepReach {
+            length_channel: 10.0,
+            length_left: 10.0,
+            length_right: 10.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let mut y1 = 1.8;
+        for _ in 0..40 {
+            let row1 = table_ds.interpolate(y1);
+            let hv1 = row1.alpha * q * q / (2.0 * G_METRIC * row1.area * row1.area);
+            let hv2 = row_crit.alpha * q * q / (2.0 * G_METRIC * row_crit.area * row_crit.area);
+            let sf = reach.friction.slope(q, row1.conveyance, q, row_crit.conveyance).unwrap();
+            let eg_req = y1 + hv1 + 10.0 * sf + 0.3 * (hv2 - hv1).abs();
+            y1 += 0.5 * ((eg_crit - 0.04) - eg_req);
+        }
+
+        let outcome = solve_step_varying_flow_outcome(
+            &table_ds,
+            Some(&xs_ds),
+            None,
+            y1,
+            &table_us,
+            Some(&xs_us),
+            None,
+            0.5,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+        )
+        .expect("steep subcritical step must default to critical depth");
+
+        assert_eq!(outcome.case, StandardStepCase::CriticalDepth);
+        assert!((outcome.wsel - ws_crit).abs() < 1e-9);
+    }
+
+    /// Build a rectangular channel cross section of width `width`, wall height `height`, Manning `n`,
+    /// bed elevation `bed`, at reach `station`, in `unit_system`.
+    fn rect_xs(
+        station: f64,
+        bed: f64,
+        width: f64,
+        height: f64,
+        n: f64,
+        unit_system: UnitSystem,
+    ) -> CrossSection {
+        CrossSection {
+            station,
+            x: vec![0.0, 0.0, width, width],
+            y: vec![bed + height, bed, bed, bed + height],
+            n_stations: vec![0.0],
+            n_values: vec![n],
+            unit_system,
+            is_overbank: None,
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.0),
+            coeff_expansion: Some(0.0),
+        }
+    }
+
+    /// Belanger conjugate depth y2* for a rectangular channel with unit discharge q = Q / b.
+    fn belanger_conjugate(y1: f64, q_unit: f64, g: f64) -> f64 {
+        let fr1_sq = (q_unit * q_unit) / (g * y1.powi(3));
+        0.5 * y1 * ((1.0 + 8.0 * fr1_sq).sqrt() - 1.0)
+    }
+
+    /// Steep-to-mild rectangular channel geometry: stations 500 -> 300 m at slope 0.025,
+    /// then 300 -> 0 m at slope 0.0005, spacing 20 m (26 sections), b = 10 m, n = 0.015.
+    fn steep_to_mild_rect_profile(unit_system: UnitSystem) -> (Vec<CrossSection>, Vec<f64>) {
+        let scale = if unit_system == UnitSystem::USCustomary { 1.0 / FT_TO_M } else { 1.0 };
+        let mut xss = Vec::new();
+        let mut beds = Vec::new();
+        for k in 0..=25 {
+            let sta_m = 500.0 - 20.0 * k as f64;
+            let bed_m = if sta_m >= 300.0 {
+                0.0005 * 300.0 + 0.025 * (sta_m - 300.0)
+            } else {
+                0.0005 * sta_m
+            };
+            xss.push(rect_xs(
+                sta_m * scale,
+                bed_m * scale,
+                10.0 * scale,
+                8.0 * scale,
+                0.015,
+                unit_system,
+            ));
+            beds.push(bed_m * scale);
+        }
+        (xss, beds)
+    }
+
+    #[test]
+    fn mixed_flow_steep_to_mild_jump_matches_conjugate_depth_metric_us_and_reversed() {
+        // Metric steep-to-mild rectangular channel: Q = 50 m^3/s, b = 10 m, q = 5 m^2/s.
+        // Critical depth yc = (q^2 / g)^(1/3) = (25 / 9.81)^(1/3) = 1.3659 m.
+        let q_m = 50.0;
+        let b_m = 10.0;
+        let q_unit_m = q_m / b_m;
+        let yc_m = (q_unit_m * q_unit_m / G_METRIC).cbrt();
+        let (xss_m, beds_m) = steep_to_mild_rect_profile(UnitSystem::Metric);
+        let n_sec = xss_m.len();
+        let ds_depth_m = 2.05; // < conjugate depth (~2.44 m) at slope break, so jump forms on mild reach
+
+        let base_metric = |regime: u8| SteadyInputs {
+            cross_sections: xss_m.clone(),
+            flow_rate: q_m,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds_m[n_sec - 1] + ds_depth_m),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        };
+        let sub_m = solve_steady(&base_metric(0));
+        let sup_m = solve_steady(&base_metric(1));
+        let mix_m = solve_steady(&base_metric(2));
+
+        // Locate the first subcritical section (the hydraulic jump).
+        let depths_m: Vec<f64> = mix_m.wsel.iter().zip(&beds_m).map(|(w, z)| w - z).collect();
+        let jump_idx = depths_m
+            .iter()
+            .position(|&d| d > yc_m)
+            .expect("hydraulic jump must occur on the mild reach");
+        assert!(
+            jump_idx > 10 && jump_idx < n_sec - 1,
+            "jump should occur inside the mild reach (after slope break at idx 10), got idx {jump_idx}"
+        );
+
+        // Upstream of jump: supercritical, and Belanger conjugate depth exceeds the subcritical depth.
+        for i in 0..jump_idx {
+            assert!(
+                depths_m[i] < yc_m,
+                "section {i} upstream of jump should be supercritical: d={:.4}, yc={:.4}",
+                depths_m[i],
+                yc_m
+            );
+            assert!(
+                (mix_m.wsel[i] - sup_m.wsel[i]).abs() < 1e-6,
+                "section {i} upstream of jump should match supercritical profile"
+            );
+            let y2_conj = belanger_conjugate(depths_m[i], q_unit_m, G_METRIC);
+            let y_sub = sub_m.wsel[i] - beds_m[i];
+            if y_sub > yc_m + 1e-3 {
+                assert!(
+                    y2_conj > y_sub,
+                    "section {i} before jump: conjugate {y2_conj:.4} must exceed subcritical {y_sub:.4}"
+                );
+            }
+        }
+        // At and downstream of jump: subcritical, and at the jump section the subcritical depth
+        // is at least the Belanger conjugate of the arriving supercritical depth.
+        let y1_at_jump = sup_m.wsel[jump_idx] - beds_m[jump_idx];
+        let y2_conj_jump = belanger_conjugate(y1_at_jump, q_unit_m, G_METRIC);
+        let y_sub_jump = mix_m.wsel[jump_idx] - beds_m[jump_idx];
+        assert!(
+            y_sub_jump >= y2_conj_jump - 1e-3,
+            "at jump idx {jump_idx}: subcritical depth {y_sub_jump:.4} must be >= conjugate {y2_conj_jump:.4}"
+        );
+        for i in jump_idx..n_sec {
+            assert!(
+                depths_m[i] > yc_m,
+                "section {i} downstream of jump should be subcritical: d={:.4}, yc={:.4}",
+                depths_m[i],
+                yc_m
+            );
+            assert!(
+                (mix_m.wsel[i] - sub_m.wsel[i]).abs() < 1e-6,
+                "section {i} downstream of jump should match subcritical profile"
+            );
+        }
+
+        // Same channel in US Customary units: every section must match metric / FT_TO_M and jump at same index.
+        let (xss_us, beds_us) = steep_to_mild_rect_profile(UnitSystem::USCustomary);
+        let q_us = q_m / CFS_TO_CMS;
+        let mix_us = solve_steady(&SteadyInputs {
+            cross_sections: xss_us,
+            flow_rate: q_us,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds_us[n_sec - 1] + ds_depth_m / FT_TO_M),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        let yc_us = yc_m / FT_TO_M;
+        let jump_idx_us = mix_us
+            .wsel
+            .iter()
+            .zip(&beds_us)
+            .position(|(w, z)| w - z > yc_us)
+            .expect("US jump");
+        assert_eq!(jump_idx_us, jump_idx, "US and metric jump index must match");
+        for i in 0..n_sec {
+            let expected_ft = mix_m.wsel[i] / FT_TO_M;
+            assert!(
+                (mix_us.wsel[i] - expected_ft).abs() < 5e-3,
+                "US vs metric mismatch at idx {i}: got {:.4} ft, expected {:.4} ft",
+                mix_us.wsel[i],
+                expected_ft
+            );
+        }
+
+        // Same channel with reversed flow (Q = -50 m^3/s) on mirrored geometry: must mirror exactly.
+        let mut xss_rev = Vec::with_capacity(n_sec);
+        for k in 0..n_sec {
+            let orig = n_sec - 1 - k;
+            let sta_rev = 500.0 - xss_m[orig].station;
+            xss_rev.push(rect_xs(sta_rev, beds_m[orig], b_m, 8.0, 0.015, UnitSystem::Metric));
+        }
+        // In reversed flow (Q < 0): flow enters at lowest station (downstream_bc) and leaves at
+        // highest station (upstream_bc).
+        let mix_rev = solve_steady(&SteadyInputs {
+            cross_sections: xss_rev,
+            flow_rate: -q_m,
+            num_slices: Some(100),
+            regime: 2,
+            upstream_bc_type: Some(0),
+            upstream_wsel: Some(beds_m[n_sec - 1] + ds_depth_m),
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        for i in 0..n_sec {
+            let mirrored = mix_rev.wsel[n_sec - 1 - i];
+            assert!(
+                (mirrored - mix_m.wsel[i]).abs() < 1e-4,
+                "reversed flow must mirror forward at idx {i}: rev={mirrored:.5}, fwd={:.5}",
+                mix_m.wsel[i]
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_flow_all_subcritical_equals_regime0_and_all_supercritical_equals_regime1() {
+        // Compound channel with overbanks (beta > 1) so subdivided conveyance is exercised too.
+        let compound_xs = |station: f64, bed: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 20.0, 20.0, 30.0, 30.0, 50.0, 50.0],
+            y: vec![bed + 6.0, bed + 1.2, bed + 1.2, bed, bed, bed + 1.2, bed + 1.2, bed + 6.0],
+            n_stations: vec![0.0, 20.0, 30.0],
+            n_values: vec![0.08, 0.025, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, true, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+        };
+
+        // 1. Subcritical everywhere (mild slope S = 0.0005): regime 2 must equal regime 0 bit-for-bit.
+        let mild_xss: Vec<CrossSection> =
+            (0..=10).map(|k| compound_xs(500.0 - 50.0 * k as f64, 0.0005 * (500.0 - 50.0 * k as f64))).collect();
+        let mild_inputs = |regime: u8| SteadyInputs {
+            cross_sections: mild_xss.clone(),
+            flow_rate: 40.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.0005),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.0005),
+            ..Default::default()
+        };
+        let sub_only = solve_steady(&mild_inputs(0));
+        let mix_mild = solve_steady(&mild_inputs(2));
+        assert_eq!(mix_mild.wsel, sub_only.wsel, "subcritical-everywhere mixed flow must equal regime 0");
+
+        // 2. Supercritical everywhere (steep slope S = 0.03): regime 2 must equal regime 1 bit-for-bit.
+        let steep_xss: Vec<CrossSection> =
+            (0..=10).map(|k| compound_xs(500.0 - 50.0 * k as f64, 0.03 * (500.0 - 50.0 * k as f64))).collect();
+        let steep_inputs = |regime: u8| SteadyInputs {
+            cross_sections: steep_xss.clone(),
+            flow_rate: 40.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.03),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        };
+        let sup_only = solve_steady(&steep_inputs(1));
+        let mix_steep = solve_steady(&steep_inputs(2));
+        assert_eq!(
+            mix_steep.wsel, sup_only.wsel,
+            "supercritical-everywhere mixed flow must equal regime 1"
+        );
+    }
+
+    #[test]
+    fn specific_force_includes_hecras_beta_and_mix_next_restarts_after_jump() {
+        // 1. Hand-worked beta and specific force on a symmetric compound channel:
+        //    LOB [0, 20] bed = 1.0, n = 0.10; CH [20, 30] trapezoidal bottom [21, 29] bed = 0.0, n = 0.03;
+        //    ROB [30, 50] bed = 1.0, n = 0.10. Banks at x = 20 and x = 30 are cleanly separated from
+        //    the wetted sloped channel banks (which lie strictly inside (20, 30) with n = 0.03).
+        //    At WSEL = 2.0 m:
+        //      LOB/ROB: A = 20*1 = 20 m^2, P = 20 + 1 = 21 m (outer vertical wall), K = (1/0.10)*A*(A/P)^(2/3)
+        //      CH:      A = 10*1 + 0.5*(10+8)*1 = 19 m^2, P = 8 + 2*sqrt(2), K = (1/0.03)*A*(A/P)^(2/3)
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 20.0, 21.0, 29.0, 30.0, 50.0, 50.0],
+            y: vec![5.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 5.0],
+            n_stations: vec![0.0, 20.0, 30.0],
+            n_values: vec![0.10, 0.03, 0.10],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: None,
+            coeff_expansion: None,
+        };
+        let table = xs.generate_lookup_table(100);
+        let row = geometry_row_at_elevation(&table, Some(&xs), 2.0, None, None);
+        let a_ob = 20.0_f64;
+        let p_ob = 21.0_f64;
+        let k_ob = (1.0 / 0.10) * a_ob * (a_ob / p_ob).powf(2.0 / 3.0);
+        let a_ch = 19.0_f64;
+        let p_ch = 8.0_f64 + 2.0 * 2.0_f64.sqrt();
+        let k_ch = (1.0 / 0.03) * a_ch * (a_ch / p_ch).powf(2.0 / 3.0);
+        let a_tot = a_ob + a_ch + a_ob;
+        let k_tot = k_ob + k_ch + k_ob;
+        let expected_beta = (a_tot / (k_tot * k_tot)) * (2.0 * k_ob * k_ob / a_ob + k_ch * k_ch / a_ch);
+        assert!(
+            expected_beta > 1.5,
+            "compound section should have significant beta > 1.5, got {expected_beta}"
+        );
+        assert!(
+            (row.beta - expected_beta).abs() < 1e-3,
+            "GeometryRow.beta {:.4} should match hand formula {:.4}",
+            row.beta,
+            expected_beta
+        );
+        let q = 80.0_f64;
+        // Hydrostatic moment int A(y) dy from 0 to 2:
+        //   CH bottom trapezoid [0..1] below y=2: 8*(2*1 - 0.5) + 2*(1*1*(2 - 2/3))? Exact:
+        //   on [20, 21]: depth rises linearly from 1 to 2 -> dx*(d1^2 + d1*d2 + d2^2)/6 = 1*(1+2+4)/6 = 7/6 (x2 sides = 7/3)
+        //   on [21, 29]: depth = 2 -> 8 * 0.5 * 4 = 16
+        //   on LOB+ROB: 2 * (20 * 0.5 * 1^2) = 20
+        let expected_moment = 20.0 + 16.0 + 7.0 / 3.0;
+        let expected_sf = expected_beta * q * q / (G_METRIC * a_tot) + expected_moment;
+        let got_sf = specific_force_at_elevation(&table, Some(&xs), 2.0, q, None, None);
+        assert!(
+            (got_sf - expected_sf).abs() < 0.05,
+            "specific force {:.4} should match hand formula with beta {:.4}",
+            got_sf,
+            expected_sf
+        );
+
+        // 2. Two steep chutes separated by a mild pool (steep -> mild -> steep -> mild) verifies MIX_NEXT
+        //    restarts the second supercritical profile from critical depth after the first jump.
+        let mut xss = Vec::new();
+        let mut beds = Vec::new();
+        // 0..=4: steep (S=0.03), 5..=14: mild (S=0.0005), 15..=20: steep (S=0.03), 21..=28: mild (S=0.0005)
+        let slopes = |k: usize| -> f64 {
+            if k < 4 || (14..20).contains(&k) { 0.03 } else { 0.0005 }
+        };
+        let n_pts = 29;
+        let mut z = vec![0.0; n_pts];
+        for k in (0..n_pts - 1).rev() {
+            z[k] = z[k + 1] + 20.0 * slopes(k);
+        }
+        for k in 0..n_pts {
+            let sta = 20.0 * (n_pts - 1 - k) as f64;
+            xss.push(rect_xs(sta, z[k], 10.0, 8.0, 0.015, UnitSystem::Metric));
+            beds.push(z[k]);
+        }
+        let q_chute = 50.0;
+        let yc = (25.0 / G_METRIC).cbrt();
+        let res = solve_steady(&SteadyInputs {
+            cross_sections: xss,
+            flow_rate: q_chute,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds[n_pts - 1] + 2.3),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        let d: Vec<f64> = res.wsel.iter().zip(&beds).map(|(w, b)| w - b).collect();
+        // Chute 1 is supercritical, mild pool 1 jumps to subcritical, chute 2 restarts supercritical via MIX_NEXT,
+        // and mild pool 2 jumps back to subcritical.
+        assert!(d[3] < yc - 0.1, "chute 1 should be supercritical, d={:.3}", d[3]);
+        assert!(d[12] > yc + 0.1, "mild pool 1 should be subcritical, d={:.3}", d[12]);
+        assert!(d[18] < yc - 0.1, "chute 2 should restart supercritical via MIX_NEXT, d={:.3}", d[18]);
+        assert!(d[n_pts - 1] > yc + 0.1, "mild pool 2 should jump back to subcritical, d={:.3}", d[n_pts - 1]);
+    }
+
+    #[test]
+    fn mixed_flow_varying_discharge_and_densified_sections() {
+        // 1. Varying flow along a steep-to-mild rectangular channel: Q increases from 40 to 55 m^3/s
+        //    at idx 6 on the steep reach. Check interior jump on the mild reach and exact reversed mirror.
+        let (xss, beds) = steep_to_mild_rect_profile(UnitSystem::Metric);
+        let n_sec = xss.len();
+        let flows: Vec<f64> = (0..n_sec).map(|k| if k < 6 { 40.0 } else { 55.0 }).collect();
+        let ds_depth = 2.15;
+        let fwd = solve_steady(&SteadyInputs {
+            cross_sections: xss.clone(),
+            flow_rate: flows[0],
+            flow_rates: Some(flows.clone()),
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(beds[n_sec - 1] + ds_depth),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        let yc_ds = ((55.0_f64 / 10.0).powi(2) / G_METRIC).cbrt();
+        let jump_idx = fwd
+            .wsel
+            .iter()
+            .zip(&beds)
+            .enumerate()
+            .position(|(i, (w, z))| i >= 10 && w - z > yc_ds)
+            .expect("jump on mild reach with Q=55");
+        assert!(jump_idx > 10 && jump_idx < n_sec - 1, "expected interior jump, got {jump_idx}");
+
+        // Mirror geometry and negative flows; must mirror forward levels.
+        let mut xss_rev = Vec::with_capacity(n_sec);
+        let mut flows_rev = Vec::with_capacity(n_sec);
+        for k in 0..n_sec {
+            let orig = n_sec - 1 - k;
+            xss_rev.push(rect_xs(500.0 - xss[orig].station, beds[orig], 10.0, 8.0, 0.015, UnitSystem::Metric));
+            flows_rev.push(-flows[orig]);
+        }
+        let rev = solve_steady(&SteadyInputs {
+            cross_sections: xss_rev,
+            flow_rate: flows_rev[0],
+            flow_rates: Some(flows_rev),
+            num_slices: Some(100),
+            regime: 2,
+            upstream_bc_type: Some(0),
+            upstream_wsel: Some(beds[n_sec - 1] + ds_depth),
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.025),
+            ..Default::default()
+        });
+        for i in 0..n_sec {
+            assert!(
+                (rev.wsel[n_sec - 1 - i] - fwd.wsel[i]).abs() < 1e-3,
+                "varying-Q reversed mirror mismatch at {i}: {:.4} vs {:.4}",
+                rev.wsel[n_sec - 1 - i],
+                fwd.wsel[i]
+            );
+        }
+
+        // 2. Densified (interpolated) sections with max_spacing on a compound steep-to-mild reach
+        //    (exercises interpolated GeometryRow.beta where densified_xs[i] is None; overbanks are
+        //    wet across the jump so beta > 1). Must match an explicitly spaced 16-section reach.
+        let compound = |sta: f64, bed: f64| CrossSection {
+            station: sta,
+            x: vec![0.0, 0.0, 15.0, 15.0, 25.0, 25.0, 40.0, 40.0],
+            y: vec![bed + 6.0, bed + 1.4, bed + 1.4, bed, bed, bed + 1.4, bed + 1.4, bed + 6.0],
+            n_stations: vec![0.0, 15.0, 25.0],
+            n_values: vec![0.08, 0.015, 0.08],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            blocked_obstructions: None,
+            ineffective_flow_areas: None,
+            guide_banks: None,
+            coeff_contraction: Some(0.0),
+            coeff_expansion: Some(0.0),
+        };
+        let coarse_xss = vec![
+            compound(300.0, 6.08),
+            compound(100.0, 0.08),
+            compound(0.0, 0.0),
+        ];
+        let explicit_xss: Vec<CrossSection> = (0..=15)
+            .map(|k| {
+                let sta = 300.0 - 20.0 * k as f64;
+                let bed = if sta >= 100.0 { 0.08 + 0.03 * (sta - 100.0) } else { 0.0008 * sta };
+                compound(sta, bed)
+            })
+            .collect();
+        let densified = solve_steady(&SteadyInputs {
+            cross_sections: coarse_xss,
+            flow_rate: 60.0,
+            num_slices: Some(100),
+            regime: 2,
+            max_spacing: Some(20.0),
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.95),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        let explicit = solve_steady(&SteadyInputs {
+            cross_sections: explicit_xss,
+            flow_rate: 60.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.95),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            ..Default::default()
+        });
+        assert!(densified.wsel.iter().all(|w| w.is_finite()));
+        assert!(densified.wsel[0] < densified.critical_wsel[0], "steep upstream end should be supercritical");
+        assert!(densified.wsel[1] > densified.critical_wsel[1], "jump lands on subcritical mild reach");
+        assert!(densified.wsel[2] > densified.critical_wsel[2], "mild downstream end should be subcritical");
+        for (coarse_i, explicit_i) in [(0, 0), (1, 10), (2, 15)] {
+            assert!(
+                (densified.wsel[coarse_i] - explicit.wsel[explicit_i]).abs() < 1e-4,
+                "densified section {coarse_i} ({:.5}) must match explicit reach ({:.5})",
+                densified.wsel[coarse_i],
+                explicit.wsel[explicit_i]
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_flow_structures_bridge_culvert_and_inline_weir() {
+        // 1. Inline weir on a mild rectangular channel with low tailwater: subcritical pool upstream,
+        //    supercritical jet immediately below the weir, hydraulic jump downstream.
+        let n_sec = 10;
+        let xss_weir: Vec<CrossSection> = (0..n_sec)
+            .map(|k| {
+                let sta = 200.0 - 20.0 * k as f64;
+                rect_xs(sta, 0.0005 * sta, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let weir_low_tw = solve_steady(&SteadyInputs {
+            cross_sections: xss_weir.clone(),
+            flow_rate: 25.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.3),
+            inline_structure_stations: Some(vec![150.0]), // between idx 2 (160) and idx 3 (140)
+            inline_structure_crest_elevs: Some(vec![2.6]),
+            inline_structure_weir_lengths: Some(vec![10.0]),
+            inline_structure_weir_coeffs: Some(vec![1.6]),
+            ..Default::default()
+        });
+        assert!(
+            weir_low_tw.wsel[2] > weir_low_tw.critical_wsel[2] + 1.0,
+            "weir upstream pool must be deep subcritical"
+        );
+        assert!(
+            weir_low_tw.wsel[3] < weir_low_tw.critical_wsel[3] - 0.1,
+            "weir low tailwater must sweep out into supercritical jet at outlet: ws={:.3}, crit={:.3}",
+            weir_low_tw.wsel[3],
+            weir_low_tw.critical_wsel[3]
+        );
+        assert!(
+            weir_low_tw.wsel[n_sec - 1] > weir_low_tw.critical_wsel[n_sec - 1],
+            "downstream tailwater must jump back to subcritical"
+        );
+        assert!(
+            (weir_low_tw.inline_structure_wsel_inlet.as_ref().unwrap()[0] - weir_low_tw.wsel[2]).abs() < 1e-3,
+            "inline weir report must come from the chosen subcritical upstream profile"
+        );
+
+        // Drowned inline weir (high tailwater): regime 2 must equal regime 0 exactly.
+        let weir_high = |regime: u8| SteadyInputs {
+            cross_sections: xss_weir.clone(),
+            flow_rate: 25.0,
+            num_slices: Some(100),
+            regime,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(4.5),
+            inline_structure_stations: Some(vec![150.0]),
+            inline_structure_crest_elevs: Some(vec![2.6]),
+            inline_structure_weir_lengths: Some(vec![10.0]),
+            inline_structure_weir_coeffs: Some(vec![1.6]),
+            ..Default::default()
+        };
+        assert_eq!(
+            solve_steady(&weir_high(2)).wsel,
+            solve_steady(&weir_high(0)).wsel,
+            "drowned inline weir in mixed flow must match regime 0"
+        );
+
+        // 2. Culvert discharging onto a steep-to-mild channel: subcritical headwater pool,
+        //    supercritical exit below culvert, hydraulic jump downstream.
+        let xss_culv: Vec<CrossSection> = (0..n_sec)
+            .map(|k| {
+                let sta = 200.0 - 20.0 * k as f64;
+                let bed = if sta >= 160.0 { 1.5 + 0.001 * (sta - 160.0) } else { 0.0005 * sta };
+                rect_xs(sta, bed, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let culv_res = solve_steady(&SteadyInputs {
+            cross_sections: xss_culv,
+            flow_rate: 20.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(0),
+            downstream_wsel: Some(1.3),
+            culvert_stations: Some(vec![150.0]), // between idx 2 (160) and idx 3 (140)
+            culvert_shape_types: Some(vec![1]),  // box
+            culvert_spans: Some(vec![3.0]),
+            culvert_rises: Some(vec![2.5]),
+            culvert_lengths: Some(vec![18.0]),
+            culvert_roughness_ns: Some(vec![0.013]),
+            culvert_z_ups: Some(vec![1.5]),
+            culvert_z_downs: Some(vec![0.07]),
+            culvert_barrels: Some(vec![1]),
+            ..Default::default()
+        });
+        assert!(culv_res.wsel[2] > culv_res.critical_wsel[2], "culvert inlet must be subcritical");
+        assert!(
+            culv_res.wsel[3] < culv_res.critical_wsel[3],
+            "steep culvert must exit supercritically: ws={:.3}, crit={:.3}",
+            culv_res.wsel[3],
+            culv_res.critical_wsel[3]
+        );
+        assert!(
+            culv_res.wsel[n_sec - 1] > culv_res.critical_wsel[n_sec - 1],
+            "tailwater must jump back to subcritical"
+        );
+        assert!(
+            !culv_res.culvert_control_types.as_ref().unwrap()[0].is_empty(),
+            "culvert control type must be reported"
+        );
+
+        // 3. Four-section bridge on a steep channel (Class C supercritical through bridge):
+        //    explicit profile record must report "low_c" from the supercritical bridge result.
+        let xss_br: Vec<CrossSection> = (0..6)
+            .map(|k| {
+                let sta = 100.0 - 20.0 * k as f64;
+                rect_xs(sta, 0.03 * sta, 10.0, 8.0, 0.015, UnitSystem::Metric)
+            })
+            .collect();
+        let br_res = solve_steady(&SteadyInputs {
+            cross_sections: xss_br,
+            flow_rate: 45.0,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_bc_type: Some(2),
+            downstream_bc_slope: Some(0.03),
+            upstream_bc_type: Some(2),
+            upstream_bc_slope: Some(0.03),
+            bridge_stations: Some(vec![50.0]), // between idx 2 (60) and idx 3 (40)
+            bridge_computation_methods: Some(vec![1]),
+            bridge_low_flow_methods: Some(vec![3]),
+            bridge_upstream_distances: Some(vec![5.0]),
+            bridge_lengths: Some(vec![10.0]),
+            bridge_deck_stations: Some(vec![vec![0.0, 10.0]]),
+            bridge_deck_low_elevations: Some(vec![vec![6.0, 6.0]]),
+            bridge_deck_high_elevations: Some(vec![vec![7.0, 7.0]]),
+            bridge_deck_stations_downstream: Some(vec![vec![0.0, 10.0]]),
+            bridge_deck_low_elevations_downstream: Some(vec![vec![6.0, 6.0]]),
+            bridge_deck_high_elevations_downstream: Some(vec![vec![7.0, 7.0]]),
+            ..Default::default()
+        });
+        assert!(br_res.wsel[2] < br_res.critical_wsel[2], "bridge approach must be supercritical");
+        assert!(br_res.wsel[3] < br_res.critical_wsel[3], "bridge exit must be supercritical");
+        assert_eq!(
+            br_res.bridge_flow_types,
+            Some(vec!["low_c".to_string()]),
+            "supercritical flow through four-section bridge must report low_c"
+        );
+    }
+
+    #[test]
+    fn crit_par_carries_channel_depth_and_refines_peak_overshoot() {
+        // 1. Carried channel depth: when an earlier probe strictly below the converged parabolic
+        //    point already had strictly lower specific energy (simulating a step that jumped over
+        //    an overbank peak at w = 2.0 m into a higher-energy pocket around w = 2.25 m),
+        //    parabolic_critical_depth must refine back to the lower-energy minimum near 1.98 m.
+        let energy_with_peak = |w: f64| -> f64 {
+            if w < 2.0 {
+                3.0 + 2.0 * (w - 1.98).powi(2)
+            } else {
+                3.15 + 2.0 * (w - 2.25).powi(2)
+            }
+        };
+        let yc = parabolic_critical_depth(energy_with_peak, 0.0, 1.45)
+            .expect("parabolic_critical_depth must converge");
+        assert!(
+            yc < 2.0 && (yc - 1.98).abs() < 0.05,
+            "expected lower-energy minimum near 1.98 m, got {yc}"
+        );
+        assert!(
+            energy_with_peak(yc) < 3.05,
+            "energy at returned critical depth ({}) must stay in the lower-energy basin",
+            energy_with_peak(yc)
+        );
+
+        // 2. Carried channel critical depth from a section whose LOB sits below the channel bed:
+        //    `next_carry` must be measured from channel bed (ch_min), not global z_min.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 5.0, 10.0, 12.0, 18.0, 20.0, 25.0],
+            y: vec![5.0, 0.5, 4.0, 1.0, 1.0, 4.0, 5.0],
+            n_stations: vec![0.0, 10.0, 20.0],
+            n_values: vec![0.10, 0.03, 0.10],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true]),
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table(100);
+        let (yc_val, next_carry) = solve_critical_depth_with_options(
+            Some(&xs),
+            &table,
+            20.0,
+            CriticalDepthMethod::Parabolic,
+            true,
+            None,
+        );
+        let ch_min = xs.channel_min_elevation().unwrap();
+        let z_min = table.rows[0].elevation;
+        assert!((ch_min - 1.0).abs() < 1e-9 && (z_min - 0.5).abs() < 1e-9);
+        let carry = next_carry.expect("converged CRIT_PAR must return carried channel depth");
+        let expected_carry = ((z_min + yc_val) - ch_min).max(0.0);
+        assert!(
+            (carry - expected_carry).abs() < 1e-9,
+            "carry ({carry}) must equal yc relative to ch_min ({expected_carry})"
+        );
+    }
+
+    #[test]
+    fn supercritical_multi_root_selects_root_closest_to_trial0_projection() {
+        // Two-section supercritical step where section 2 has an interior overbank peak at
+        // y = 2.0 m separating a deep LOB sub-channel (y = 0.2 m) from a wide shallow shelf
+        // (y = 1.95 m). Crossing y = 2.0 m merges the two pools, sharply dropping LOB hydraulic
+        // radius and conveyance, which creates two genuinely balanced supercritical roots
+        // straddling y = 2.0 m.
+        let xs2 = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 1.0, 12.0, 13.0, 14.0, 45.0, 46.0, 46.0, 56.0, 56.0],
+            y: vec![12.0, 0.2, 0.2, 2.0, 1.95, 1.95, 6.0, 0.0, 0.0, 12.0],
+            n_stations: vec![0.0, 46.0],
+            n_values: vec![0.06, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![
+                true, true, true, true, true, true, false, false, false, false,
+            ]),
+            ..Default::default()
+        };
+        let table2 = xs2.generate_lookup_table(100);
+        let q = 300.0;
+        let yc2 = solve_critical_depth(&xs2, &table2, q);
+        let ws_crit2 = table2.rows[0].elevation + yc2;
+        assert!(ws_crit2 > 2.2, "critical WSEL ({ws_crit2}) must sit above peak 2.0 m");
+
+        let reach = StepReach {
+            length_left: 30.0,
+            length_channel: 30.0,
+            length_right: 30.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let z_peak = 2.0;
+
+        // Test both branches of Trial 0 projection on the exact same two-root downstream section:
+        // (a) narrow/fast upstream channel (d1 < 2.0 m) projects below z_peak -> picks lower root;
+        // (b) wide/slower upstream channel (2.0 < d1 < ws_crit2) projects above z_peak -> picks upper root.
+        for (width1, bed1, expect_below_peak) in [(30.0, 3.0, true), (55.0, 4.4, false)] {
+            let xs1 = CrossSection {
+                station: 30.0,
+                x: vec![0.0, 0.0, width1, width1],
+                y: vec![15.0, bed1, bed1, 15.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            let table1 = xs1.generate_lookup_table(100);
+            let residual_at = |y1_val: f64, y2_val: f64| -> f64 {
+                let r1 = table1.interpolate(y1_val);
+                let r2 = table2.interpolate(y2_val);
+                let hv1 = r1.alpha * (q / r1.area).powi(2) / (2.0 * G_METRIC);
+                let hv2 = r2.alpha * (q / r2.area).powi(2) / (2.0 * G_METRIC);
+                let sf = reach.friction.slope(q, r1.conveyance, q, r2.conveyance).unwrap();
+                let hf = reach.weighted_length(q, &r1, q, &r2) * sf;
+                let c_ec = if hv2 > hv1 { reach.contraction } else { reach.expansion };
+                let ho = c_ec * (hv2 - hv1).abs();
+                (y2_val + hv2) - (y1_val + hv1 - hf - ho)
+            };
+            let mut y1_two_roots = None;
+            for k in 0..800 {
+                let cand = bed1 + 0.5 + k as f64 * 0.01;
+                let r_lo = residual_at(cand, z_peak - crate::geometry::processor::JUMP_WIDTH);
+                let r_hi = residual_at(cand, z_peak);
+                let r_top = residual_at(cand, ws_crit2 - 1e-4);
+                let d1 = cand - bed1;
+                let proj_matches = if expect_below_peak {
+                    d1 < z_peak - 0.05
+                } else {
+                    d1 > z_peak + 0.05 && d1 < ws_crit2 - 0.05
+                };
+                if r_lo < -0.005 && r_hi > 0.005 && r_top < -0.005 && proj_matches {
+                    y1_two_roots = Some(cand);
+                    break;
+                }
+            }
+            let y1 = y1_two_roots.unwrap_or_else(|| {
+                panic!("expected y1 with two supercritical roots for width1={width1}, bed1={bed1}")
+            });
+            let out = solve_step_varying_flow_outcome(
+                &table1,
+                Some(&xs1),
+                None,
+                y1,
+                &table2,
+                Some(&xs2),
+                None,
+                table2.rows[0].elevation,
+                yc2,
+                q,
+                q,
+                &reach,
+                false,
+                false,
+                false,
+            )
+            .expect("supercritical step must return an outcome");
+            assert_eq!(out.case, StandardStepCase::Balanced);
+            assert!(
+                residual_at(y1, out.wsel).abs() < 1e-3,
+                "selected root {} must balance energy (res={})",
+                out.wsel,
+                residual_at(y1, out.wsel)
+            );
+            assert_eq!(
+                out.wsel < z_peak,
+                expect_below_peak,
+                "width1={width1} y1={y1} d1={:.3} vs z_peak={z_peak}, got out.wsel={:.4}",
+                y1 - bed1,
+                out.wsel
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_flow_supercritical_min_error_threshold_and_subcritical_min_error_validity() {
+        // Verify HEC_SUPER_MIN_ERROR_TOL = 0.10 ft is strictly tighter than HEC_MAX_ERROR_TOL = 0.30 ft.
+        assert!((HEC_SUPER_MIN_ERROR_TOL - 0.10 * FT_TO_M).abs() < 1e-12);
+        assert!(HEC_SUPER_MIN_ERROR_TOL < HEC_MAX_ERROR_TOL);
+
+        // Verify a mixed-flow reach where a subcritical interior section hits a peak-jump
+        // MinimumError (ws_comp > ws_crit + 0.30 ft) keeps that subcritical level instead of
+        // letting MIX_NEXT overwrite it with critical depth, while a peak-jump MinimumError with
+        // ws_comp <= ws_crit + 0.30 ft defaults immediately to critical depth (even when the
+        // downstream section was balanced).
+        let xs_ds = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 20.0, 20.0],
+            y: vec![12.0, 0.0, 0.0, 12.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let xs_mid = CrossSection {
+            station: 100.0,
+            x: vec![0.0, 1.0, 12.0, 13.0, 14.0, 45.0, 46.0, 46.0, 56.0, 56.0],
+            y: vec![12.0, 0.2, 0.2, 3.0, 2.95, 2.95, 6.0, 0.0, 0.0, 12.0],
+            n_stations: vec![0.0, 46.0],
+            n_values: vec![0.06, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![
+                true, true, true, true, true, true, false, false, false, false,
+            ]),
+            ..Default::default()
+        };
+        let xs_us = CrossSection {
+            station: 200.0,
+            x: vec![0.0, 0.0, 20.0, 20.0],
+            y: vec![12.0, 0.2, 0.2, 12.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let table_ds = xs_ds.generate_lookup_table(100);
+        let table_mid = xs_mid.generate_lookup_table(100);
+        let q = 80.0;
+        let yc_mid = solve_critical_depth(&xs_mid, &table_mid, q);
+        let reach = StepReach {
+            length_left: 100.0,
+            length_channel: 100.0,
+            length_right: 100.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        // Find a balanced downstream WSEL that puts xs_mid right across the y = 3.0 m peak jump
+        // so solve_step_varying_flow_outcome returns StandardStepCase::MinimumError (ws_comp > yc + 0.30 ft).
+        let mut y_ds_minerr = None;
+        for k in 0..400 {
+            let cand = 1.5 + k as f64 * 0.005;
+            if let Some(out) = solve_step_varying_flow_outcome(
+                &table_ds,
+                Some(&xs_ds),
+                None,
+                cand,
+                &table_mid,
+                Some(&xs_mid),
+                None,
+                0.0,
+                yc_mid,
+                q,
+                q,
+                &reach,
+                true,
+                false,
+                false,
+            ) {
+                if out.case == StandardStepCase::MinimumError {
+                    y_ds_minerr = Some((cand, out.wsel));
+                    break;
+                }
+            }
+        }
+        let (y_ds, expected_mid) =
+            y_ds_minerr.expect("expected a downstream stage hitting MinimumError at peak jump");
+        assert!(
+            expected_mid > yc_mid + HEC_MAX_ERROR_TOL,
+            "accepted subcritical MinimumError ({expected_mid}) must exceed ws_crit + 0.30 ft ({})",
+            yc_mid + HEC_MAX_ERROR_TOL
+        );
+        // With ws_crit raised so expected_mid - ws_crit <= 0.30 ft, the exact same peak-jump
+        // step must default immediately to critical depth (matching HEC-RAS WSCHECK).
+        let near_crit = expected_mid - 0.5 * HEC_MAX_ERROR_TOL;
+        let out_near_crit = solve_step_varying_flow_outcome(
+            &table_ds,
+            Some(&xs_ds),
+            None,
+            y_ds,
+            &table_mid,
+            Some(&xs_mid),
+            None,
+            0.0,
+            near_crit,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+        )
+        .expect("step must return an outcome");
+        assert_eq!(out_near_crit.case, StandardStepCase::CriticalDepth);
+        assert!((out_near_crit.wsel - near_crit).abs() < 1e-9);
+
+        let res = solve_steady(&SteadyInputs {
+            cross_sections: vec![xs_us, xs_mid, xs_ds],
+            flow_rate: q,
+            num_slices: Some(100),
+            regime: 2,
+            downstream_wsel: Some(y_ds),
+            upstream_wsel: Some(4.5),
+            ..Default::default()
+        });
+        assert!(
+            (res.wsel[1] - expected_mid).abs() < 1e-3,
+            "mixed flow must preserve subcritical MinimumError ({expected_mid}) when ws_comp > ws_crit + 0.30 ft, got {} (crit={})",
+            res.wsel[1],
+            res.critical_wsel[1]
+        );
+    }
+
+    #[test]
+    fn levee_smooth_critical_depth_ignores_overtopping_cliff_and_handles_overtopped_flow() {
+        // Rectangular 10 m main channel (bed 0 m) beside a wide low floodplain (bed 0.5 m)
+        // protected by a left levee at station 100 m, crest 4.0 m.
+        // At Q = 190 m3/s: confined critical depth is (190^2 / (9.80665 * 10^2))^(1/3) = 3.326 m
+        // < 4.0 m (E = 4.99 m), while right above the levee cliff at 4.01 m the wide floodplain
+        // drops E to ~4.1 m. Smooth slice/secant critical depth must pick the confined minimum
+        // ~3.326 m instead of the levee cliff.
+        // At Q = 300 m3/s: confined critical depth would be 4.511 m > 4.0 m (no confined minimum),
+        // so it must pick a level above 4.0 m.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 100.0, 100.0, 110.0, 110.0],
+            y: vec![10.0, 0.5, 0.5, 0.0, 0.0, 10.0],
+            n_stations: vec![0.0, 100.0],
+            n_values: vec![0.04, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, false]),
+            ..Default::default()
+        };
+        let table = xs.generate_lookup_table_with_levees(100, Some((100.0, Some(4.0))), None);
+
+        let q_confined = 190.0;
+        let expected_yc = (q_confined * q_confined / (G_METRIC * 100.0)).cbrt();
+        let (yc_low, _) = solve_critical_depth_with_options(
+            Some(&xs),
+            &table,
+            q_confined,
+            CriticalDepthMethod::Parabolic,
+            false,
+            None,
+        );
+        assert!(
+            (yc_low - expected_yc).abs() < 0.02,
+            "confined leveed flow must pick channel critical depth {expected_yc:.3} m, not levee cliff; got {yc_low:.3} m"
+        );
+
+        let (yc_high, _) = solve_critical_depth_with_options(
+            Some(&xs),
+            &table,
+            300.0,
+            CriticalDepthMethod::Parabolic,
+            false,
+            None,
+        );
+        assert!(
+            yc_high >= 4.0 && yc_high < 5.0,
+            "overtopped leveed flow with no confined minimum must rise to/above 4.0 m; got {yc_high:.3} m"
+        );
+    }
+
+    #[test]
+    fn subcritical_unbracketed_strictly_positive_residual_defaults_to_critical() {
+        // Steep drop from upstream bed 3.0 m to downstream bed 0.0 m over 50 m: at Q = 50 m3/s
+        // with downstream critical depth, upstream minimum energy exceeds downstream energy
+        // everywhere above critical depth (`r(y) > 0` for all y > ws_crit). The step must default
+        // directly to CriticalDepth rather than reporting a MinimumError above a levee cliff.
+        let xs_ds = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 10.0, 10.0],
+            y: vec![10.0, 0.0, 0.0, 10.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::Metric,
+            ..Default::default()
+        };
+        let xs_us = CrossSection {
+            station: 50.0,
+            x: vec![0.0, 0.0, 100.0, 100.0, 110.0, 110.0],
+            y: vec![12.0, 3.5, 3.5, 3.0, 3.0, 12.0],
+            n_stations: vec![0.0, 100.0],
+            n_values: vec![0.04, 0.03],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, false]),
+            ..Default::default()
+        };
+        let table_ds = xs_ds.generate_lookup_table(100);
+        let table_us = xs_us.generate_lookup_table_with_levees(100, Some((100.0, Some(6.0))), None);
+        let q = 50.0;
+        let yc_ds = solve_critical_depth(&xs_ds, &table_ds, q);
+        let (yc_us, _) = solve_critical_depth_with_options(
+            Some(&xs_us),
+            &table_us,
+            q,
+            CriticalDepthMethod::Parabolic,
+            false,
+            None,
+        );
+        let reach = StepReach {
+            length_left: 50.0,
+            length_channel: 50.0,
+            length_right: 50.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let out = solve_step_varying_flow_outcome(
+            &table_ds,
+            Some(&xs_ds),
+            None,
+            yc_ds,
+            &table_us,
+            Some(&xs_us),
+            None,
+            3.0,
+            yc_us,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+        )
+        .expect("step must return an outcome");
+        assert_eq!(out.case, StandardStepCase::CriticalDepth);
+        assert!((out.wsel - (3.0 + yc_us)).abs() < 1e-6);
     }
 }

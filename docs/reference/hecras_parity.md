@@ -69,13 +69,27 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
 | Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
 | Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
-| Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
+| Example 9, Putah Creek, mixed flow at a bridge (`putah_creek_mixed_flow`, HEC-RAS 7.0.2 `ex_mix9/MIXFLOW.p01.hdf`, all 20 sections, Class B Momentum) | 0.019 ft mean, 0.068 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
-| Example 10, stream junction, momentum method | within 0.04 ft |
+| Example 10, stream junction, momentum method | within 0.015 ft |
+| Example 10 with the tributary at 0 to 80 degrees, equal flows, and 400 ft lengths, momentum method (9 runs of HEC-RAS 7.0.2) | within 0.03 ft |
+| Example 10 with other flow splits, tributary 34% to 73% of the flow, momentum method (9 runs) | within 0.015 ft |
+| Example 10 with a very fast tributary (about 15 ft/s), where momentum has no subcritical balance (2 runs) | within 0.01 ft; both programs change to the energy method, which puts the tributary mouth at critical depth. Read such results with care |
 | Example 12, dam with 15 radial gates and an ogee spillway, seven flows | within 0.03 ft; gate flow within 1.2% |
 | Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
 | Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |
-| Example 1, Critical Creek, steep reach | 0.14 ft mean, 0.50 ft maximum |
+| Example 1, Critical Creek, steep reach (p01, 12 sections, subcritical) | 0.007 ft mean, 0.037 ft maximum |
+| Example 1, Critical Creek, coarse geometry (p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
+| Example 1, Critical Creek, modified geometry (p02, 63 sections, mixed flow; 13 discharge scales 0.15x to 2.2x) | 0.002 to 0.005 ft mean, within 0.06 ft everywhere on 11 of 13 scales (at 0.5x RS 7.8, 0.35x RS 6.5, and 2.2x RS 5.5 both levels are within HEC-RAS's 0.01 ft tolerance); 1.75x RS 5.5/5.33333 selects the Trial-0-closest of two balanced supercritical roots; 0.9x RS 7.8 crosses the 0.30 ft WSCHECK threshold from a 0.005 ft critical-depth difference at RS 7.6 |
+| Wailupe River without bridges (`ex_wail1`, WAILUPE.g01/p01, 3 reaches, 3 profiles, mixed flow with levees) | 0.003 to 0.008 ft mean, 0.008 to 0.029 ft maximum across all 9 reach/profiles |
+| Wailupe River with bridges (`ex_wail2`, WAILUPE.g02/p02, 3 reaches, 3 profiles, 3 bridges on lower reach, mixed flow with levees) | upper & Kului Gorge: 0.004 to 0.010 ft mean, 0.024 to 0.036 ft maximum; lower (131 sections, 3 bridges): 0.021 / 0.034 / 0.038 ft mean and 0.193 / 1.149 / 1.191 ft max across profiles 1 to 3 (remaining differences > 0.10 ft come from HEC-RAS stopping within its 0.01 ft tolerance on flat-slope steps, two 0.10 ft WSCHECK threshold-edge crossings at `.931667` and `.475714`, and `STDSTPBR` over-levee root selection at P3 `0.40`) |
+| Wailupe River with bridges, five flow scales (`new_w0_5` to `new_w1_5`, 0.5x to 1.5x of WAILUPE.g02/p02, 45 reach/profiles) | upper & Kului Gorge: 0.003 to 0.012 ft mean, 0.013 to 0.053 ft max; lower reach sluice-pressure profiles (`0.5x P3`, `0.75x P1/P2`, `0.9x P1`): 0.015 to 0.017 ft mean, RS `0.12` (above Kalanianaole Hwy Bridge) within 0.004 ft of HEC-RAS 7.0.2; other lower-reach profiles agree away from single-section regime transitions near RS `.49` to `.62` (and a HEC-RAS root jump to 10.90 ft at `1.5x P1` RS `0.12`) |
+| HEC mixed flow example (`ex_mixed`, MIXED.g01/p01, 19 sections, 2 profiles) | 0.002 / 0.003 ft mean, 0.005 / 0.008 ft maximum |
+| Channel modification, existing (`ex_chan1`, CHANMOD.g01/p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
+| Channel modification, modified (`ex_chan2`, CHANMOD.g02/p02, 12 sections, mixed flow) | 0.001 ft mean, 0.005 ft maximum |
+| Example 9, Putah Creek in HEC-RAS 7.0.2 (`ex_mix9`, MIXFLOW.g01/p01, 20 sections, mixed flow with bridge) | 0.019 ft mean, 0.068 ft maximum vs HEC-RAS 7.0.2 (both keep Class B Momentum `1282.10/1277.81` ft when `BU`/`BD` remain below the `1282.00` ft low chord under High Flow Energy Only; fixture `putah_creek_mixed_flow` updated to all 20 HEC-RAS 7.0.2 sections, replacing older 2-decimal printed Applications Guide values) |
+| Example 9, Putah Creek Plan 2 in HEC-RAS 7.0.2 (`ex_mix9b`, MIXFLOW.g02/p02, 20 sections, mixed flow with pressure bridge) | 0.004 ft mean, 0.016 ft maximum vs HEC-RAS 7.0.2 (sluice-gate pressure sets upstream RS `8` at `1284.39` ft while RS `6` keeps the Energy `B_D_S_MX` supercritical exit `1277.95` ft; fixture `putah_creek_mixed_flow_pressure`) |
+| Example 9, Putah Creek Plan 2 flow sweep (`new_p2000`, `new_p2600`, `new_p4200`, `new_p6000`, MIXFLOW.g02/p02, 20 sections) | `0.018 / 0.046` ft (`2000` cfs, Class B low flow), `0.004 / 0.016` ft (`2600` cfs, sluice pressure), `0.007 / 0.023` ft (`4200` cfs, sluice + weir), `0.005 / 0.012` ft (`6000` cfs, sluice + weir with tailwater `1281.28 < 1282.0` ft low chord despite over-deck standard-step `BD = 1286.11` ft; RS `8` within `0.005` ft); fixtures `putah_creek_mixed_flow_pressure_2000` through `_6000` |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 
@@ -100,6 +114,7 @@ Known differences:
 - Weir flow over a submerged road comes out 2 to 5% higher than in HEC-RAS (0.03 to 0.06 ft lower upstream at Baxter River).
 - HEC-RAS reads the submergence of an ogee crest from a chart (EM 1110-2-1603, plate 3-5). The engine uses a formula that was fitted to Example 12.
 - In the Baxter River flood, the levels that HEC-RAS stores at 25928 miss its own energy balance by 0.07 ft; most of the 0.09 ft maximum comes from there.
+- At Wailupe bridge `.595` in supercritical flow (`new_w0_75` P3, `new_w0_82` P3, `new_w0_9` P3, `new_w1_2` P2, `new_w1_5` P1), after `B_D_SUP` computes a supercritical level at `.59*` (`32.68` to `33.15` ft), HEC-RAS 7.0.2 is observed to leave `.59*` at its subcritical-pass level (`34.12` to `34.60` ft) and step on to `.58*` from the subcritical-pass energy (next section `EG + HL = 35.44` to `35.96` ft) rather than from the level it just computed in `B_D_SUP`. STREAM-1D continues from the supercritical level computed through the bridge.
 
 To compare any solved steady HEC-RAS project: `python verification/oracle/compare_steady_project.py project.g01 project.p01.hdf`.
 

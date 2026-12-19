@@ -12,8 +12,9 @@ use super::low_flow::{
 use super::opening::{obstructed_hydraulics, opening_height_below_deck_m, velocity_head};
 use super::types::{BridgeFlowRegimeKind, BridgeHeadwaterSolve, HighFlowMethod};
 
-/// Share of free weir flow left at a given submergence: the Bradley (1978) trapezoidal-weir curve,
-/// read from the HEC-RAS hydraulic reference manual ("Discharge Reduction for Submerged Flow").
+/// Share of free weir flow left at a given submergence: the Bradley (1978) trapezoidal-weir curve
+/// (HEC-RAS Figure 5-8, "Discharge Reduction for Submerged Flow"), verified against HEC-RAS 7.0.2
+/// in `verification/hecras/weir_lab_results.md`.
 const BRADLEY_CURVE: [(f64, f64); 10] = [
     (0.76, 1.0),
     (0.84, 0.985),
@@ -23,7 +24,7 @@ const BRADLEY_CURVE: [(f64, f64); 10] = [
     (0.94, 0.82),
     (0.96, 0.72),
     (0.98, 0.575),
-    (0.994, 0.40),
+    (0.995, 0.35),
     (1.0, 0.0),
 ];
 pub(crate) fn sluice_gate_discharge_coeff(y3_over_z: f64, user_coeff: f64) -> f64 {
@@ -51,6 +52,41 @@ pub(crate) fn weir_submergence_ratio(tw_m: f64, e_upstream: f64, crest_m: f64) -
     let tail_above = (tw_m - crest_m).max(0.0);
     let head_above = (e_upstream - crest_m).max(1e-6);
     (tail_above / head_above).clamp(0.0, 1.0)
+}
+
+/// HEC-RAS 7.0.2 bridge road-weir effective submergence for a crest segment.
+///
+/// Uses upstream section 3 energy (`eg_up`), downstream section 2 water surface (`ws_down`) and
+/// energy grade (`eg_down`), and the segment crest elevation (`crest`). When
+/// `s_eg = (eg_down - crest) / (eg_up - crest) > 0.95`, tailwater blends from `ws_down` toward
+/// `eg_down` across breakpoints 0.95, 0.97, and 0.99 (verified in `weir_lab_results.md`).
+pub(crate) fn effective_weir_submergence(
+    eg_up: f64,
+    ws_down: f64,
+    eg_down: f64,
+    crest: f64,
+) -> f64 {
+    let head = eg_up - crest;
+    if head <= 0.0 {
+        return 0.0;
+    }
+    let s_eg = (eg_down - crest) / head;
+    if s_eg >= 1.0 {
+        return 1.0;
+    }
+    let mut w = 1.0;
+    if s_eg > 0.95 {
+        w *= (1.0 - s_eg) / 0.05;
+    }
+    if s_eg > 0.97 {
+        w *= (1.0 - s_eg) / 0.03;
+    }
+    if s_eg > 0.99 {
+        w *= (1.0 - s_eg) / 0.01;
+    }
+    let w = w.clamp(0.0, 1.0);
+    let tw_eff = eg_down - w * (eg_down - ws_down);
+    ((tw_eff - crest) / head).clamp(0.0, 1.0)
 }
 
 /// Maximum Bradley submergence ratio over deck segments where $E_{up}$ clears the local crest.

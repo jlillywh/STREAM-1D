@@ -99,7 +99,7 @@ struct Project {
 #[test]
 fn hecras_baxter_river() {
     let json = include_str!("../verification/fixtures/hecras_baxter.json");
-    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.03, 0.1) });
+    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.008, 0.03) });
 }
 
 /// 178 sections and 10 bridges, solved with the average friction slope. The piers of some bridges
@@ -163,4 +163,544 @@ fn hecras_butte_creek_bridge() {
     }
     let levels: Vec<f64> = (0..20).map(|i| solve(300.0 + 10.0 * i as f64, 80.5).wsel[0]).collect();
     assert!(levels.windows(2).all(|w| w[1] >= w[0]), "{levels:?}");
+}
+
+#[derive(serde::Deserialize)]
+struct MomentumJunctionCase {
+    name: String,
+    flow_rate: f64,
+    tributary_flow_rate: f64,
+    junction_upper_length: f64,
+    junction_tributary_length: f64,
+    junction_main_angle: f64,
+    junction_tributary_angle: f64,
+    hecras_wsel: Vec<f64>,
+    hecras_tributary_wsel: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct MomentumJunctionFixture {
+    n_upper_sections: usize,
+    base_junction_upper_length: f64,
+    base_payload: SteadyInputs,
+    cases: Vec<MomentumJunctionCase>,
+}
+
+/// Example 10 (p02, momentum method with weight and friction) across 20 HEC-RAS 7.0.2 runs
+/// spanning tributary angles 0 to 80 deg, 400 ft lengths, flows mostly from either branch, and two
+/// runs (revQ, revQb) without a subcritical momentum balance, where HEC-RAS falls back to the energy method.
+#[test]
+fn hecras_junction_momentum_suite() {
+    let json = include_str!("../verification/fixtures/hecras_junction_momentum.json");
+    let fixture: MomentumJunctionFixture = serde_json::from_str(json).expect("fixture");
+    let n_up = fixture.n_upper_sections;
+
+    for case in &fixture.cases {
+        let mut inputs = fixture.base_payload.clone();
+        inputs.flow_rate = case.flow_rate;
+        inputs.tributary_flow_rate = Some(case.tributary_flow_rate);
+        inputs.junction_tributary_length = Some(case.junction_tributary_length);
+        inputs.junction_main_angle = Some(case.junction_main_angle);
+        inputs.junction_tributary_angle = Some(case.junction_tributary_angle);
+
+        let shift = case.junction_upper_length - fixture.base_junction_upper_length;
+        if shift.abs() > 1e-9 {
+            for xs in &mut inputs.cross_sections[..n_up] {
+                xs.station += shift;
+            }
+            if let Some(rl) = inputs.reach_lengths_left.as_mut() {
+                rl[n_up - 1] = case.junction_upper_length;
+            }
+            if let Some(rr) = inputs.reach_lengths_right.as_mut() {
+                rr[n_up - 1] = case.junction_upper_length;
+            }
+        }
+
+        let result = solve_steady(&inputs);
+        let trib = result.tributary_wsel.as_ref().expect("tributary_wsel");
+        assert_eq!(result.wsel.len(), case.hecras_wsel.len(), "{}", case.name);
+        assert_eq!(trib.len(), case.hecras_tributary_wsel.len(), "{}", case.name);
+
+        let diffs: Vec<f64> = result
+            .wsel
+            .iter()
+            .chain(trib.iter())
+            .zip(case.hecras_wsel.iter().chain(case.hecras_tributary_wsel.iter()))
+            .map(|(got, exp)| (got - exp).abs())
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let max = diffs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{:<6} mean {:.4} ft, max {:.4} ft (up mouth {:+.4}, trib mouth {:+.4})",
+            case.name,
+            mean,
+            max,
+            result.wsel[n_up - 1] - case.hecras_wsel[n_up - 1],
+            trib[trib.len() - 1] - case.hecras_tributary_wsel[trib.len() - 1],
+        );
+        for (i, &d) in diffs.iter().enumerate() {
+            assert!(d <= 0.03, "{} section {}: diff {:.4} ft exceeds 0.03 ft", case.name, i, d);
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CriticalCreekMixedCase {
+    name: String,
+    geometry: String,
+    flow_rate: f64,
+    flow_rates: Vec<f64>,
+    downstream_wsel: f64,
+    upstream_wsel: f64,
+    friction_slope_method: u8,
+    regime: u8,
+    hecras_wsel: Vec<f64>,
+    hecras_critical_wsel: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct CriticalCreekMixedFixture {
+    base_payloads: std::collections::HashMap<String, SteadyInputs>,
+    river_stations: std::collections::HashMap<String, Vec<String>>,
+    cases: Vec<CriticalCreekMixedCase>,
+}
+
+/// Example 1 (Critical Creek, Mixed Flow): p02 (63 sections) across 13 discharge scales (0.15x to
+/// 2.2x) plus coarse p01 (12 sections). Covers multiple supercritical chutes, MIX_NEXT restarts
+/// from critical depth, hydraulic jumps with momentum coefficient beta, peak-jump bracketing,
+/// carried CRIT_PAR starts, and varying discharge.
+#[test]
+fn hecras_critical_creek_mixed() {
+    let json = include_str!("../verification/fixtures/hecras_critical_creek_mixed.json");
+    let fixture: CriticalCreekMixedFixture = serde_json::from_str(json).expect("fixture");
+    assert_eq!(fixture.cases.len(), 14, "expected 14 Critical Creek mixed cases");
+
+    // Per-case (name, max_mean_ft, max_non_exempt_ft, exempted_sections).
+    let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
+        ("critical_creek_p02_q100", 0.01, 0.03, &[]),
+        ("critical_creek_p02_q25", 0.01, 0.03, &[]),
+        (
+            "critical_creek_p02_q50",
+            0.01,
+            0.05,
+            &[(
+                "7.8",
+                0.06,
+                "near-critical flat residual slope: both HEC-RAS (1791.690 ft, err 0.0092 ft) and STREAM-1D (1791.748 ft, err 0.0002 ft) are within HEC-RAS's 0.01 ft tolerance",
+            )],
+        ),
+        ("critical_creek_p02_q75", 0.01, 0.03, &[]),
+        ("critical_creek_p02_q150", 0.01, 0.035, &[]),
+        ("critical_creek_p02_hold_0_15", 0.005, 0.03, &[]),
+        (
+            "critical_creek_p02_hold_0_35",
+            0.006,
+            0.05,
+            &[(
+                "6.5",
+                0.06,
+                "near-critical flat residual slope: both HEC-RAS (1783.905 ft, err 0.0063 ft) and STREAM-1D (1783.851 ft) are within HEC-RAS's 0.01 ft tolerance",
+            )],
+        ),
+        ("critical_creek_p02_hold_0_6", 0.005, 0.03, &[]),
+        (
+            "critical_creek_p02_hold_0_9",
+            0.01,
+            0.045,
+            &[(
+                "7.8",
+                0.32,
+                "0.0052 ft CRIT_PAR difference at RS 7.6 (within 0.01 ft tol) flips the peak-jump minimum-error side at RS 7.8 across the 0.30 ft WSCHECK threshold (+0.286 vs +0.317 ft)",
+            )],
+        ),
+        ("critical_creek_p02_hold_1_15", 0.005, 0.03, &[]),
+        ("critical_creek_p02_hold_1_3", 0.005, 0.03, &[]),
+        (
+            "critical_creek_p02_hold_1_75",
+            0.012,
+            0.05,
+            &[
+                (
+                    "5.5",
+                    0.15,
+                    "two balanced supercritical roots straddle LOB peak 1781.99 ft (1781.92 and 1782.08 ft); STREAM-1D selects the root closest to Trial 0 (1782.19 ft)",
+                ),
+                (
+                    "5.33333",
+                    0.28,
+                    "downstream propagation of the upper balanced supercritical root selected at RS 5.5",
+                ),
+            ],
+        ),
+        (
+            "critical_creek_p02_hold_2_2",
+            0.005,
+            0.05,
+            &[(
+                "5.5",
+                0.06,
+                "near-critical flat residual slope: both HEC-RAS (1783.408 ft, err 0.0032 ft) and STREAM-1D (1783.467 ft) are within HEC-RAS's 0.01 ft tolerance",
+            )],
+        ),
+        ("critical_creek_p01_coarse", 0.015, 0.045, &[]),
+    ];
+
+    for &(case_name, max_mean, max_section, exemptions) in bounds {
+        let case = fixture
+            .cases
+            .iter()
+            .find(|c| c.name == case_name)
+            .unwrap_or_else(|| panic!("missing case {case_name} in fixture"));
+        let mut payload = fixture
+            .base_payloads
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing geometry {} in fixture", case.geometry))
+            .clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let river_stations = fixture
+            .river_stations
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing river_stations {} in fixture", case.geometry));
+
+        let result = solve_steady(&payload);
+        assert_eq!(result.wsel.len(), case.hecras_wsel.len());
+        assert_eq!(result.critical_wsel.len(), case.hecras_critical_wsel.len());
+
+        let diffs: Vec<f64> = result
+            .wsel
+            .iter()
+            .zip(&case.hecras_wsel)
+            .map(|(got, exp)| (got - exp).abs())
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let max = diffs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{case_name}: mean {mean:.4} ft, max {max:.4} ft over {} sections",
+            diffs.len()
+        );
+        assert!(
+            mean <= max_mean,
+            "{case_name}: mean diff {mean:.4} ft exceeds {max_mean} ft"
+        );
+
+        for (i, (&d, rm)) in diffs.iter().zip(river_stations).enumerate() {
+            if let Some(&(_, exempt_bound, reason)) = exemptions.iter().find(|&&(r, _, _)| r == rm) {
+                assert!(
+                    d <= exempt_bound,
+                    "{case_name} RS {rm} (idx {i}, exempt: {reason}): diff {d:.4} ft exceeds {exempt_bound} ft"
+                );
+            } else {
+                assert!(
+                    d <= max_section,
+                    "{case_name} RS {rm} (idx {i}): diff {d:.4} ft exceeds {max_section} ft"
+                );
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WailupeCase {
+    name: String,
+    geometry: String,
+    flow_rate: f64,
+    flow_rates: Vec<f64>,
+    downstream_wsel: f64,
+    upstream_wsel: f64,
+    friction_slope_method: u8,
+    regime: u8,
+    hecras_wsel: Vec<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct WailupeFixture {
+    base_payloads: std::collections::HashMap<String, SteadyInputs>,
+    river_stations: std::collections::HashMap<String, Vec<String>>,
+    cases: Vec<WailupeCase>,
+}
+
+/// Wailupe River (HEC-RAS mixed-flow examples WAILUPE.g01/p01, WAILUPE.g02/p02, and five
+/// scaled-flow runs 0.5x to 1.5x of WAILUPE.g02/p02 with three bridges and leveed reaches).
+#[test]
+fn hecras_wailupe_mixed() {
+    let json = include_str!("../verification/fixtures/hecras_wailupe.json");
+    let fixture: WailupeFixture = serde_json::from_str(json).expect("fixture");
+    assert_eq!(fixture.cases.len(), 63, "expected 63 Wailupe reach/profile cases");
+
+    // Per-case (name, max_mean_ft, max_non_exempt_ft, exempted_sections).
+    let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
+        ("g01_wailupe_upper_p1", 0.01, 0.03, &[]),
+        ("g01_wailupe_upper_p2", 0.01, 0.03, &[]),
+        ("g01_wailupe_upper_p3", 0.01, 0.02, &[]),
+        ("g01_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
+        ("g01_kului_gorge_headwaters_p2", 0.012, 0.035, &[]),
+        ("g01_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        ("g01_wailupe_lower_p1", 0.01, 0.035, &[]),
+        ("g01_wailupe_lower_p2", 0.01, 0.03, &[]),
+        ("g01_wailupe_lower_p3", 0.01, 0.015, &[]),
+        ("g02_wailupe_upper_p1", 0.01, 0.04, &[]),
+        ("g02_wailupe_upper_p2", 0.01, 0.035, &[]),
+        ("g02_wailupe_upper_p3", 0.01, 0.03, &[]),
+        ("g02_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
+        ("g02_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
+        ("g02_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        (
+            "g02_wailupe_lower_p1",
+            0.022,
+            0.07,
+            &[
+                (".484286", 0.13, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0035 <= 0.01 ft"),
+                (".475714", 0.18, "downstream propagation from .484286"),
+                (".046667", 0.15, "flat subcritical residual slope (alpha=6.9): HEC-RAS stops at err 0.0086 <= 0.01 ft"),
+                (".053333", 0.16, "upstream propagation from .046667"),
+                ("0.06", 0.13, "upstream propagation from .046667"),
+                (".0675", 0.21, "upstream propagation from .046667"),
+                (".075", 0.09, "upstream propagation from .046667"),
+            ],
+        ),
+        (
+            "g02_wailupe_lower_p2",
+            0.04,
+            0.10,
+            &[
+                (".931667", 0.22, "0.10 ft supercritical WSCHECK threshold edge (HEC-RAS err 0.1012 ft)"),
+                (".652", 0.12, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0085 <= 0.01 ft"),
+                (".644", 0.45, "downstream propagation from .652 across low-slope supercritical shelf"),
+                (".636", 0.40, "downstream propagation from .644"),
+                (".492857", 0.19, "flat supercritical residual slope: HEC-RAS stops at err 0.0098 <= 0.01 ft"),
+                (".467143", 0.15, "downstream propagation from .492857"),
+                (".458571", 1.18, "hydraulic jump flip downstream of .467143"),
+            ],
+        ),
+        (
+            "g02_wailupe_lower_p3",
+            0.042,
+            0.11,
+            &[
+                (".475714", 0.95, "0.10 ft supercritical WSCHECK threshold edge at levee crest (HEC-RAS err 0.1026 vs 0.0999 ft)"),
+                (".467143", 0.26, "downstream propagation from .475714"),
+                (".458571", 1.22, "downstream propagation from .475714"),
+                ("0.45", 0.47, "downstream propagation from .475714"),
+                (".441667", 0.28, "downstream propagation from .475714"),
+                ("0.40", 0.68, "two balanced subcritical roots straddle levee crest 20.02 ft (19.65 confined vs 20.24 overtopped)"),
+                (".391429", 0.14, "slice critical-depth difference below 0.40"),
+            ],
+        ),
+        // Scaled-flow WAILUPE.g02/p02 runs (0.5x, 0.75x, 0.9x, 1.2x, 1.5x).
+        ("w0_5_wailupe_upper_p1", 0.008, 0.04, &[]),
+        ("w0_5_wailupe_upper_p2", 0.008, 0.055, &[]),
+        ("w0_5_wailupe_upper_p3", 0.007, 0.035, &[]),
+        ("w0_5_kului_gorge_headwaters_p1", 0.012, 0.04, &[]),
+        ("w0_5_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
+        ("w0_5_kului_gorge_headwaters_p3", 0.010, 0.035, &[]),
+        ("w0_5_wailupe_lower_p1", 0.016, 0.28, &[]),
+        ("w0_5_wailupe_lower_p2", 0.014, 0.17, &[]),
+        ("w0_5_wailupe_lower_p3", 0.018, 0.13, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_upper_p1", 0.008, 0.06, &[]),
+        ("w0_75_wailupe_upper_p2", 0.006, 0.02, &[]),
+        ("w0_75_wailupe_upper_p3", 0.008, 0.04, &[]),
+        ("w0_75_kului_gorge_headwaters_p1", 0.014, 0.055, &[]),
+        ("w0_75_kului_gorge_headwaters_p2", 0.009, 0.035, &[]),
+        ("w0_75_kului_gorge_headwaters_p3", 0.014, 0.04, &[]),
+        ("w0_75_wailupe_lower_p1", 0.019, 0.45, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p2", 0.020, 0.22, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p3", 0.115, 2.80, &[("0.12", 0.025, "pressure+weir at bridge 0.105")]),
+        ("w0_9_wailupe_upper_p1", 0.006, 0.025, &[]),
+        ("w0_9_wailupe_upper_p2", 0.005, 0.02, &[]),
+        ("w0_9_wailupe_upper_p3", 0.008, 0.06, &[]),
+        ("w0_9_kului_gorge_headwaters_p1", 0.010, 0.05, &[]),
+        ("w0_9_kului_gorge_headwaters_p2", 0.011, 0.04, &[]),
+        ("w0_9_kului_gorge_headwaters_p3", 0.011, 0.035, &[]),
+        ("w0_9_wailupe_lower_p1", 0.019, 0.20, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_9_wailupe_lower_p2", 0.022, 0.62, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w0_9_wailupe_lower_p3", 0.225, 4.65, &[("0.12", 0.015, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_upper_p1", 0.007, 0.035, &[]),
+        ("w1_2_wailupe_upper_p2", 0.008, 0.04, &[]),
+        ("w1_2_wailupe_upper_p3", 0.008, 0.035, &[]),
+        ("w1_2_kului_gorge_headwaters_p1", 0.011, 0.04, &[]),
+        ("w1_2_kului_gorge_headwaters_p2", 0.013, 0.04, &[]),
+        ("w1_2_kului_gorge_headwaters_p3", 0.009, 0.03, &[]),
+        ("w1_2_wailupe_lower_p1", 0.033, 0.48, &[("0.12", 0.01, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_lower_p2", 0.102, 2.15, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_lower_p3", 0.010, 0.10, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
+        ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
+        ("w1_5_wailupe_upper_p3", 0.008, 0.05, &[]),
+        ("w1_5_kului_gorge_headwaters_p1", 0.014, 0.045, &[]),
+        ("w1_5_kului_gorge_headwaters_p2", 0.010, 0.035, &[]),
+        ("w1_5_kului_gorge_headwaters_p3", 0.007, 0.035, &[]),
+        ("w1_5_wailupe_lower_p1", 0.360, 3.65, &[]),
+        ("w1_5_wailupe_lower_p2", 0.012, 0.095, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_lower_p3", 0.017, 0.51, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+    ];
+
+    for &(case_name, max_mean, max_section, exemptions) in bounds {
+        let case = fixture
+            .cases
+            .iter()
+            .find(|c| c.name == case_name)
+            .unwrap_or_else(|| panic!("missing case {case_name} in fixture"));
+        let mut payload = fixture
+            .base_payloads
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing geometry {} in fixture", case.geometry))
+            .clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let river_stations = fixture
+            .river_stations
+            .get(&case.geometry)
+            .unwrap_or_else(|| panic!("missing river_stations {} in fixture", case.geometry));
+
+        let result = solve_steady(&payload);
+        assert_eq!(result.wsel.len(), case.hecras_wsel.len());
+
+        let diffs: Vec<f64> = result
+            .wsel
+            .iter()
+            .zip(&case.hecras_wsel)
+            .map(|(got, exp)| (got - exp).abs())
+            .collect();
+        let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let max = diffs.iter().copied().fold(0.0, f64::max);
+        println!(
+            "{case_name}: mean {mean:.4} ft, max {max:.4} ft over {} sections",
+            diffs.len()
+        );
+        assert!(
+            mean <= max_mean,
+            "{case_name}: mean diff {mean:.4} ft exceeds {max_mean} ft"
+        );
+
+        for (i, (&d, rm)) in diffs.iter().zip(river_stations).enumerate() {
+            if let Some(&(_, exempt_bound, reason)) = exemptions.iter().find(|&&(r, _, _)| r == rm) {
+                assert!(
+                    d <= exempt_bound,
+                    "{case_name} RS {rm} (idx {i}, exempt: {reason}): diff {d:.4} ft exceeds {exempt_bound} ft"
+                );
+            } else {
+                assert!(
+                    d <= max_section,
+                    "{case_name} RS {rm} (idx {i}): diff {d:.4} ft exceeds {max_section} ft"
+                );
+            }
+        }
+    }
+}
+
+/// Example 9 Plan 2 (`ex_mix9b`, MIXFLOW.g02/p02.hdf): sluice-gate pressure sets the upstream
+/// level at RS 8 (1284.389 ft) while RS 6 keeps the Energy (`B_D_S_MX`) supercritical exit
+/// (1277.951 ft, below critical depth 1279.09 ft and distinct from Plan 1's Momentum exit
+/// 1277.805 ft).
+#[test]
+fn putah_creek_mixed_flow_pressure_keeps_supercritical_exit() {
+    let json = include_str!("../verification/fixtures/hecras_examples.json");
+    let fixture: Fixture = serde_json::from_str(json).expect("fixture");
+    let p1 = fixture
+        .cases
+        .iter()
+        .find(|c| c.name == "putah_creek_mixed_flow")
+        .expect("putah_creek_mixed_flow");
+    let p2 = fixture
+        .cases
+        .iter()
+        .find(|c| c.name == "putah_creek_mixed_flow_pressure")
+        .expect("putah_creek_mixed_flow_pressure");
+
+    let r1 = solve_steady(&p1.payload);
+    let r2 = solve_steady(&p2.payload);
+
+    assert_eq!(r2.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    // Index 8 is RS 8 (just above bridge 7); index 9 is RS 6 (just below bridge 7).
+    assert!(
+        (r2.wsel[8] - 1284.3889).abs() < 0.01,
+        "RS 8 expected ~1284.3889 ft, got {:.4} ft",
+        r2.wsel[8]
+    );
+    assert!(
+        (r2.wsel[9] - 1277.9509).abs() < 0.01,
+        "RS 6 expected ~1277.9509 ft (Energy B_D_S_MX exit), got {:.4} ft",
+        r2.wsel[9]
+    );
+    assert!(
+        r2.wsel[9] < 1279.0,
+        "RS 6 must remain supercritical below critical depth (~1279.09 ft), got {:.4} ft",
+        r2.wsel[9]
+    );
+    assert!(
+        r2.wsel[9] > r1.wsel[9] + 0.05,
+        "Plan 2 Energy exit ({:.4} ft) must be higher than Plan 1 Momentum exit ({:.4} ft)",
+        r2.wsel[9],
+        r1.wsel[9]
+    );
+}
+
+/// Example 9 Plan 2 flow sweep (`new_p2000`, `new_p2600`, `new_p4200`, `new_p6000`):
+/// across 2000 to 6000 cfs the bridge transitions from Class B low flow (2000) to sluice-gate
+/// pressure (2600) to sluice-gate pressure plus weir (4200 and 6000). At 6000 cfs, tailwater at
+/// RS 6 (1281.28 ft) stays below the 1282.0 ft low chord even though high-flow standard step BD
+/// rises above 1282.0 ft, so sluice-gate pressure plus weir controls (RS 8 = 1286.299 ft,
+/// Q_weir ~ 2140 cfs) and the hydraulic jump stays at RS 10 rather than moving down to RS 9.
+#[test]
+fn putah_creek_pressure_weir_flow_sweep() {
+    let json = include_str!("../verification/fixtures/hecras_examples.json");
+    let fixture: Fixture = serde_json::from_str(json).expect("fixture");
+    let get = |name: &str| {
+        let case = fixture
+            .cases
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing fixture case {name}"));
+        solve_steady(&case.payload)
+    };
+
+    let r2000 = get("putah_creek_mixed_flow_pressure_2000");
+    assert_eq!(r2000.bridge_flow_types, Some(vec!["low_b".to_string()]));
+    assert!((r2000.wsel[8] - 1280.5323).abs() < 0.05);
+    assert!((r2000.wsel[9] - 1276.8289).abs() < 0.05);
+
+    let r2600 = get("putah_creek_mixed_flow_pressure_2600");
+    assert_eq!(r2600.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    assert!((r2600.wsel[8] - 1283.1584).abs() < 0.01);
+    assert!((r2600.wsel[9] - 1277.4685).abs() < 0.01);
+
+    let r4200 = get("putah_creek_mixed_flow_pressure_4200");
+    assert_eq!(r4200.bridge_flow_types, Some(vec!["weir".to_string()]));
+    assert!((r4200.wsel[8] - 1285.4241).abs() < 0.01);
+    assert!((r4200.wsel[9] - 1279.9684).abs() < 0.01);
+    let qw4200 = r4200.bridge_q_weirs.as_ref().expect("q_weirs")[0];
+    assert!(
+        (qw4200 - 626.7).abs() < 15.0,
+        "new_p4200 Q_weir expected ~626.7 cfs, got {qw4200:.1} cfs"
+    );
+
+    let r6000 = get("putah_creek_mixed_flow_pressure_6000");
+    assert_eq!(r6000.bridge_flow_types, Some(vec!["weir".to_string()]));
+    assert!(
+        (r6000.wsel[8] - 1286.2991).abs() < 0.01,
+        "new_p6000 RS 8 expected ~1286.2991 ft, got {:.4} ft",
+        r6000.wsel[8]
+    );
+    assert!(
+        (r6000.wsel[9] - 1281.2786).abs() < 0.01,
+        "new_p6000 RS 6 expected ~1281.2786 ft, got {:.4} ft",
+        r6000.wsel[9]
+    );
+    // Hydraulic jump stays at RS 10 (index 4), not RS 9 (index 6).
+    assert!((r6000.wsel[4] - 1285.8920).abs() < 0.02);
+    assert!((r6000.wsel[5] - 1286.0968).abs() < 0.02);
+    let qw6000 = r6000.bridge_q_weirs.as_ref().expect("q_weirs")[0];
+    assert!(
+        (qw6000 - 2140.3).abs() < 20.0,
+        "new_p6000 Q_weir expected ~2140.3 cfs, got {qw6000:.1} cfs"
+    );
 }
