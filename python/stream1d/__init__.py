@@ -243,6 +243,7 @@ class SteadyInputs:
         bridge_abutment_right_top_profile_elevations: Optional[List[List[float]]] = None,
         bridge_low_flow_methods: Optional[List[int]] = None,
         bridge_high_flow_methods: Optional[List[int]] = None,
+        bridge_pressure_flow_use_energy: Optional[List[bool]] = None,
         bridge_lengths: Optional[List[float]] = None,
         bridge_friction_weighting: Optional[List[int]] = None,
         bridge_approach_friction_lengths: Optional[List[float]] = None,
@@ -375,6 +376,7 @@ class SteadyInputs:
         self.bridge_abutment_right_top_profile_elevations = bridge_abutment_right_top_profile_elevations or []
         self.bridge_low_flow_methods = bridge_low_flow_methods or []
         self.bridge_high_flow_methods = bridge_high_flow_methods or []
+        self.bridge_pressure_flow_use_energy = bridge_pressure_flow_use_energy or []
         self.bridge_lengths = bridge_lengths or []
         self.bridge_friction_weighting = bridge_friction_weighting or []
         self.bridge_approach_friction_lengths = bridge_approach_friction_lengths or []
@@ -493,6 +495,7 @@ class SteadyInputs:
             'bridge_abutment_right_top_profile_elevations': self.bridge_abutment_right_top_profile_elevations,
             'bridge_low_flow_methods': self.bridge_low_flow_methods,
             'bridge_high_flow_methods': self.bridge_high_flow_methods,
+            'bridge_pressure_flow_use_energy': self.bridge_pressure_flow_use_energy,
             'bridge_lengths': self.bridge_lengths,
             'bridge_friction_weighting': self.bridge_friction_weighting,
             'bridge_approach_friction_lengths': self.bridge_approach_friction_lengths,

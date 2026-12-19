@@ -704,3 +704,11 @@ fn putah_creek_pressure_weir_flow_sweep() {
         "new_p6000 Q_weir expected ~2140.3 cfs, got {qw6000:.1} cfs"
     );
 }
+
+/// HEC-RAS Beaver Creek p03 (pressure flow criterion: water surface vs energy) and Napa Creek
+/// (arch bridges in g01 and proposed pier bridge in g02).
+#[test]
+fn hecras_bridge_pressure_criteria_and_napa_arches() {
+    let json = include_str!("../verification/fixtures/hecras_bridge_settings.json");
+    check_project(json, |_| (0.015, 0.03));
+}

@@ -203,6 +203,13 @@ export interface BridgeArrays {
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
   bridge_high_flow_methods?: number[];
   /**
+   * Pressure flow trigger criterion per bridge (HEC-RAS "Use EG for Pressure Criteria"):
+   * `true` (default) compares the controlling low-flow upstream energy grade line against the
+   * maximum upstream low chord; `false` compares the upstream water surface elevation. Weir
+   * overtopping checks always use upstream energy.
+   */
+  bridge_pressure_flow_use_energy?: boolean[];
+  /**
    * Reach length through each bridge for friction (user units) when BU/BD faces coincide (legacy).
    * When explicit BU/BD `CrossSection.station` values differ, friction uses their spacing
    * (summing interior cuts); this field does not override a shorter face spacing.
@@ -728,6 +735,8 @@ export interface BridgeRatingCurveInputs {
   coeff_expansion?: number;
   pressure_coeff_inlet?: number;
   max_weir_submergence?: number;
+  /** Pressure flow trigger criterion: `true` (default) = upstream energy grade line; `false` = upstream water surface elevation. */
+  pressure_flow_use_energy?: boolean;
   skew_deg?: number;
   pier_stations?: number[];
   /** Tapered pier widths per pier (rating curve / standalone solve; no `bridge_` prefix). */

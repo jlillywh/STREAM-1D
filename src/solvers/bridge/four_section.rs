@@ -128,6 +128,9 @@ pub struct FourSectionBridge<'a> {
     pub friction: FrictionSlopeMethod,
     pub low_flow: LowFlowChoice,
     pub high_flow_energy: bool,
+    /// Pressure flow trigger criterion: true = upstream energy grade line (default),
+    /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
+    pub pressure_flow_use_energy: bool,
     /// Include the channel bed weight term in the momentum balance inside the bridge (`Bu <-> Bd`),
     /// matching HEC-RAS's "Add Weight" momentum option (`Bridge Culvert` field 2).
     pub momentum_add_weight: bool,
@@ -164,10 +167,15 @@ pub(crate) struct Props {
     moment: f64,
     pier_area: f64,
     pier_moment: f64,
+    /// Hydrostatic first moment of submerged bridge deck and abutments about the water surface
+    /// (HEC-RAS R1_STAT / R4_STAT in B_MOMENT).
+    deck_moment: f64,
     /// Momentum coefficient of the channel and overbanks together.
     beta: f64,
     /// Mean elevation of the wetted open ground (excluding pier footprints at the bed).
     bed_elevation: f64,
+    /// Total wetted width under the opening (including wetted arch spans, excluding pier footprints).
+    wetted_width: f64,
 }
 
 /// Area, conveyance, first moment of area and momentum coefficient of a section at `wsel` (metric).
@@ -196,8 +204,10 @@ impl Props {
             moment: f(self.moment, other.moment),
             pier_area: f(self.pier_area, other.pier_area),
             pier_moment: f(self.pier_moment, other.pier_moment),
+            deck_moment: f(self.deck_moment, other.deck_moment),
             beta: f(self.beta, other.beta),
             bed_elevation: f(self.bed_elevation, other.bed_elevation),
+            wetted_width: f(self.wetted_width, other.wetted_width),
         }
     }
 
@@ -207,7 +217,8 @@ impl Props {
 
     /// Momentum flux plus hydrostatic force, over the unit weight of water.
     fn specific_force(&self, q: f64) -> f64 {
-        q * q / (G_METRIC * self.area) + self.moment
+        let beta = if self.beta.is_finite() && self.beta >= 1.0 { self.beta } else { 1.0 };
+        beta * q * q / (G_METRIC * self.area) + self.moment
     }
 }
 
@@ -520,12 +531,31 @@ impl FourSectionBridge<'_> {
         }
     }
 
-    fn momentum_step(&self, from: Section, w1: f64, to: Section, q: f64) -> f64 {
+    /// Mean bed elevation at critical depth (`WSEL_c - A_c / T_c`), matching HEC-RAS's
+    /// channel bed slope calculation for the momentum weight term (`W_x`).
+    fn momentum_bed_elevation(&self, section: Section, q: f64) -> f64 {
+        let wc = self.critical(section, q);
+        if let Some(p) = self.props(section, wc) {
+            if p.wetted_width > 1e-9 {
+                return wc - p.area / p.wetted_width;
+            }
+        }
+        self.bed(section)
+    }
+
+    fn momentum_step_weighted(
+        &self,
+        from: Section,
+        w1: f64,
+        to: Section,
+        q: f64,
+        add_weight: bool,
+    ) -> f64 {
         let critical = self.critical(to, q);
         let length = self.length_between(from, to);
         // Bed weight acts inside the bridge (Bd -> Bu) when enabled by "Add Weight".
-        let bed_drop = if self.momentum_add_weight && matches!((from, to), (Section::Bd, Section::Bu)) {
-            self.bed(to) - self.bed(from)
+        let bed_drop = if add_weight && matches!((from, to), (Section::Bd, Section::Bu)) {
+            self.momentum_bed_elevation(to, q) - self.momentum_bed_elevation(from, q)
         } else {
             0.0
         };
@@ -535,10 +565,16 @@ impl FourSectionBridge<'_> {
         let residual = |w2: f64| {
             let p2 = self.force_props(to, w2)?;
             let target = match (from, to) {
-                (Section::Three, _) => p1.specific_force(q) - p2.pier_moment,
+                (Section::Three, _) => p1.specific_force(q) - p2.pier_moment - p2.deck_moment,
                 (_, Section::Two) => {
+                    let deck_m = if w2 < w1 {
+                        self.props(from, w2).map_or(0.0, |p| p.deck_moment)
+                    } else {
+                        p1.deck_moment
+                    };
                     p1.specific_force(q)
                         + p1.pier_moment
+                        + deck_m
                         + 0.5 * self.drag_coeff * p1.pier_area * q * q
                             / (G_METRIC * p2.area * p2.area)
                 }
@@ -566,7 +602,7 @@ impl FourSectionBridge<'_> {
         // Bed weight acts inside the bridge (Bu -> Bd) when enabled by "Add Weight"; HEC-RAS sets
         // WEIGHT = 0 across the short approach and exit transitions (Two -> Bu and Bd -> Three).
         let bed_drop = if self.momentum_add_weight && matches!((from, to), (Section::Bu, Section::Bd)) {
-            self.bed(from) - self.bed(to)
+            self.momentum_bed_elevation(from, q) - self.momentum_bed_elevation(to, q)
         } else {
             0.0
         };
@@ -578,19 +614,20 @@ impl FourSectionBridge<'_> {
             let sf = (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2);
             let friction = 0.5 * (p1.area + p2.area) * sf * length;
             let weight = 0.5 * (p1.area + p2.area) * bed_drop;
-            let pier_net = match (from, to) {
+            let structure_net = match (from, to) {
                 (Section::Two, Section::Bu) => {
-                    // Upstream pier hydrostatic force and drag oppose downstream flow
-                    // (HEC-RAS Ch. 5, Eq. 5-6).
+                    // Upstream pier and deck/abutment hydrostatic forces plus pier drag oppose
+                    // downstream flow (HEC-RAS Ch. 5, Eq. 5-6).
                     p2.pier_moment
+                        + p2.deck_moment
                         + 0.5 * self.drag_coeff * p2.pier_area * q * q
                             / (G_METRIC * p1.area * p1.area)
                 }
-                (Section::Bd, Section::Three) => -p1.pier_moment,
+                (Section::Bd, Section::Three) => -p1.pier_moment - p1.deck_moment,
                 _ => 0.0,
             };
-            // Downstream balance: SF_2 + F_fric - F_weight + F_pier_net = SF_1.
-            Some(p2.specific_force(q) + friction - weight + pier_net - p1.specific_force(q))
+            // Downstream balance: SF_2 + F_fric - F_weight + F_structure_net = SF_1.
+            Some(p2.specific_force(q) + friction - weight + structure_net - p1.specific_force(q))
         };
         // Scan upward from bed toward critical depth so pier drag on Two -> Bu selects the
         // physical supercritical branch (d(residual)/dy < 0) rather than a drag-induced upper
@@ -658,9 +695,25 @@ impl FourSectionBridge<'_> {
     }
 
     fn momentum_profile(&self, tailwater: f64, q: f64) -> (f64, f64, f64) {
-        let bd = self.momentum_step(Section::Three, tailwater, Section::Bd, q);
-        let bu = self.momentum_step(Section::Bd, bd, Section::Bu, q);
-        let two = self.momentum_step(Section::Bu, bu, Section::Two, q);
+        let pass = |add_weight: bool| {
+            let bd = self.momentum_step_weighted(Section::Three, tailwater, Section::Bd, q, add_weight);
+            let bu = self.momentum_step_weighted(Section::Bd, bd, Section::Bu, q, add_weight);
+            let two = self.momentum_step_weighted(Section::Bu, bu, Section::Two, q, add_weight);
+            (bd, bu, two)
+        };
+        let (bd, bu, two) = pass(self.momentum_add_weight);
+        if self.momentum_add_weight {
+            // In HEC-RAS B_D_M, when Add Weight is enabled and the resulting momentum profile
+            // shows an energy drop going upstream on any of the three bridge steps, HEC-RAS
+            // turns off the weight term and re-runs B_MOMENT once.
+            let eg_three = self.energy_grade(Section::Three, tailwater, q);
+            let eg_bd = self.energy_grade(Section::Bd, bd, q);
+            let eg_bu = self.energy_grade(Section::Bu, bu, q);
+            let eg_two = self.energy_grade(Section::Two, two, q);
+            if eg_bd < eg_three - 1e-9 || eg_bu < eg_bd - 1e-9 || eg_two < eg_bu - 1e-9 {
+                return pass(false);
+            }
+        }
         (bd, bu, two)
     }
 
@@ -1157,7 +1210,15 @@ impl FourSectionBridge<'_> {
             q_weir: 0.0,
             downstream_super_wsel: low_super_exit,
         };
-        if low_energy <= deck_low {
+        // HEC-RAS compares the controlling low-flow upstream energy grade line (default) or
+        // upstream water surface elevation (when Use EG for Pressure Criteria is off) against
+        // the maximum upstream low chord. Weir flow checks always use upstream energy.
+        let pressure_criterion = if self.pressure_flow_use_energy {
+            low_energy
+        } else {
+            low
+        };
+        if pressure_criterion <= deck_low {
             if let Some(comb) = self.solve_low_flow_weir(tailwater, q, low_result, low_energy) {
                 return comb;
             }
@@ -1455,21 +1516,24 @@ fn integrate(
 ) -> Props {
     let (x_min, x_max) = (xs.x[0], xs.x[xs.x.len() - 1]);
     let ineffective = xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured());
-    let mut blocked: Vec<BlockedObstruction> =
-        xs.blocked_obstructions.iter().flatten().chain(abutments).cloned().collect();
+    let mut base_blocked: Vec<BlockedObstruction> =
+        xs.blocked_obstructions.iter().flatten().cloned().collect();
     // Water below the top of a permanent ineffective area never flows, so it acts as ground.
     if let Some(i) = ineffective {
         let left = i.left_blocks.iter().map(|b| (b, b.start.unwrap_or(x_min), b.station));
         let right = i.right_blocks.iter().map(|b| (b, b.station, x_max));
         for (b, from, to) in left.chain(right) {
             if b.permanent && wsel >= b.elevation && to > from {
-                blocked.push(BlockedObstruction {
+                base_blocked.push(BlockedObstruction {
                     stations: vec![from, to],
                     elevations: vec![b.elevation; 2],
                 });
             }
         }
     }
+    let mut blocked = base_blocked.clone();
+    blocked.extend(abutments.iter().cloned());
+    let base_blocked = Some(base_blocked.as_slice()).filter(|b| !b.is_empty());
     let blocked = Some(blocked.as_slice()).filter(|b| !b.is_empty());
 
     let mut breaks: Vec<f64> = xs.x.clone();
@@ -1502,6 +1566,10 @@ fn integrate(
     // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
     let mut previous = [None::<(f64, f64)>; 2];
     let mut previous_n15 = 0.0f64;
+    let base_ground_at = |x: f64, inset: f64| {
+        let g = ground_between(xs, x, inset);
+        obstruction_top_at(x + inset, base_blocked).map_or(g, |top| top.max(g))
+    };
     let ground_at = |x: f64, inset: f64| {
         let g = ground_between(xs, x, inset);
         obstruction_top_at(x + inset, blocked).map_or(g, |top| top.max(g))
@@ -1524,6 +1592,8 @@ fn integrate(
 
     for w in breaks.windows(2) {
         let eps = 1e-6 * (w[1] - w[0]);
+        let bga = base_ground_at(w[0], eps);
+        let bgb = base_ground_at(w[1], -eps);
         let ga = ground_at(w[0], eps);
         let gb = ground_at(w[1], -eps);
         let chords = deck.chords_between(w[0], w[1]);
@@ -1535,6 +1605,9 @@ fn integrate(
         }
         // Every line is straight between breaks, so split where any two of them cross.
         let mut lines = vec![(ga, gb), (wsel, wsel)];
+        if bga < ga - 1e-9 || bgb < gb - 1e-9 {
+            lines.push((bga, bgb));
+        }
         if let Some([(la, ha), (lb, hb)]) = chords {
             lines.push((la, lb));
             lines.push((ha, hb));
@@ -1559,8 +1632,30 @@ fn integrate(
             let zone = zone_at(x_mid);
             let n15 = xs.get_manning_n(x_mid).powf(1.5);
             // Bottom and top lines of the water under and over the deck.
+            let base_ground = (bga, bgb);
             let ground = (ga, gb);
             let surface = (wsel, wsel);
+            if !ineff && !opening_only {
+                let moment_between = |bot: (f64, f64), top: (f64, f64)| {
+                    let m = [c[0], tm, c[1]].map(|t| {
+                        let (b, t) = (at(bot, t), at(top, t));
+                        0.5 * ((wsel - b).powi(2) - (wsel - t).powi(2))
+                    });
+                    width * (m[0] + 4.0 * m[1] + m[2]) / 6.0
+                };
+                if at(ground, tm) > at(base_ground, tm) && wsel > at(base_ground, tm) {
+                    let top = if wsel > at(ground, tm) { ground } else { surface };
+                    out.deck_moment += moment_between(base_ground, top);
+                }
+                if let Some([(la, ha), (lb, hb)]) = chords {
+                    let (low, high) = ((la, lb), (ha, hb));
+                    let bot = if at(low, tm) > at(ground, tm) { low } else { ground };
+                    if at(high, tm) > at(bot, tm) && wsel > at(bot, tm) {
+                        let top = if wsel > at(high, tm) { high } else { surface };
+                        out.deck_moment += moment_between(bot, top);
+                    }
+                }
+            }
             let mut spans = [None; 2];
             if let Some([(la, ha), (lb, hb)]) = chords {
                 let (low, high) = ((la, lb), (ha, hb));
@@ -1681,6 +1776,7 @@ fn integrate(
     out.area -= out.pier_area;
     out.moment -= out.pier_moment;
     out.bed_elevation = if bed_width > 1e-9 { bed_sum / bed_width } else { 0.0 };
+    out.wetted_width = bed_width.max(0.0);
 
     // Conveyance and area of the left overbank, channel and right overbank.
     let mut k = [0.0; 3];
@@ -1765,6 +1861,7 @@ mod tests {
             friction: FrictionSlopeMethod::AverageConveyance,
             low_flow,
             high_flow_energy,
+            pressure_flow_use_energy: true,
             momentum_add_weight: true,
             drag_coeff: 2.0,
             yarnell_k: 1.25,
@@ -1919,6 +2016,7 @@ mod tests {
             memory: None,
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: true,
+            pressure_flow_use_energy: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -1985,6 +2083,7 @@ mod tests {
             memory: None,
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
+            pressure_flow_use_energy: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2128,6 +2227,7 @@ mod tests {
             memory: None,
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
+            pressure_flow_use_energy: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2199,6 +2299,7 @@ mod tests {
             memory: None,
             low_flow,
             high_flow_energy: true,
+            pressure_flow_use_energy: true,
             momentum_add_weight: add_weight,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2384,6 +2485,7 @@ mod tests {
             memory: None,
             low_flow,
             high_flow_energy,
+            pressure_flow_use_energy: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2489,6 +2591,7 @@ mod tests {
             memory: None,
             low_flow: LowFlowChoice::Momentum,
             high_flow_energy: true,
+            pressure_flow_use_energy: true,
             momentum_add_weight: add_weight,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2550,6 +2653,7 @@ mod tests {
             memory: None,
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
+            pressure_flow_use_energy: true,
             momentum_add_weight: false,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2618,5 +2722,305 @@ mod tests {
             "orifice+weir Q_weir should match {q_weir_b_expected:.3}, got {:.3}",
             res_b.q_weir
         );
+    }
+
+    #[test]
+    fn arch_bridge_hand_worked_hydraulics_and_momentum() {
+        // Rectangular channel B = 10 m (bed y = 0, walls at x = 0 and x = 10, n = 0.03) with a
+        // symmetric polygonal arch deck on both BU and BD:
+        //   stations = [0, 2, 4, 6, 8, 10]
+        //   low      = [0, 0, 4, 4, 0, 0]  (sloping arch haunches z = 2(x-2) on [2,4] and mirror on [6,8])
+        //   high     = [6, 6, 6, 6, 6, 6]
+        let make_rect = |station: f64, bed: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 10.0, 10.0],
+                y: vec![bed + 12.0, bed, bed, bed + 12.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            let table = xs.generate_lookup_table(160);
+            (xs, table)
+        };
+        let (xs_up, tbl_up) = make_rect(30.0, 0.0);
+        let (xs_dn, tbl_dn) = make_rect(0.0, 0.0);
+        let deck = FaceDeck {
+            stations: vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0],
+            low: vec![0.0, 0.0, 4.0, 4.0, 0.0, 0.0],
+            high: vec![6.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+        };
+
+        // 1. Hand-worked arch section properties at w = 3.0 m (below the 4.0 m crown, touching
+        //    both sloping arch haunches over x in [2, 3.5] and [6.5, 8]):
+        //    - Open area: 2 * (0.5 * 1.5 * 3.0) + 3.0 * 3.0 = 13.5 m^2
+        //    - Wetted perimeter: 2 * (1.5 + 1.5 * sqrt(5)) + 3.0 = 6.0 + 3.0 * sqrt(5) m
+        //    - Open hydrostatic moment: 2 * 4.5 + 13.5 = 22.5 m^3
+        //    - Submerged deck hydrostatic moment (R4_STAT / R1_STAT): 2 * (9.0 + 2.25) = 22.5 m^3
+        //      (Open + Deck moment = 45.0 m^3 = 10 * 0.5 * 3^2, exact full-channel hydrostatic moment.)
+        let p3 = integrate(&xs_dn, &deck, &[], &[], 3.0, false);
+        let expected_p = 6.0 + 3.0 * 5.0_f64.sqrt();
+        let expected_k = (1.0 / 0.03) * 13.5 * (13.5 / expected_p).powf(2.0 / 3.0);
+        assert!((p3.area - 13.5).abs() < 1e-6, "area={}", p3.area);
+        assert!((p3.moment - 22.5).abs() < 1e-6, "moment={}", p3.moment);
+        assert!((p3.deck_moment - 22.5).abs() < 1e-6, "deck_moment={}", p3.deck_moment);
+        assert!((p3.conveyance - expected_k).abs() < 1e-3, "K={} vs {expected_k}", p3.conveyance);
+        assert!((p3.top_width - 3.0).abs() < 1e-6, "top_width={}", p3.top_width);
+        assert!((p3.wetted_width - 6.0).abs() < 1e-6, "wetted_width={}", p3.wetted_width);
+
+        // 2. Hand-worked 4-section momentum balance at Q = 30 m^3/s, tailwater = 3.0 m, L = [5, 20, 5] m.
+        let arch_exact = |w: f64| {
+            // Valid for 0 < w <= 4.0 m on the symmetric arch above.
+            let h = w.min(4.0);
+            let s = 0.5 * h; // horizontal wetted projection of each arch haunch
+            let free_w = 6.0 - 2.0 * s;
+            let a = s * h + free_w * h;
+            let p = 6.0 + 2.0 * s * 5.0_f64.sqrt();
+            let k = (1.0 / 0.03) * a * (a / p).powf(2.0 / 3.0);
+            let m_haunch_deck = s * h * h / 6.0;
+            let m_wall_deck = 2.0 * 0.5 * h * h;
+            let m_deck = 2.0 * (m_wall_deck + m_haunch_deck);
+            let m_open = 10.0 * 0.5 * h * h - m_deck;
+            (a, k, m_open, m_deck)
+        };
+        let rect_exact = |w: f64| {
+            let a = 10.0 * w;
+            let p = 10.0 + 2.0 * w;
+            let k = (1.0 / 0.03) * a * (a / p).powf(2.0 / 3.0);
+            let m = 5.0 * w * w;
+            (a, k, m)
+        };
+        let bisect = |mut lo: f64, mut hi: f64, f: &dyn Fn(f64) -> f64| {
+            let flo = f(lo);
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                if flo * f(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+
+        let q = 30.0;
+        let tw = 3.0;
+        let (a3, k3, m3) = rect_exact(tw);
+        let sf3 = q * q / (G_METRIC * a3) + m3;
+
+        // Three -> Bd (includes +M_deck(w_bd) = R4_STAT):
+        let w_bd_exact = bisect(2.0, 3.8, &|w| {
+            let (a, k, m_open, m_deck) = arch_exact(w);
+            let sf = q * q / (G_METRIC * a) + m_open;
+            let sl = (2.0 * q / (k3 + k)).powi(2);
+            sf + m_deck - 0.5 * (a3 + a) * sl * 5.0 - sf3
+        });
+        let (abd, kbd, mbd, _) = arch_exact(w_bd_exact);
+        let sf_bd = q * q / (G_METRIC * abd) + mbd;
+
+        // Bd -> Bu (horizontal bed, L = 20 m):
+        let w_bu_exact = bisect(2.0, 3.9, &|w| {
+            let (a, k, m_open, _) = arch_exact(w);
+            let sf = q * q / (G_METRIC * a) + m_open;
+            let sl = (2.0 * q / (kbd + k)).powi(2);
+            sf - 0.5 * (abd + a) * sl * 20.0 - sf_bd
+        });
+        let (abu, kbu, mbu, md_bu) = arch_exact(w_bu_exact);
+        let sf_bu = q * q / (G_METRIC * abu) + mbu;
+
+        // Bu -> Two (includes -M_deck(w_bu) = R1_STAT):
+        let w_two_exact = bisect(2.0, 4.0, &|w| {
+            let (a, k, m) = rect_exact(w);
+            let sf = q * q / (G_METRIC * a) + m;
+            let sl = (2.0 * q / (kbu + k)).powi(2);
+            sf - md_bu - 0.5 * (abu + a) * sl * 5.0 - sf_bu
+        });
+
+        let bridge = FourSectionBridge {
+            upstream: ReachSection { table: &tbl_up, xs: &xs_up },
+            downstream: ReachSection { table: &tbl_dn, xs: &xs_dn },
+            deck_up: deck.clone(),
+            deck_down: deck.clone(),
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [5.0, 20.0, 5.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Momentum,
+            high_flow_energy: false,
+            pressure_flow_use_energy: true,
+            momentum_add_weight: true,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            critical_levels: Default::default(),
+        };
+
+        let (bd, bu, two) = bridge.momentum_profile(tw, q);
+        assert!(
+            (bd - w_bd_exact).abs() < 1e-3,
+            "arch BD: expected {w_bd_exact:.4} m, got {bd:.4} m"
+        );
+        assert!(
+            (bu - w_bu_exact).abs() < 1e-3,
+            "arch BU: expected {w_bu_exact:.4} m, got {bu:.4} m"
+        );
+        assert!(
+            (two - w_two_exact).abs() < 1e-3,
+            "arch Two: expected {w_two_exact:.4} m, got {two:.4} m"
+        );
+
+        // 3. Adverse bed step (upstream bed 0.0 m, downstream bed 1.0 m, like Napa 979):
+        //    Pass 1 with weight inflates BU and yields EG_Two < EG_Bu, so B_D_M retries with
+        //    WEIGHT = 0 and matches the weight-off profile, letting Energy control under Highest.
+        let (xs_dn_hi, tbl_dn_hi) = make_rect(0.0, 1.0);
+        let deck_adv = FaceDeck {
+            stations: vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0],
+            low: vec![0.0, 0.0, 6.0, 6.0, 0.0, 0.0],
+            high: vec![8.0, 8.0, 8.0, 8.0, 8.0, 8.0],
+        };
+        let build_adv = |add_weight: bool, low_flow: LowFlowChoice| FourSectionBridge {
+            upstream: ReachSection { table: &tbl_up, xs: &xs_up },
+            downstream: ReachSection { table: &tbl_dn_hi, xs: &xs_dn_hi },
+            deck_up: deck_adv.clone(),
+            deck_down: deck_adv.clone(),
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [2.0, 15.0, 2.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow,
+            high_flow_energy: false,
+            pressure_flow_use_energy: true,
+            momentum_add_weight: add_weight,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            critical_levels: Default::default(),
+        };
+        let p_with = build_adv(true, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
+        let p_without = build_adv(false, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
+        assert!(
+            (p_with.2 - p_without.2).abs() < 1e-6,
+            "adverse-bed arch momentum must retry with weight=0: with={:.4}, without={:.4}",
+            p_with.2,
+            p_without.2
+        );
+        let res_hi = build_adv(true, LowFlowChoice::Highest { momentum: true, yarnell: false })
+            .solve_upstream(4.2, 35.0);
+        let res_en = build_adv(true, LowFlowChoice::Energy).solve_upstream(4.2, 35.0);
+        assert_eq!(res_hi.regime, "low_a");
+        assert!(
+            (res_hi.wsel - res_en.wsel).abs() < 1e-6,
+            "Energy must control after adverse-bed momentum retry drops below downstream energy"
+        );
+    }
+
+    #[test]
+    fn pressure_flow_use_energy_switches_trigger_while_weir_uses_energy() {
+        // Rectangular 10 m channel, low chord = 4.0 m, high chord = 6.0 m.
+        // At Q = 110 m^3/s, tailwater = 3.5 m: low-flow upstream WSEL ~ 3.74 m (< 4.0 m) while
+        // upstream EGL ~ 4.18 m (> 4.0 m).
+        let make_rect = |station: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 10.0, 10.0],
+                y: vec![12.0, 0.0, 0.0, 12.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.025],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            let table = xs.generate_lookup_table(120);
+            (xs, table)
+        };
+        let (xs_up, tbl_up) = make_rect(20.0);
+        let (xs_dn, tbl_dn) = make_rect(0.0);
+        let build = |use_energy: bool, min_weir: Option<f64>| FourSectionBridge {
+            upstream: ReachSection { table: &tbl_up, xs: &xs_up },
+            downstream: ReachSection { table: &tbl_dn, xs: &xs_dn },
+            deck_up: FaceDeck {
+                stations: vec![0.0, 10.0],
+                low: vec![4.0, 4.0],
+                high: vec![6.0, 6.0],
+            },
+            deck_down: FaceDeck {
+                stations: vec![0.0, 10.0],
+                low: vec![4.0, 4.0],
+                high: vec![6.0, 6.0],
+            },
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [2.0, 16.0, 2.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: false,
+            pressure_flow_use_energy: use_energy,
+            momentum_add_weight: false,
+            inlet_coeff: 0.34,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: min_weir,
+            critical_levels: Default::default(),
+        };
+
+        let br_eg = build(true, None);
+        let br_ws = build(false, None);
+        let low_ws = br_eg.energy_answer(3.5, 110.0);
+        let low_eg = br_eg.energy_grade(Section::Two, low_ws, 110.0);
+        assert!(
+            low_ws < 4.0 && low_eg > 4.0,
+            "setup requires low_ws ({low_ws:.3}) < 4.0 < low_eg ({low_eg:.3})"
+        );
+
+        let r_eg = br_eg.solve_upstream(3.5, 110.0);
+        let r_ws = br_ws.solve_upstream(3.5, 110.0);
+        assert_eq!(r_eg.regime, "pressure");
+        assert_eq!(r_ws.regime, "low_a");
+        assert!((r_ws.wsel - low_ws).abs() < 1e-6);
+        assert!(r_eg.wsel > r_ws.wsel + 0.3);
+
+        // Even with pressure_flow_use_energy = false, low-flow + weir combination still triggers
+        // from upstream energy (not water surface) when a lower roadway crest is overtopped by EGL.
+        let (xs_up_r, tbl_up_r) = make_sloping_roadway_xs(40.0, None);
+        let (xs_dn_r, tbl_dn_r) = make_sloping_roadway_xs(0.0, None);
+        let mut br_road = make_bridge(
+            ReachSection { table: &tbl_up_r, xs: &xs_up_r },
+            ReachSection { table: &tbl_dn_r, xs: &xs_dn_r },
+            LowFlowChoice::Energy,
+            false,
+        );
+        br_road.pressure_flow_use_energy = false;
+        let low_r_ws = br_road.energy_answer(4.3, 180.0);
+        let low_r_eg = br_road.energy_grade(Section::Two, low_r_ws, 180.0);
+        assert!(
+            low_r_ws < 4.5 && low_r_eg > 4.5,
+            "sloping roadway setup requires low_ws ({low_r_ws:.3}) < 4.5 < low_eg ({low_r_eg:.3})"
+        );
+        let r_comb = br_road.solve_upstream(4.3, 180.0);
+        assert_eq!(r_comb.regime, "weir");
+        assert!(r_comb.q_weir > 0.0);
     }
 }

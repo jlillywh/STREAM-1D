@@ -361,6 +361,72 @@ def test_compute_bridge_rating_curve_per_side_abutments():
     })
     assert abs(asymmetric['wsel'][0] - symmetric['wsel'][0]) > 0.01
 
+def test_bridge_pressure_flow_use_energy():
+    xs_up = st.CrossSection(20.0, [0.0, 0.0, 10.0, 10.0], [12.0, 0.0, 0.0, 12.0], [0.0], [0.025], 'Metric')
+    xs_dn = st.CrossSection(0.0, [0.0, 0.0, 10.0, 10.0], [12.0, 0.0, 0.0, 12.0], [0.0], [0.025], 'Metric')
+    common = dict(
+        cross_sections=[xs_up, xs_dn],
+        flow_rate=110.0,
+        downstream_wsel=3.5,
+        bridge_stations=[10.0],
+        bridge_low_chords=[4.0],
+        bridge_high_chords=[6.0],
+        bridge_low_flow_methods=[3],
+        bridge_high_flow_methods=[0],
+        bridge_pressure_flow_coeffs_inlet=[0.34],
+        bridge_orifice_coeffs=[0.8],
+        bridge_deck_stations=[[0.0, 10.0]],
+        bridge_deck_low_elevations=[[4.0, 4.0]],
+        bridge_deck_high_elevations=[[6.0, 6.0]],
+    )
+    eg_inputs = st.SteadyInputs(
+        **common,
+        bridge_computation_methods=[1],
+        bridge_upstream_distances=[2.0],
+        bridge_lengths=[16.0],
+        bridge_pressure_flow_use_energy=[True],
+    )
+    ws_inputs = st.SteadyInputs(
+        **common,
+        bridge_computation_methods=[1],
+        bridge_upstream_distances=[2.0],
+        bridge_lengths=[16.0],
+        bridge_pressure_flow_use_energy=[False],
+    )
+    assert eg_inputs.to_dict()['bridge_pressure_flow_use_energy'] == [True]
+    assert ws_inputs.to_dict()['bridge_pressure_flow_use_energy'] == [False]
+    r_eg = st.solve_steady(eg_inputs)
+    r_ws = st.solve_steady(ws_inputs)
+    assert r_eg['bridge_flow_types'] == ['pressure']
+    assert r_ws['bridge_flow_types'] == ['low_a']
+    assert r_eg['wsel'][0] > r_ws['wsel'][0] + 0.3
+
+    # Also works on single-interval bridges (method 0).
+    r0_eg = st.solve_steady(st.SteadyInputs(**common, bridge_pressure_flow_use_energy=[True]))
+    r0_ws = st.solve_steady(st.SteadyInputs(**common, bridge_pressure_flow_use_energy=[False]))
+    assert r0_eg['wsel'][0] > r0_ws['wsel'][0] + 0.3
+
+    curve_base = {
+        'q_values': [110.0],
+        'low_chord': 4.0,
+        'high_chord': 6.0,
+        'z_down': 0.0,
+        'z_up': 0.0,
+        'tw_wsel': 3.5,
+        'units': 'Metric',
+        'low_flow_method': 3,
+        'high_flow_method': 0,
+        'pressure_coeff_inlet': 0.34,
+        'orifice_coeff': 0.8,
+        'channel_width': 10.0,
+        'manning_n': 0.025,
+    }
+    c_eg = st.compute_bridge_rating_curve(curve_base)
+    c_ws = st.compute_bridge_rating_curve({**curve_base, 'pressure_flow_use_energy': False})
+    assert c_eg['flow_regimes'] == ['pressure']
+    assert c_ws['flow_regimes'] == ['low_a']
+    assert c_eg['wsel'][0] > c_ws['wsel'][0] + 0.3
+
 def test_steady_inputs_tapered_inlet_serialization():
     xs = st.CrossSection(100.0, [0.0, 10.0], [1.0, 1.0], [0.0], [0.035], "USCustomary")
     inputs = st.SteadyInputs(

@@ -113,6 +113,7 @@ def read_bridge(g, i):
         elif line.startswith("Bridge Culvert-"):
             f = line[len("Bridge Culvert-"):].split(",")
             b["add_weight"] = bool(number(f[1], 1)) if len(f) > 1 else True
+            b["pressure_use_energy"] = bool(number(f[2], -1)) if len(f) > 2 else True
     return b
 
 
@@ -303,6 +304,7 @@ def bridge_fields(bridges, station):
         "bridge_computation_methods": [1] * len(bridges),
         "bridge_low_flow_methods": [3 if method(v) == 4 else method(v) for v in c],
         "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
+        "bridge_pressure_flow_use_energy": [x.get("pressure_use_energy", True) for _, x in bridges],
         "bridge_momentum_add_weight": [x.get("add_weight", True) for _, x in bridges],
         "bridge_pressure_flow_coeffs_inlet": [v[6] for v in c],
         "bridge_orifice_coeffs": [v[7] for v in c],

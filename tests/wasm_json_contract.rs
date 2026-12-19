@@ -1033,3 +1033,97 @@ fn wasm_pier_footing_nosing_deserialize_and_solve() {
     assert_eq!(curve.wsel.len(), 1);
     assert!(curve.wsel[0] > 2.5);
 }
+
+#[test]
+fn wasm_bridge_pressure_flow_use_energy_contract() {
+    use stream1d::solvers::{
+        compute_bridge_rating_curve, BridgeRatingCurveInputs, BridgeSolveParams,
+    };
+
+    let meta = build_api_metadata();
+    assert!(meta
+        .bridge_fields
+        .inputs
+        .contains(&"bridge_pressure_flow_use_energy".to_string()));
+    assert!(meta
+        .bridge_fields
+        .rating_curve_inputs
+        .contains(&"pressure_flow_use_energy".to_string()));
+
+    let steady_json = |use_energy: Option<bool>| {
+        let extra = match use_energy {
+            Some(v) => format!(r#","bridge_pressure_flow_use_energy": [{v}]"#),
+            None => String::new(),
+        };
+        format!(
+            r#"{{
+                "cross_sections": [
+                    {{"station": 20.0, "x": [0, 0, 10, 10], "y": [12, 0, 0, 12], "n_stations": [0], "n_values": [0.025], "unit_system": "Metric"}},
+                    {{"station": 0.0, "x": [0, 0, 10, 10], "y": [12, 0, 0, 12], "n_stations": [0], "n_values": [0.025], "unit_system": "Metric"}}
+                ],
+                "flow_rate": 110.0,
+                "regime": 0,
+                "downstream_wsel": 3.5,
+                "bridge_stations": [10.0],
+                "bridge_computation_methods": [1],
+                "bridge_low_flow_methods": [3],
+                "bridge_high_flow_methods": [0],
+                "bridge_upstream_distances": [2.0],
+                "bridge_lengths": [16.0],
+                "bridge_pressure_flow_coeffs_inlet": [0.34],
+                "bridge_orifice_coeffs": [0.8],
+                "bridge_deck_stations": [[0, 10]],
+                "bridge_deck_low_elevations": [[4.0, 4.0]],
+                "bridge_deck_high_elevations": [[6.0, 6.0]]
+                {extra}
+            }}"#
+        )
+    };
+
+    let default_inputs: SteadyInputs =
+        serde_json::from_str(&steady_json(None)).expect("default JSON");
+    let eg_inputs: SteadyInputs =
+        serde_json::from_str(&steady_json(Some(true))).expect("energy JSON");
+    let ws_inputs: SteadyInputs =
+        serde_json::from_str(&steady_json(Some(false))).expect("ws JSON");
+
+    let r_def = solve_steady(&default_inputs);
+    let r_eg = solve_steady(&eg_inputs);
+    let r_ws = solve_steady(&ws_inputs);
+
+    assert_eq!(r_def.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    assert_eq!(r_eg.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    assert_eq!(r_ws.bridge_flow_types, Some(vec!["low_a".to_string()]));
+    assert!((r_def.wsel[0] - r_eg.wsel[0]).abs() < 1e-9);
+    assert!(r_eg.wsel[0] > r_ws.wsel[0] + 0.3);
+
+    // Standalone bridge rating curve JSON defaults to energy (true) and accepts false.
+    let rating_json = r#"{
+        "q_values": [110.0],
+        "low_chord": 4.0,
+        "high_chord": 6.0,
+        "z_down": 0.0,
+        "z_up": 0.0,
+        "tw_wsel": 3.5,
+        "units": "Metric",
+        "low_flow_method": 3,
+        "high_flow_method": 0,
+        "pressure_coeff_inlet": 0.34,
+        "orifice_coeff": 0.8,
+        "channel_width": 10.0,
+        "manning_n": 0.025,
+        "pressure_flow_use_energy": false
+    }"#;
+    let rc_ws: BridgeRatingCurveInputs =
+        serde_json::from_str(rating_json).expect("rating curve JSON");
+    assert!(!rc_ws.bridge.pressure_flow_use_energy);
+    assert!(BridgeSolveParams::default().pressure_flow_use_energy);
+    let mut rc_eg = rc_ws.clone();
+    rc_eg.bridge.pressure_flow_use_energy = true;
+
+    let c_ws = compute_bridge_rating_curve(&rc_ws);
+    let c_eg = compute_bridge_rating_curve(&rc_eg);
+    assert_eq!(c_ws.flow_regimes, vec!["low_a"]);
+    assert_eq!(c_eg.flow_regimes, vec!["pressure"]);
+    assert!(c_eg.wsel[0] > c_ws.wsel[0] + 0.3);
+}

@@ -259,6 +259,10 @@ pub struct SteadyInputs {
     /// High-flow method per bridge: 0 = pressure/weir, 1 = energy.
     #[serde(default)]
     pub bridge_high_flow_methods: Option<Vec<i32>>,
+    /// Pressure flow trigger criterion per bridge: true = upstream energy grade line (default),
+    /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
+    #[serde(default)]
+    pub bridge_pressure_flow_use_energy: Option<Vec<bool>>,
     /// Include the channel bed weight term in bridge momentum calculations (`Add Weight` in HEC-RAS;
     /// defaults to true when omitted).
     #[serde(default)]
@@ -2216,6 +2220,7 @@ pub(crate) fn bridge_reach_fields(
         abutment_right_top_profile_elevations: &inputs.bridge_abutment_right_top_profile_elevations,
         low_flow_methods: &inputs.bridge_low_flow_methods,
         high_flow_methods: &inputs.bridge_high_flow_methods,
+        pressure_flow_use_energy: &inputs.bridge_pressure_flow_use_energy,
         lengths: &inputs.bridge_lengths,
         friction_weighting: &inputs.bridge_friction_weighting,
         approach_friction_lengths: &inputs.bridge_approach_friction_lengths,
@@ -2485,6 +2490,7 @@ fn four_section_bridge<'a>(
             _ => LowFlowChoice::Energy,
         },
         high_flow_energy: pick(&inputs.bridge_high_flow_methods, b_idx) == Some(1),
+        pressure_flow_use_energy: pick(&inputs.bridge_pressure_flow_use_energy, b_idx).unwrap_or(true),
         momentum_add_weight: pick(&inputs.bridge_momentum_add_weight, b_idx).unwrap_or(true),
         drag_coeff: positive(&inputs.bridge_pier_drag_coeffs)
             .unwrap_or_else(|| shape.drag_coefficient()),

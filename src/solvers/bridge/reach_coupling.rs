@@ -46,6 +46,7 @@ pub struct BridgeReachFields<'a> {
     pub abutment_right_top_profile_elevations: &'a Option<Vec<Vec<f64>>>,
     pub low_flow_methods: &'a Option<Vec<i32>>,
     pub high_flow_methods: &'a Option<Vec<i32>>,
+    pub pressure_flow_use_energy: &'a Option<Vec<bool>>,
     pub lengths: &'a Option<Vec<f64>>,
     pub friction_weighting: &'a Option<Vec<i32>>,
     pub approach_friction_lengths: &'a Option<Vec<f64>>,
@@ -223,6 +224,12 @@ pub fn coupling_for(fields: &BridgeReachFields<'_>, b_idx: usize) -> BridgeCoupl
             .and_then(|v| v.get(b_idx))
             .copied()
             .unwrap_or(0),
+        pressure_flow_use_energy: fields
+            .pressure_flow_use_energy
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .copied()
+            .unwrap_or(true),
         length: fields
             .lengths
             .as_ref()

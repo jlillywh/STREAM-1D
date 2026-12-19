@@ -185,7 +185,7 @@ If `culvert_chart_numbers` and `culvert_scale_numbers` are omitted, or contain `
 
 ## Bridge high flow
 
-When upstream energy exceeds the **low chord** (`bridge_low_chords` or piecewise `bridge_deck_low_elevations`), the bridge solver leaves low-flow Class A/B/C and evaluates **pressure flow** through the net opening under the deck (piers and abutments subtracted). When energy exceeds the **high chord**, **roadway weir** overtopping is added. Low-flow and high-flow answers are compared; the governing headwater is the higher of the two.
+When upstream energy (or upstream water surface when `bridge_pressure_flow_use_energy` is `false`, default `true`, matching HEC-RAS "Use EG for Pressure Criteria") exceeds the maximum upstream **low chord** (`bridge_low_chords` or piecewise `bridge_deck_low_elevations`), the bridge solver leaves low-flow Class A/B/C and evaluates **pressure flow** through the net opening under the deck (piers and abutments subtracted). When upstream energy exceeds the **high chord**, **roadway weir** overtopping is added (weir checks always use energy). Low-flow and high-flow answers are compared; the governing headwater is the higher of the two.
 
 | Regime | Typical condition | Discharge model |
 |--------|-------------------|-----------------|
