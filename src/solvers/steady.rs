@@ -259,6 +259,10 @@ pub struct SteadyInputs {
     /// High-flow method per bridge: 0 = pressure/weir, 1 = energy.
     #[serde(default)]
     pub bridge_high_flow_methods: Option<Vec<i32>>,
+    /// Include the channel bed weight term in bridge momentum calculations (`Add Weight` in HEC-RAS;
+    /// defaults to true when omitted).
+    #[serde(default)]
+    pub bridge_momentum_add_weight: Option<Vec<bool>>,
     /// Reach length through each bridge for friction (user units). 0 uses interval spacing.
     #[serde(default)]
     pub bridge_lengths: Option<Vec<f64>>,
@@ -992,10 +996,7 @@ fn smooth_minimum_energy_depth(
                         low += third;
                     }
                 }
-                let w = 0.5 * (low + high);
-                if energy(w).is_finite() {
-                    return Some(w - z_min);
-                }
+                return Some(0.5 * (low + high) - z_min);
             }
         }
     }
@@ -2484,6 +2485,7 @@ fn four_section_bridge<'a>(
             _ => LowFlowChoice::Energy,
         },
         high_flow_energy: pick(&inputs.bridge_high_flow_methods, b_idx) == Some(1),
+        momentum_add_weight: pick(&inputs.bridge_momentum_add_weight, b_idx).unwrap_or(true),
         drag_coeff: positive(&inputs.bridge_pier_drag_coeffs)
             .unwrap_or_else(|| shape.drag_coefficient()),
         yarnell_k: positive(&inputs.bridge_yarnell_coeffs)

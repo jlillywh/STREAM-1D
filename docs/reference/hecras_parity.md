@@ -69,7 +69,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
 | Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
 | Example 2, Beaver Creek, 14,000 cfs over the road | 0.02 ft mean, 0.04 ft maximum |
-| Example 9, Putah Creek, mixed flow at a bridge | 0.02 ft mean, 0.05 ft maximum |
+| Example 9, Putah Creek, mixed flow at a bridge (`putah_creek_mixed_flow`, HEC-RAS 7.0.2 `ex_mix9/MIXFLOW.p01.hdf`, all 20 sections, Class B Momentum) | 0.019 ft mean, 0.068 ft maximum |
 | Example 10, stream junction, energy method | within 0.01 ft |
 | Example 10, stream junction, momentum method | within 0.015 ft |
 | Example 10 with the tributary at 0 to 80 degrees, equal flows, and 400 ft lengths, momentum method (9 runs of HEC-RAS 7.0.2) | within 0.03 ft |
@@ -87,7 +87,7 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | HEC mixed flow example (`ex_mixed`, MIXED.g01/p01, 19 sections, 2 profiles) | 0.002 / 0.003 ft mean, 0.005 / 0.008 ft maximum |
 | Channel modification, existing (`ex_chan1`, CHANMOD.g01/p01, 12 sections, mixed flow) | 0.009 ft mean, 0.037 ft maximum |
 | Channel modification, modified (`ex_chan2`, CHANMOD.g02/p02, 12 sections, mixed flow) | 0.001 ft mean, 0.005 ft maximum |
-| Example 9, Putah Creek in HEC-RAS 7.0.2 (`ex_mix9`, MIXFLOW.g01/p01, 20 sections, mixed flow with bridge) | 0.042 ft mean, 0.143 ft maximum vs HEC-RAS 7.0.2 (HEC-RAS 7.0.2 keeps Class B Momentum 1282.10/1277.81 ft even though upstream EG 1283.00 exceeds low chord 1282.00 with High Flow Energy Only; STREAM-1D falls into High Flow Energy 1282.21/1277.95 ft, matching the older printed Applications Guide fixture `putah_creek_mixed_flow` to 0.02 ft mean / 0.05 ft max) |
+| Example 9, Putah Creek in HEC-RAS 7.0.2 (`ex_mix9`, MIXFLOW.g01/p01, 20 sections, mixed flow with bridge) | 0.019 ft mean, 0.068 ft maximum vs HEC-RAS 7.0.2 (both keep Class B Momentum `1282.10/1277.81` ft when `BU`/`BD` remain below the `1282.00` ft low chord under High Flow Energy Only; fixture `putah_creek_mixed_flow` updated to all 20 HEC-RAS 7.0.2 sections, replacing older 2-decimal printed Applications Guide values) |
 
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 
