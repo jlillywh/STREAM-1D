@@ -1,0 +1,58 @@
+# From the simplest channel up: STREAM-1D against HEC-RAS
+
+Made-up models, one new feature per step. A step passes when every section of every profile is within
+0.01 ft of HEC-RAS 7.0.2, at the flows of the model and at other flows tried afterwards, and all earlier steps still
+pass. Stage A has to pass in order. In the later stages a failed step holds up the rest of its own stage only.
+
+## A. Open channel
+- [ ] A01 | Trapezoidal channel, mild slope | Prismatic, 11 sections, one n, equal spacing. Cases: downstream level at normal depth, above it (backwater) and below it (drawdown).
+- [ ] A02 | The engine's own downstream boundary | Same channel; normal depth (friction slope), critical depth and known level computed by the engine instead of taken from the HEC-RAS results.
+- [ ] A03 | Changing slope and spacing | Breaks in slope (all mild), uneven reach lengths, n different from section to section, channel width constant.
+- [ ] A04 | Contraction and expansion | Width narrows and widens; loss coefficients 0.1/0.3, 0.3/0.5 and 0.
+- [ ] A05 | Overbanks | Compound section, n of the overbanks different from the channel, left, channel and right reach lengths different.
+- [ ] A06 | n changing inside the channel and the overbanks | Several n values, including inside the banks with steep side slopes (composite n of HEC-RAS).
+- [ ] A07 | Friction slope methods | Average conveyance, average friction slope, geometric mean, harmonic mean, and the program's own choice, on the A05 channel.
+- [ ] A08 | Ineffective areas | Normal and block form, permanent and not, flow levels below and above the trigger.
+- [ ] A09 | Levees and blocked obstructions | Left and right levee, water below and above them; single and multiple blocks.
+- [ ] A10 | Natural irregular sections | Uneven ground, high spots that divide the flow, sections overtopped at the ends, many points.
+- [ ] A11 | Flow change along the reach | Two flow changes, with the coefficients and overbanks of A05.
+- [ ] A12 | Critical depth | Critical depth itself on rectangular, trapezoidal and compound sections, including two energy minima.
+- [ ] A13 | Supercritical flow | Steep slope, supercritical regime, upstream level given.
+- [ ] A14 | Mixed flow with a hydraulic jump | Mild to steep to mild; mixed regime; jump between sections.
+
+## B. Bridges (subcritical, on the A05 channel, unless the step says otherwise)
+- [ ] B01 | Opening without piers, low flow, energy method | Deck high above the water.
+- [ ] B02 | One pier, energy method | The same bridge with a single pier of constant width.
+- [ ] B03 | One pier, momentum method | With and without added friction and weight; drag coefficients 1.2 and 2.0.
+- [ ] B04 | One pier, Yarnell method | Two pier shape coefficients.
+- [ ] B05 | Highest energy of the methods | Energy, momentum and Yarnell selected together.
+- [ ] B06 | Several piers | Width changing with height, piers in the overbank, different stations up and downstream.
+- [ ] B07 | Sloping abutments | Left and right, with piers.
+- [ ] B08 | Class B and C flow | Narrow opening that goes through critical depth; steep channel.
+- [ ] B09 | Pressure flow | Sluice and full orifice; started from the energy level and from the water surface.
+- [ ] B10 | Pressure and weir flow | Level and sagging road, low and high submergence.
+- [ ] B11 | High flow by the energy method | Deck under water.
+- [ ] B12 | WSPRO | The abutment types, with and without piers.
+- [ ] B13 | Skewed bridge | Deck and pier skew.
+
+## C. Culverts
+- [ ] C01 | One circular pipe, outlet control | Full and partly full.
+- [ ] C02 | One circular pipe, inlet control | Low and high headwater.
+- [ ] C03 | Box culvert | Inlet and outlet control, two entrance types.
+- [ ] C04 | Several barrels and sizes | Flow divided between them.
+- [ ] C05 | Road overtopping | Culvert and weir flow together.
+- [ ] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
+
+## D. Inline and lateral structures
+- [ ] D01 | Inline weir | Broad crested and ogee, free and submerged.
+- [ ] D02 | Inline gates | Sluice and radial, free, partly and fully submerged; one and more openings.
+- [ ] D03 | Lateral weir | Water level and energy as the head; flow leaving the river.
+
+## E. Junctions
+- [ ] E01 | Two streams join, energy method | Equal and unequal flows.
+- [ ] E02 | Two streams join, momentum method | Angles 0, 30 and 60 degrees.
+
+## F. Back to HEC-RAS's own examples
+- [ ] F01 | Bridge examples | Every profile of the bridge sweep over 0.01 ft (Beaver Creek, Bogue Chitto, Napa, Pine Creek).
+- [ ] F02 | Critical Creek and the mixed flow examples | Every profile over 0.01 ft.
+- [ ] F03 | Wailupe | Every profile over 0.01 ft, largest first.
