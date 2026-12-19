@@ -803,18 +803,20 @@ impl FourSectionBridge<'_> {
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
-    fn full_downstream(&self, tailwater: f64, q: f64) -> bool {
-        let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
-        bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4
+    fn full_downstream(&self, tailwater: f64) -> bool {
+        tailwater >= self.low_chord_max(Section::Bd) - 1e-4
     }
 
     /// Flow through the full opening for a given energy at section 2.
-    fn pressure_flow(&self, openings: &[Option<Props>; 2], energy: f64, tailwater: f64, bd: f64, q: f64) -> f64 {
+    fn pressure_flow(&self, openings: &[Option<Props>; 2], energy: f64, tailwater: f64, q: f64) -> f64 {
         let low = self.low_chord_max(Section::Bu);
         let [Some(open), down] = openings else {
             return 0.0;
         };
-        if bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4 {
+        // HEC-RAS sets the SLUICE flag in B_BEG from downstream section 2 tailwater alone
+        // (tailwater >= downstream max low chord uses the full orifice equation; otherwise
+        // sluice gate, even when high-flow standard step BD rises above the low chord).
+        if self.full_downstream(tailwater) {
             let head = (energy - tailwater).max(0.0);
             // Full on both sides: the smaller opening controls.
             let area = down.as_ref().map_or(open.area, |p| p.area.min(open.area));
@@ -944,12 +946,11 @@ impl FourSectionBridge<'_> {
 
     /// Upstream energy at which pressure flow plus weir flow carries `q`.
     pub(crate) fn pressure_weir_energy(&self, tailwater: f64, q: f64, with_weir: bool) -> f64 {
-        let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
         let eg_down = self.energy_grade(Section::Three, tailwater, q);
         let openings = [self.full_opening(Section::Bu), self.full_opening(Section::Bd)];
         let carried = |energy: f64| {
             let weir = if with_weir { self.weir_flow(energy, tailwater, eg_down).0 } else { 0.0 };
-            self.pressure_flow(&openings, energy, tailwater, bd, q) + weir
+            self.pressure_flow(&openings, energy, tailwater, q) + weir
         };
         let (mut low, mut high) = (self.bed(Section::Two), tailwater.max(self.min_weir_elevation()) + 50.0);
         while high - low > 1e-8 {
@@ -1204,7 +1205,7 @@ impl FourSectionBridge<'_> {
         }
         // While the downstream face is open, pressure flow only takes over once it needs more energy
         // than open flow. An opening that is full on both sides has no open flow.
-        let full_down = self.full_downstream(tailwater, q);
+        let full_down = self.full_downstream(tailwater);
         if q_weir <= 0.0 && energy < low_energy && !full_down {
             return low_result;
         }
@@ -1295,10 +1296,9 @@ impl FourSectionBridge<'_> {
         tailwater: f64,
         q: f64,
     ) -> (f64, &'static str, f64, f64) {
-        let bd = self.energy_step(Section::Three, tailwater, Section::Bd, q, true);
         let openings = [self.full_opening(Section::Bu), self.full_opening(Section::Bd)];
-        let q_press = self.pressure_flow(&openings, energy, tailwater, bd, q);
-        let mode = if bd.max(tailwater) >= self.low_chord_max(Section::Bd) - 1e-4 {
+        let q_press = self.pressure_flow(&openings, energy, tailwater, q);
+        let mode = if self.full_downstream(tailwater) {
             "orifice"
         } else {
             "sluice"
@@ -2505,6 +2505,118 @@ mod tests {
         assert!(
             w_with > w_without + 0.3,
             "adverse bed weight should inflate upstream momentum WSEL: with={w_with:.4}, without={w_without:.4}"
+        );
+    }
+
+    #[test]
+    fn pressure_weir_split_uses_tailwater_not_bd_and_matches_hand_worked_balance() {
+        // Rectangular 20 m channel, bed = 0 m, deck low chord = 3.0 m, level crest = 4.0 m.
+        // Opening area A = 20 * 3 = 60 m^2, mean bed = 0 m, Z = 3.0 m, Cw = 1.60, Cd_orifice = 0.80.
+        let make_rect = |station: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 20.0, 20.0],
+                y: vec![12.0, 0.0, 0.0, 12.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                ..Default::default()
+            };
+            let table = xs.generate_lookup_table(160);
+            (xs, table)
+        };
+        let (xs_up, tbl_up) = make_rect(30.0);
+        let (xs_dn, tbl_dn) = make_rect(0.0);
+        let bridge = FourSectionBridge {
+            upstream: ReachSection { table: &tbl_up, xs: &xs_up },
+            downstream: ReachSection { table: &tbl_dn, xs: &xs_dn },
+            deck_up: FaceDeck {
+                stations: vec![0.0, 20.0],
+                low: vec![3.0, 3.0],
+                high: vec![4.0, 4.0],
+            },
+            deck_down: FaceDeck {
+                stations: vec![0.0, 20.0],
+                low: vec![3.0, 3.0],
+                high: vec![4.0, 4.0],
+            },
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [5.0, 20.0, 5.0],
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: false,
+            momentum_add_weight: false,
+            inlet_coeff: 0.0,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.6,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            critical_levels: std::cell::RefCell::new(Vec::new()),
+        };
+
+        // Case A: tailwater 2.8 m < low chord 3.0 m, high Q so standard-step BD rises above 3.0 m.
+        // Target upstream EG = 5.9 m:
+        //   Q_sluice = 0.500 * 60 * sqrt(2 * g * (5.9 - 1.5))
+        //   Q_weir   = 1.60 * 20 * (5.9 - 4.0)^1.5   (free weir, tw = 2.8 < 4.0)
+        //   WSEL_3 solves W + Q_total^2 / (2 * g * (20 * W)^2) = 5.9 (~5.293 m, Y3/Z = 1.76 > 1.70 -> Cd = 0.500).
+        let tw_open = 2.8;
+        let eg_sluice_expected = 5.9;
+        let q_sluice_expected = 0.500 * 60.0 * (2.0 * G_METRIC * (eg_sluice_expected - 1.5)).sqrt();
+        let q_weir_a_expected = 1.6 * 20.0 * (eg_sluice_expected - 4.0_f64).powf(1.5);
+        let q_total_a = q_sluice_expected + q_weir_a_expected;
+
+        // Confirm standard-step BD actually exceeds low chord 3.0 m (reproducing Putah Creek new_p6000).
+        let bd_ss = bridge.energy_step(Section::Three, tw_open, Section::Bd, q_total_a, true);
+        assert!(bd_ss > 3.0, "expected high-flow BD > low chord 3.0 m, got {bd_ss:.4}");
+
+        let res_a = bridge.solve_upstream(tw_open, q_total_a);
+        let eg_a = bridge.energy_grade(Section::Two, res_a.wsel, q_total_a);
+        let (_, mode_a, _, _) = bridge.diagnostic_pressure_flow(eg_a, tw_open, q_total_a);
+        assert_eq!(res_a.regime, "weir");
+        assert_eq!(mode_a, "sluice");
+        assert!(
+            (eg_a - eg_sluice_expected).abs() < 1e-4,
+            "sluice+weir EG should match {eg_sluice_expected:.4} m, got {eg_a:.4} m"
+        );
+        assert!(
+            (res_a.q_weir - q_weir_a_expected).abs() < 0.05,
+            "sluice+weir Q_weir should match {q_weir_a_expected:.3}, got {:.3}",
+            res_a.q_weir
+        );
+        // Verify WSEL satisfies exact energy balance with total discharge Q_total.
+        let hv_a = q_total_a * q_total_a / (2.0 * G_METRIC * (20.0 * res_a.wsel).powi(2));
+        assert!((res_a.wsel + hv_a - eg_sluice_expected).abs() < 1e-4);
+
+        // Case B: tailwater 3.1 m >= low chord 3.0 m (submerged outlet, free weir since 3.1 < 4.0).
+        // Target upstream EG = 5.0 m:
+        //   Q_orifice = 0.80 * 60 * sqrt(2 * g * (5.0 - 3.1))
+        //   Q_weir    = 1.60 * 20 * (5.0 - 4.0)^1.5 = 32.0
+        let tw_sub = 3.1;
+        let eg_orifice_expected = 5.0;
+        let q_orifice_expected = 0.80 * 60.0 * (2.0 * G_METRIC * (eg_orifice_expected - tw_sub)).sqrt();
+        let q_weir_b_expected = 1.6 * 20.0 * (eg_orifice_expected - 4.0_f64).powf(1.5);
+        let q_total_b = q_orifice_expected + q_weir_b_expected;
+
+        let res_b = bridge.solve_upstream(tw_sub, q_total_b);
+        let eg_b = bridge.energy_grade(Section::Two, res_b.wsel, q_total_b);
+        let (_, mode_b, _, _) = bridge.diagnostic_pressure_flow(eg_b, tw_sub, q_total_b);
+        assert_eq!(res_b.regime, "weir");
+        assert_eq!(mode_b, "orifice");
+        assert!(
+            (eg_b - eg_orifice_expected).abs() < 1e-4,
+            "orifice+weir EG should match {eg_orifice_expected:.4} m, got {eg_b:.4} m"
+        );
+        assert!(
+            (res_b.q_weir - q_weir_b_expected).abs() < 0.05,
+            "orifice+weir Q_weir should match {q_weir_b_expected:.3}, got {:.3}",
+            res_b.q_weir
         );
     }
 }

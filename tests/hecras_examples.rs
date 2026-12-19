@@ -643,3 +643,64 @@ fn putah_creek_mixed_flow_pressure_keeps_supercritical_exit() {
         r1.wsel[9]
     );
 }
+
+/// Example 9 Plan 2 flow sweep (`new_p2000`, `new_p2600`, `new_p4200`, `new_p6000`):
+/// across 2000 to 6000 cfs the bridge transitions from Class B low flow (2000) to sluice-gate
+/// pressure (2600) to sluice-gate pressure plus weir (4200 and 6000). At 6000 cfs, tailwater at
+/// RS 6 (1281.28 ft) stays below the 1282.0 ft low chord even though high-flow standard step BD
+/// rises above 1282.0 ft, so sluice-gate pressure plus weir controls (RS 8 = 1286.299 ft,
+/// Q_weir ~ 2140 cfs) and the hydraulic jump stays at RS 10 rather than moving down to RS 9.
+#[test]
+fn putah_creek_pressure_weir_flow_sweep() {
+    let json = include_str!("../verification/fixtures/hecras_examples.json");
+    let fixture: Fixture = serde_json::from_str(json).expect("fixture");
+    let get = |name: &str| {
+        let case = fixture
+            .cases
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing fixture case {name}"));
+        solve_steady(&case.payload)
+    };
+
+    let r2000 = get("putah_creek_mixed_flow_pressure_2000");
+    assert_eq!(r2000.bridge_flow_types, Some(vec!["low_b".to_string()]));
+    assert!((r2000.wsel[8] - 1280.5323).abs() < 0.05);
+    assert!((r2000.wsel[9] - 1276.8289).abs() < 0.05);
+
+    let r2600 = get("putah_creek_mixed_flow_pressure_2600");
+    assert_eq!(r2600.bridge_flow_types, Some(vec!["pressure".to_string()]));
+    assert!((r2600.wsel[8] - 1283.1584).abs() < 0.01);
+    assert!((r2600.wsel[9] - 1277.4685).abs() < 0.01);
+
+    let r4200 = get("putah_creek_mixed_flow_pressure_4200");
+    assert_eq!(r4200.bridge_flow_types, Some(vec!["weir".to_string()]));
+    assert!((r4200.wsel[8] - 1285.4241).abs() < 0.01);
+    assert!((r4200.wsel[9] - 1279.9684).abs() < 0.01);
+    let qw4200 = r4200.bridge_q_weirs.as_ref().expect("q_weirs")[0];
+    assert!(
+        (qw4200 - 626.7).abs() < 15.0,
+        "new_p4200 Q_weir expected ~626.7 cfs, got {qw4200:.1} cfs"
+    );
+
+    let r6000 = get("putah_creek_mixed_flow_pressure_6000");
+    assert_eq!(r6000.bridge_flow_types, Some(vec!["weir".to_string()]));
+    assert!(
+        (r6000.wsel[8] - 1286.2991).abs() < 0.01,
+        "new_p6000 RS 8 expected ~1286.2991 ft, got {:.4} ft",
+        r6000.wsel[8]
+    );
+    assert!(
+        (r6000.wsel[9] - 1281.2786).abs() < 0.01,
+        "new_p6000 RS 6 expected ~1281.2786 ft, got {:.4} ft",
+        r6000.wsel[9]
+    );
+    // Hydraulic jump stays at RS 10 (index 4), not RS 9 (index 6).
+    assert!((r6000.wsel[4] - 1285.8920).abs() < 0.02);
+    assert!((r6000.wsel[5] - 1286.0968).abs() < 0.02);
+    let qw6000 = r6000.bridge_q_weirs.as_ref().expect("q_weirs")[0];
+    assert!(
+        (qw6000 - 2140.3).abs() < 20.0,
+        "new_p6000 Q_weir expected ~2140.3 cfs, got {qw6000:.1} cfs"
+    );
+}
