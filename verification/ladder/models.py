@@ -904,10 +904,133 @@ def build_a02(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a03_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    reach_lengths: Sequence[float],
+    bed_slopes: Sequence[float],
+    manning_ns: Sequence[float],
+    dn_slope: float,
+    *,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build one A03 case: constant-width trapezoid with mild slope breaks, uneven spacing, and varying n."""
+    n_sections = len(manning_ns)
+    if len(reach_lengths) != n_sections - 1 or len(bed_slopes) != n_sections - 1:
+        raise ValueError("reach_lengths and bed_slopes must have length len(manning_ns) - 1")
+
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A03"
+
+    river = "VarChan"
+    reach = "Main"
+    z_down = 100.0
+    bottom_width = 20.0
+    side_slope = 2.0
+    depth = 50.0
+    total_width = bottom_width + 2.0 * side_slope * depth  # 220.0 ft
+
+    dists = [0.0] * n_sections
+    inverts = [0.0] * n_sections
+    inverts[-1] = z_down
+    for k in range(n_sections - 2, -1, -1):
+        dists[k] = dists[k + 1] + reach_lengths[k]
+        inverts[k] = inverts[k + 1] + bed_slopes[k] * reach_lengths[k]
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        rm = f"{int(round(dists[k]))}"
+        z0 = round(inverts[k], 4)
+        dx = reach_lengths[k] if k < n_sections - 1 else 0.0
+        n_val = manning_ns[k]
+        pts = trapezoid_section(
+            z0,
+            bottom_width=bottom_width,
+            side_slope=side_slope,
+            depth=depth,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=(dx, dx, dx),
+                sta_elev=pts,
+                mann=[
+                    (0.0, n_val),
+                    (side_slope * depth, n_val),
+                    (side_slope * depth + bottom_width, n_val),
+                ],
+                banks=(0.0, total_width),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5"]
+    flows = [150.0, 500.0, 1500.0, 3500.0, 7000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a03(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A03: Changing mild slopes, uneven reach lengths, varying n, constant channel width."""
+    return [
+        build_a03_case(
+            "lad_A03_slope_breaks",
+            "A03 Mild Slope Breaks and Uneven Spacing",
+            "A03_SlpBrk",
+            reach_lengths=[600.0, 450.0, 300.0, 150.0, 150.0, 300.0, 500.0, 200.0, 100.0, 150.0, 400.0, 900.0],
+            bed_slopes=[0.0004, 0.0004, 0.0004, 0.0004, 0.0020, 0.0020, 0.0020, 0.0020, 0.00025, 0.00025, 0.00025, 0.00025],
+            manning_ns=[0.035] * 13,
+            dn_slope=0.00025,
+            work_root=work_root,
+        ),
+        build_a03_case(
+            "lad_A03_varying_n",
+            "A03 Section-to-Section Varying n and Uneven Spacing",
+            "A03_VarN",
+            reach_lengths=[1200.0, 750.0, 300.0, 120.0, 80.0, 150.0, 400.0, 900.0, 250.0, 100.0, 600.0],
+            bed_slopes=[0.0008] * 11,
+            manning_ns=[0.030, 0.034, 0.042, 0.055, 0.052, 0.028, 0.026, 0.032, 0.045, 0.050, 0.038, 0.030],
+            dn_slope=0.0008,
+            work_root=work_root,
+        ),
+        build_a03_case(
+            "lad_A03_combined",
+            "A03 Combined Slope Breaks, Uneven Spacing, and Varying n",
+            "A03_Comb",
+            reach_lengths=[1500.0, 800.0, 250.0, 75.0, 50.0, 125.0, 400.0, 1100.0, 600.0, 150.0, 60.0, 180.0, 500.0, 1000.0],
+            bed_slopes=[0.0018, 0.0018, 0.0018, 0.0003, 0.0003, 0.0003, 0.0003, 0.0022, 0.0022, 0.0022, 0.0005, 0.0005, 0.0005, 0.0005],
+            manning_ns=[0.036, 0.032, 0.040, 0.050, 0.055, 0.044, 0.033, 0.028, 0.030, 0.042, 0.052, 0.046, 0.035, 0.029, 0.034],
+            dn_slope=0.0005,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
     "A02": build_a02,
+    "A03": build_a03,
     "A16": build_a16,
 }
 

@@ -507,3 +507,130 @@ fn ladder_a02_downstream_boundaries() {
         run_case("lad_A02_known", p_idx, flow, bc, exp);
     }
 }
+
+/// Step A03: changing mild bed slopes, uneven reach lengths, and section-to-section varying
+/// Manning's n on a constant-width trapezoidal channel (b = 20 ft, 2H:1V, US units).
+/// Cases: mild slope breaks (`lad_A03_slope_breaks`), varying n (`lad_A03_varying_n`), and
+/// combined (`lad_A03_combined`), each solved from the engine's own normal-depth boundary
+/// across five flows (150 to 7000 cfs).
+#[test]
+fn ladder_a03_changing_slope_and_spacing() {
+    let build_sections = |reach_lengths: &[f64], bed_slopes: &[f64], manning_ns: &[f64]| -> Vec<CrossSection> {
+        let n = manning_ns.len();
+        let mut dists = vec![0.0_f64; n];
+        let mut inverts = vec![0.0_f64; n];
+        inverts[n - 1] = 100.0;
+        for k in (0..n - 1).rev() {
+            dists[k] = dists[k + 1] + reach_lengths[k];
+            inverts[k] = inverts[k + 1] + bed_slopes[k] * reach_lengths[k];
+        }
+        (0..n)
+            .map(|k| {
+                let z0 = (inverts[k] * 10000.0).round() / 10000.0;
+                let nv = manning_ns[k];
+                CrossSection {
+                    station: dists[k],
+                    x: vec![0.0, 100.0, 120.0, 220.0],
+                    y: vec![z0 + 50.0, z0, z0, z0 + 50.0],
+                    n_stations: vec![0.0, 100.0, 120.0],
+                    n_values: vec![nv, nv, nv],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![false, false, false, false]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    struct A03Case<'a> {
+        name: &'a str,
+        reach_lengths: &'a [f64],
+        bed_slopes: &'a [f64],
+        manning_ns: &'a [f64],
+        dn_slope: f64,
+        profiles: &'a [(f64, &'a [f64])],
+    }
+
+    let cases: &[A03Case] = &[
+        A03Case {
+            name: "lad_A03_slope_breaks",
+            reach_lengths: &[600.0, 450.0, 300.0, 150.0, 150.0, 300.0, 500.0, 200.0, 100.0, 150.0, 400.0, 900.0],
+            bed_slopes: &[0.0004, 0.0004, 0.0004, 0.0004, 0.0020, 0.0020, 0.0020, 0.0020, 0.00025, 0.00025, 0.00025, 0.00025],
+            manning_ns: &[0.035; 13],
+            dn_slope: 0.00025,
+            profiles: &[
+                (150.0, &[106.3866, 105.9916, 105.6223, 105.2998, 105.0894, 104.8938, 104.6073, 104.3716, 104.3183, 104.2933, 104.2558, 104.1558, 103.9307]),
+                (500.0, &[109.2828, 108.9166, 108.6178, 108.4031, 108.2899, 108.1940, 108.0405, 107.8703, 107.8214, 107.7964, 107.7588, 107.6587, 107.4335]),
+                (1500.0, &[114.2471, 113.9586, 113.7384, 113.5896, 113.5145, 113.4510, 113.3406, 113.1977, 113.1513, 113.1263, 113.0888, 112.9888, 112.7637]),
+                (3500.0, &[120.2021, 119.9580, 119.7747, 119.6524, 119.5912, 119.5395, 119.4460, 119.3155, 119.2706, 119.2456, 119.2080, 119.1080, 118.8827]),
+                (7000.0, &[126.8975, 126.6786, 126.5150, 126.4063, 126.3520, 126.3064, 126.2219, 126.0990, 126.0551, 126.0301, 125.9926, 125.8925, 125.6673]),
+            ],
+        },
+        A03Case {
+            name: "lad_A03_varying_n",
+            reach_lengths: &[1200.0, 750.0, 300.0, 120.0, 80.0, 150.0, 400.0, 900.0, 250.0, 100.0, 600.0],
+            bed_slopes: &[0.0008; 11],
+            manning_ns: &[0.030, 0.034, 0.042, 0.055, 0.052, 0.028, 0.026, 0.032, 0.045, 0.050, 0.038, 0.030],
+            dn_slope: 0.0008,
+            profiles: &[
+                (150.0, &[106.6704, 105.9296, 105.3796, 105.0054, 104.7768, 104.7014, 104.6285, 104.4276, 103.6986, 103.3278, 103.1822, 102.6080]),
+                (500.0, &[109.3717, 108.6393, 108.0457, 107.6344, 107.3980, 107.3236, 107.2512, 107.0420, 106.2278, 105.8091, 105.6529, 105.0641]),
+                (1500.0, &[113.5107, 112.7547, 112.1093, 111.6594, 111.4086, 111.3314, 111.2564, 111.0342, 110.1415, 109.6868, 109.5233, 108.9239]),
+                (3500.0, &[118.2615, 117.4750, 116.7854, 116.3041, 116.0402, 115.9601, 115.8825, 115.6498, 114.7024, 114.2254, 114.0574, 113.4524]),
+                (7000.0, &[123.5118, 122.6960, 121.9693, 121.4623, 121.1873, 121.1045, 121.0248, 120.7841, 119.7962, 119.3035, 119.1324, 118.5234]),
+            ],
+        },
+        A03Case {
+            name: "lad_A03_combined",
+            reach_lengths: &[1500.0, 800.0, 250.0, 75.0, 50.0, 125.0, 400.0, 1100.0, 600.0, 150.0, 60.0, 180.0, 500.0, 1000.0],
+            bed_slopes: &[0.0018, 0.0018, 0.0018, 0.0003, 0.0003, 0.0003, 0.0003, 0.0022, 0.0022, 0.0022, 0.0005, 0.0005, 0.0005, 0.0005],
+            manning_ns: &[0.036, 0.032, 0.040, 0.050, 0.055, 0.044, 0.033, 0.028, 0.030, 0.042, 0.052, 0.046, 0.035, 0.029, 0.034],
+            dn_slope: 0.0005,
+            profiles: &[
+                (150.0, &[111.9043, 109.3314, 108.3179, 107.9719, 107.8157, 107.7085, 107.5171, 106.7040, 104.8225, 104.2154, 104.0642, 103.9996, 103.8662, 103.6313, 103.1926]),
+                (500.0, &[114.0333, 111.6773, 110.6356, 110.1940, 109.9771, 109.8313, 109.5787, 108.7682, 107.5837, 107.1248, 106.9802, 106.9153, 106.7843, 106.5564, 106.1248]),
+                (1500.0, &[117.5767, 115.4299, 114.4200, 113.9603, 113.7357, 113.5929, 113.3631, 112.8035, 112.0260, 111.6411, 111.5008, 111.4359, 111.3065, 111.0824, 110.6542]),
+                (3500.0, &[121.9661, 120.0801, 119.1787, 118.7629, 118.5638, 118.4420, 118.2542, 117.8400, 117.2364, 116.8875, 116.7497, 116.6848, 116.5561, 116.3340, 115.9077]),
+                (7000.0, &[127.1542, 125.5205, 124.7266, 124.3557, 124.1797, 124.0743, 123.9149, 123.5767, 123.0658, 122.7390, 122.6033, 122.5384, 122.4104, 122.1899, 121.7655]),
+            ],
+        },
+    ];
+
+    for case in cases {
+        let sections = build_sections(case.reach_lengths, case.bed_slopes, case.manning_ns);
+        let mut lengths = case.reach_lengths.to_vec();
+        lengths.push(0.0);
+        for (p_idx, &(flow, expected)) in case.profiles.iter().enumerate() {
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = sections.clone();
+            inputs.flow_rate = flow;
+            inputs.flow_rates = Some(vec![flow; sections.len()]);
+            inputs.regime = 0;
+            inputs.downstream_bc_type = Some(2);
+            inputs.downstream_bc_slope = Some(case.dn_slope);
+            inputs.reach_lengths_left = Some(lengths.clone());
+            inputs.reach_lengths_right = Some(lengths.clone());
+            inputs.friction_slope_method = Some(0);
+            inputs.std_step_tol = Some(0.0001);
+            inputs.critical_tol = Some(0.0001);
+            inputs.max_std_step_trials = Some(40);
+            inputs.calc_critical_always = Some(true);
+            let result = solve_steady(&inputs);
+            assert_eq!(result.wsel.len(), expected.len(), "{} P{}", case.name, p_idx + 1);
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft > 0.01 ft)",
+                    case.name,
+                    p_idx + 1
+                );
+            }
+            println!("{} P{} (Q={flow}): max diff {max_diff:.5} ft", case.name, p_idx + 1);
+        }
+    }
+}
