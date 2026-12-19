@@ -378,7 +378,13 @@ pub(crate) fn obstructed_hydraulics(
         geom,
     );
 
-    let full_moment = table.calculate_area_moment(wsel);
+    let full_moment = crate::geometry::area_moment_at_elevation(
+        table,
+        section_xs(geom, is_upstream),
+        wsel,
+        ineffective,
+        None,
+    );
     let area_moment = if a_base > 1e-5 {
         full_moment * (a_eff / a_base)
     } else {

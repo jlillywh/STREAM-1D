@@ -94,3 +94,112 @@ fn ladder_a01_trapezoidal_mild_slope() {
         }
     }
 }
+
+/// Step A00: exact steady section properties on coarse-vertex high-end channels (100 ft walls):
+/// (1) 4-point trapezoidal channel (`lad_A00_trapezoid`, 10 to 50,000 cfs), and
+/// (2) 8-point compound channel (`lad_A00_compound`, 10 to 50,000 cfs, n = 0.070/0.035/0.060).
+#[test]
+fn ladder_a00_exact_section_properties() {
+    let lengths: Vec<f64> = (0..11).map(|k| if k < 10 { 500.0 } else { 0.0 }).collect();
+
+    let trap_sections: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let station = (10 - k) as f64 * 500.0;
+            let z0 = 100.0 + 0.0008 * station;
+            CrossSection {
+                station,
+                x: vec![0.0, 200.0, 220.0, 420.0],
+                y: vec![z0 + 100.0, z0, z0, z0 + 100.0],
+                n_stations: vec![0.0, 200.0, 220.0],
+                n_values: vec![0.035, 0.035, 0.035],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false, false, false, false]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let comp_sections: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let station = (10 - k) as f64 * 500.0;
+            let z0 = 100.0 + 0.0006 * station;
+            CrossSection {
+                station,
+                x: vec![0.0, 20.0, 120.0, 130.0, 150.0, 160.0, 260.0, 280.0],
+                y: vec![
+                    z0 + 100.0,
+                    z0 + 6.0,
+                    z0 + 5.0,
+                    z0,
+                    z0,
+                    z0 + 5.0,
+                    z0 + 6.0,
+                    z0 + 100.0,
+                ],
+                n_stations: vec![0.0, 120.0, 160.0],
+                n_values: vec![0.070, 0.035, 0.060],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let cases: &[(&str, &[CrossSection], &[(f64, [f64; 11])])] = &[
+        (
+            "lad_A00_trapezoid",
+            &trap_sections,
+            &[
+                (10.0, [104.5866, 104.1866, 103.7866, 103.3866, 102.9867, 102.5866, 102.1867, 101.7867, 101.3851, 101.0098, 100.4465]),
+                (50.0, [105.5153, 105.1153, 104.7152, 104.3152, 103.9149, 103.5143, 103.1126, 102.7076, 102.2929, 101.8457, 101.1589]),
+                (250.0, [107.7737, 107.3698, 106.9638, 106.5547, 106.1406, 105.7187, 105.2839, 104.8277, 104.3326, 103.7565, 102.9296]),
+                (1500.0, [113.4451, 113.0038, 112.5527, 112.0891, 111.6093, 111.1079, 110.5770, 110.0041, 109.3674, 108.6239, 107.6618]),
+                (10000.0, [126.0630, 125.5295, 124.9776, 124.4038, 123.8032, 123.1697, 122.4945, 121.7649, 120.9613, 120.0510, 118.9715]),
+                (50000.0, [146.4752, 145.8271, 145.1550, 144.4550, 143.7225, 142.9513, 142.1334, 141.2580, 140.3096, 139.2655, 138.0889]),
+            ],
+        ),
+        (
+            "lad_A00_compound",
+            &comp_sections,
+            &[
+                (10.0, [103.6390, 103.3390, 103.0390, 102.7390, 102.4390, 102.1390, 101.8390, 101.5390, 101.2392, 100.9411, 100.4864]),
+                (150.0, [106.0743, 105.7697, 105.4629, 105.1529, 104.8383, 104.5164, 104.1833, 103.8320, 103.4490, 103.0029, 102.3812]),
+                (450.0, [108.4509, 108.1371, 107.8184, 107.4929, 107.1578, 106.8090, 106.4405, 106.0421, 105.5957, 105.0709, 104.3887]),
+                (1000.0, [110.0690, 109.7614, 109.4509, 109.1361, 108.8151, 108.4849, 108.1409, 107.7747, 107.3706, 106.8904, 106.1836]),
+                (8000.0, [117.5102, 117.1274, 116.7327, 116.3236, 115.8969, 115.4484, 114.9721, 114.4592, 113.8960, 113.2589, 112.5009]),
+                (50000.0, [136.3233, 135.7893, 135.2392, 134.6710, 134.0827, 133.4713, 132.8336, 132.1656, 131.4618, 130.7155, 129.9178]),
+            ],
+        ),
+    ];
+
+    for &(case_name, sections, profiles) in cases {
+        for (p_idx, &(flow, expected)) in profiles.iter().enumerate() {
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = sections.to_vec();
+            inputs.flow_rate = flow;
+            inputs.flow_rates = Some(vec![flow; 11]);
+            inputs.regime = 0;
+            inputs.downstream_wsel = Some(expected[10]);
+            inputs.reach_lengths_left = Some(lengths.clone());
+            inputs.reach_lengths_right = Some(lengths.clone());
+            inputs.friction_slope_method = Some(0);
+            let result = solve_steady(&inputs);
+            assert_eq!(result.wsel.len(), expected.len(), "{case_name} P{}", p_idx + 1);
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{case_name} P{} (Q={flow}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft > 0.01 ft)",
+                    p_idx + 1
+                );
+            }
+            println!("{case_name} P{} (Q={flow}): max diff {max_diff:.5} ft", p_idx + 1);
+        }
+    }
+}

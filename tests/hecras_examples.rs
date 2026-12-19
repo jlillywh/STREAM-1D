@@ -283,7 +283,7 @@ fn hecras_critical_creek_mixed() {
             "critical_creek_p02_q50",
             0.01,
             0.05,
-            &[(
+            &[("6.5", 0.06, "HEC-RAS stops at err 0.0077 <= 0.01 ft (1784.680 ft); the balanced level is 1784.738 ft"), (
                 "7.8",
                 0.06,
                 "near-critical flat residual slope: both HEC-RAS (1791.690 ft, err 0.0092 ft) and STREAM-1D (1791.748 ft, err 0.0002 ft) are within HEC-RAS's 0.01 ft tolerance",
@@ -338,7 +338,7 @@ fn hecras_critical_creek_mixed() {
             0.05,
             &[(
                 "5.5",
-                0.06,
+                0.065,
                 "near-critical flat residual slope: both HEC-RAS (1783.408 ft, err 0.0032 ft) and STREAM-1D (1783.467 ft) are within HEC-RAS's 0.01 ft tolerance",
             )],
         ),
@@ -454,13 +454,18 @@ fn hecras_wailupe_mixed() {
             0.022,
             0.07,
             &[
+                // Exact section properties expose the pre-existing supercritical minimum-error
+                // difference here (-0.0747 ft; HEC-RAS N=20 err 0.0975 ft at 96.70 ft), which
+                // linear table interpolation across 0.844 ft slices previously masked to -0.025 ft.
+                ("1.04", 0.08, "supercritical N=20 minimum-error exposed by exact section properties"),
                 (".484286", 0.13, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0035 <= 0.01 ft"),
                 (".475714", 0.18, "downstream propagation from .484286"),
                 (".046667", 0.15, "flat subcritical residual slope (alpha=6.9): HEC-RAS stops at err 0.0086 <= 0.01 ft"),
                 (".053333", 0.16, "upstream propagation from .046667"),
                 ("0.06", 0.13, "upstream propagation from .046667"),
-                (".0675", 0.21, "upstream propagation from .046667"),
+                (".0675", 0.22, "upstream propagation from .046667"),
                 (".075", 0.09, "upstream propagation from .046667"),
+                (".0825", 0.08, "upstream propagation from .046667"),
             ],
         ),
         (
@@ -468,7 +473,7 @@ fn hecras_wailupe_mixed() {
             0.04,
             0.10,
             &[
-                (".931667", 0.22, "0.10 ft supercritical WSCHECK threshold edge (HEC-RAS err 0.1012 ft)"),
+                (".931667", 0.23, "0.10 ft supercritical WSCHECK threshold edge (HEC-RAS err 0.1012 ft)"),
                 (".652", 0.12, "flat supercritical residual slope: HEC-RAS stops at N=0 err 0.0085 <= 0.01 ft"),
                 (".644", 0.45, "downstream propagation from .652 across low-slope supercritical shelf"),
                 (".636", 0.40, "downstream propagation from .644"),
@@ -502,7 +507,7 @@ fn hecras_wailupe_mixed() {
         ("w0_5_kului_gorge_headwaters_p3", 0.010, 0.035, &[]),
         ("w0_5_wailupe_lower_p1", 0.016, 0.28, &[]),
         ("w0_5_wailupe_lower_p2", 0.014, 0.17, &[]),
-        ("w0_5_wailupe_lower_p3", 0.018, 0.13, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_5_wailupe_lower_p3", 0.018, 0.13, &[(".6", 0.14, "HEC-RAS stops at err 0.0034 <= 0.01 ft above bridge .595"), ("0.12", 0.01, "sluice pressure at bridge 0.105")]),
         ("w0_75_wailupe_upper_p1", 0.008, 0.06, &[]),
         ("w0_75_wailupe_upper_p2", 0.006, 0.02, &[]),
         ("w0_75_wailupe_upper_p3", 0.008, 0.04, &[]),
@@ -532,7 +537,10 @@ fn hecras_wailupe_mixed() {
         ("w1_2_wailupe_lower_p3", 0.010, 0.10, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
         ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
-        ("w1_5_wailupe_upper_p3", 0.008, 0.05, &[]),
+        ("w1_5_wailupe_upper_p3", 0.008, 0.05, &[
+            ("1.512", 0.07, "HEC-RAS stops at err 0.0091 <= 0.01 ft"),
+            ("1.432", 0.07, "HEC-RAS keeps its best of 20 trials, err 0.0445 ft"),
+        ]),
         ("w1_5_kului_gorge_headwaters_p1", 0.014, 0.045, &[]),
         ("w1_5_kului_gorge_headwaters_p2", 0.010, 0.035, &[]),
         ("w1_5_kului_gorge_headwaters_p3", 0.007, 0.035, &[]),

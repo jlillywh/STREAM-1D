@@ -896,11 +896,16 @@ fn parabolic_critical_depth(
 /// Depth of minimum specific energy `y + αQ²/(2gA²)`, or `None` when it is not inside the table.
 ///
 /// Overbanks make α change with depth and can give several local minima; this scans the table
-/// for the global minimum energy (used as fallback when `CRIT_PAR` fails to converge, or when
-/// `critical_depth_method == 1`).
-fn minimum_energy_depth(table: &GeometryTable, q: f64) -> Option<f64> {
+/// elevations for the global minimum energy (used as fallback when `CRIT_PAR` fails to converge,
+/// or when `critical_depth_method == 1`), evaluating exact section properties when `xs_metric` is
+/// available.
+fn minimum_energy_depth(
+    table: &GeometryTable,
+    xs_metric: Option<&CrossSection>,
+    q: f64,
+) -> Option<f64> {
     let energy = |elev: f64| {
-        let row = table.interpolate(elev);
+        let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
         let area = flow_area_for_row(&row);
         if area < 1e-6 {
             return f64::INFINITY;
@@ -939,18 +944,7 @@ fn smooth_minimum_energy_depth(
     q: f64,
 ) -> Option<f64> {
     let energy = |elev: f64| {
-        let row = if let Some(xs) = xs_metric {
-            xs.compute_properties_at_elevation_with_modifiers(
-                elev,
-                xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()),
-                xs.blocked_obstructions.as_deref(),
-                xs.guide_banks.as_ref().filter(|g| g.is_configured()),
-                table.levee_left,
-                table.levee_right,
-            )
-        } else {
-            table.interpolate(elev)
-        };
+        let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
         let area = flow_area_for_row(&row);
         if area < 1e-6 {
             return f64::INFINITY;
@@ -959,7 +953,7 @@ fn smooth_minimum_energy_depth(
     };
     let rows: Vec<&GeometryRow> = table.rows.iter().chain(&table.above).collect();
     if rows.len() < 3 {
-        return minimum_energy_depth(table, q);
+        return minimum_energy_depth(table, xs_metric, q);
     }
     let z_min = rows[0].elevation;
     let z_survey_max = table
@@ -1050,17 +1044,7 @@ fn smooth_minimum_energy_depth(
             }
         }
     }
-    minimum_energy_depth(table, q)
-}
-
-/// `table` with the ineffective areas, obstructions and guide banks of `xs` applied to every row.
-fn effective_table(table: &GeometryTable, xs: &CrossSection) -> GeometryTable {
-    let row = |r: &GeometryRow| geometry_row_at_elevation(table, Some(xs), r.elevation, None, None);
-    GeometryTable {
-        rows: table.rows.iter().map(row).collect(),
-        above: table.above.iter().map(row).collect(),
-        ..table.clone()
-    }
+    minimum_energy_depth(table, xs_metric, q)
 }
 
 /// Solves critical depth (yc) relative to bottom elevation with optional exact cross-section
@@ -1127,18 +1111,7 @@ fn solve_critical_depth_with_options(
                 }
             };
             let energy = |elev: f64| {
-                let row = if let Some(xs) = xs_metric {
-                    xs.compute_properties_at_elevation_with_modifiers(
-                        elev,
-                        xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured()),
-                        xs.blocked_obstructions.as_deref(),
-                        xs.guide_banks.as_ref().filter(|g| g.is_configured()),
-                        table.levee_left,
-                        table.levee_right,
-                    )
-                } else {
-                    table.interpolate(elev)
-                };
+                let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
                 let area = flow_area_for_row(&row);
                 if area < 1e-6 {
                     return f64::INFINITY;
@@ -1155,14 +1128,10 @@ fn solve_critical_depth_with_options(
             next_carry = Some(start_depth);
         }
 
-        let effective = xs_metric
-            .filter(|_| needs_dynamic)
-            .map(|xs| effective_table(table, xs));
-        let fallback_table = effective.as_ref().unwrap_or(table);
         let fallback_depth = if force_secant {
-            smooth_minimum_energy_depth(fallback_table, xs_metric, q)
+            smooth_minimum_energy_depth(table, xs_metric, q)
         } else {
-            minimum_energy_depth(fallback_table, q)
+            minimum_energy_depth(table, xs_metric, q)
         };
         if let Some(depth) = fallback_depth {
             if force_secant {
@@ -1184,7 +1153,7 @@ fn solve_critical_depth_with_options(
     for _ in 0..60 {
         let mid = 0.5 * (low + high);
         let elev = y_min + mid;
-        let row = table.interpolate(elev);
+        let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
 
         if row.area < 1e-6 {
             low = mid;
@@ -1232,9 +1201,14 @@ pub fn solve_critical_depth(xs: &CrossSection, table: &GeometryTable, q: f64) ->
     .0
 }
 
-/// Solves normal depth (yn) for a given cross section lookup table using bisection search.
+/// Solves normal depth (yn) using exact section properties when `xs_metric` is provided.
 /// Returns absolute WSEL in metric.
-pub fn solve_normal_depth_table(table: &GeometryTable, q: f64, slope: f64) -> f64 {
+fn solve_normal_depth(
+    xs_metric: Option<&CrossSection>,
+    table: &GeometryTable,
+    q: f64,
+    slope: f64,
+) -> f64 {
     if table.rows.is_empty() {
         return 0.0;
     }
@@ -1255,7 +1229,7 @@ pub fn solve_normal_depth_table(table: &GeometryTable, q: f64, slope: f64) -> f6
 
     for _ in 0..60 {
         let mid = 0.5 * (low + high);
-        let row = table.interpolate(mid);
+        let row = geometry_row_at_elevation(table, xs_metric, mid, None, None);
         if row.conveyance < target_k {
             low = mid;
         } else {
@@ -1264,6 +1238,12 @@ pub fn solve_normal_depth_table(table: &GeometryTable, q: f64, slope: f64) -> f6
         best_y = mid;
     }
     best_y
+}
+
+/// Solves normal depth (yn) for a given cross section lookup table using bisection search.
+/// Returns absolute WSEL in metric.
+pub fn solve_normal_depth_table(table: &GeometryTable, q: f64, slope: f64) -> f64 {
+    solve_normal_depth(None, table, q, slope)
 }
 
 /// Interpolates stage-discharge coordinates to find boundary WSEL at flow rate Q (in user units).
@@ -1342,16 +1322,15 @@ fn step_alpha(row: &GeometryRow, use_channel: bool) -> f64 {
     if use_channel && row.channel_area > 1e-6 { 1.0 } else { row.alpha }
 }
 
-/// Section next to a culvert, with `channel_area` set to the area that gives its velocity head as
-/// `(Q / area)^2 / 2g`. A section with its own ineffective areas uses its active area and its
-/// velocity distribution; any other section uses the channel alone.
+/// Section next to a culvert or inline weir, with `channel_area` set to the area that gives its
+/// velocity head as `(Q / area)^2 / 2g`. A section with its own ineffective areas uses its active
+/// area and its velocity distribution; any other section uses the channel alone.
 pub(crate) fn culvert_face_row(table: &GeometryTable, xs: Option<&CrossSection>, elev: f64) -> GeometryRow {
     let areas = xs.and_then(|xs| xs.ineffective_flow_areas.as_ref());
-    if !areas.is_some_and(|a| a.is_configured()) {
-        return table.interpolate(elev);
-    }
     let mut row = interpolate_step_row(table, xs, None, elev);
-    row.channel_area = flow_area_for_row(&row) / row.alpha.max(1.0).sqrt();
+    if areas.is_some_and(|a| a.is_configured()) {
+        row.channel_area = flow_area_for_row(&row) / row.alpha.max(1.0).sqrt();
+    }
     row
 }
 
@@ -1747,7 +1726,15 @@ fn solve_step_varying_flow_outcome(
                     return None;
                 }
             }
-            None => return None,
+            None => {
+                // Sharp V-bed sections can have exact area < 1e-6 m^2 at z2_min + 1e-5 m;
+                // step upward geometrically until wet area is valid.
+                let depth = (low - z2_min).max(1e-5);
+                low = z2_min + depth * 10.0;
+                if low >= high {
+                    return None;
+                }
+            }
         }
     };
     let mut res_high = loop {
@@ -2210,8 +2197,9 @@ fn solve_step_varying_flow_outcome(
         let Some((z_lo, z_hi)) = table_jump_at(y) else {
             return false;
         };
+        let (p_lo, p_hi) = (z_lo.min(y - JUMP_PROBE), z_hi.max(y + JUMP_PROBE));
         matches!(
-            (target_residual(z_lo), target_residual(z_hi)),
+            (target_residual(p_lo), target_residual(p_hi)),
             (Some(a), Some(b))
                 if a * b < 0.0
                     && a.abs() >= 1e-4
@@ -2272,36 +2260,14 @@ fn solve_step_varying_flow_outcome(
         }
 
         // No balanced root exists on either side of the discontinuity: evaluate the two physical
-        // sides (never the blended jump interior) using exact cross-section geometry when
-        // available so table-slice curvature near ridges does not flip which side has smaller
-        // residual, and apply HEC-RAS's WSCHECK rule.
-        let exact_row = |table: &GeometryTable,
-                         xs: Option<&CrossSection>,
-                         ineff: Option<&IneffectiveFlowAreas>,
-                         elev: f64|
-         -> GeometryRow {
-            match xs {
-                Some(xs) if !section_needs_dynamic_geometry(xs, ineff) => xs
-                    .compute_properties_at_elevation_with_modifiers(
-                        elev,
-                        None,
-                        xs.blocked_obstructions.as_deref(),
-                        xs.guide_banks.as_ref().filter(|g| g.is_configured()),
-                        table.levee_left,
-                        table.levee_right,
-                    ),
-                _ => interpolate_step_row(table, xs, ineff, elev),
-            }
+        // sides (never a blended jump interior) and apply HEC-RAS's WSCHECK rule.
+        let (y_lo, y_hi) = match table_jump_at(best_y) {
+            Some((z_lo, z_hi)) => (z_lo.min(best_y - JUMP_PROBE), z_hi.max(best_y + JUMP_PROBE)),
+            None => (best_y - JUMP_PROBE, best_y + JUMP_PROBE),
         };
-        let row1_exact = exact_row(table1, xs1, ineffective1, y1);
-        let exact_residual = |y2: f64| -> Option<f64> {
-            step_residual(&row1_exact, y2, &exact_row(table2, xs2, ineffective2, y2))
-        };
-        let (y_lo, y_hi) = table_jump_at(best_y)
-            .unwrap_or((best_y - JUMP_PROBE, best_y + JUMP_PROBE));
         let y_lo = y_lo.max(z2_min + 1e-5);
         let y_hi = if is_subcritical { y_hi } else { y_hi.min(ws_crit) };
-        let best_side = [(y_lo, exact_residual(y_lo)), (y_hi, exact_residual(y_hi))]
+        let best_side = [(y_lo, target_residual(y_lo)), (y_hi, target_residual(y_hi))]
             .into_iter()
             .filter_map(|(y, r)| Some((y, r?)))
             .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
@@ -2309,7 +2275,7 @@ fn solve_step_varying_flow_outcome(
             return Some(minimum_error_fallback(
                 y_trial,
                 r_trial,
-                exact_residual(y_trial - r_trial),
+                target_residual(y_trial - r_trial),
             ));
         }
         return Some(StepOutcome {
@@ -2897,7 +2863,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         let t = k as f64 / num_spaces as f64;
                         let s_interp = xs_list[i].station - k as f64 * ds;
 
-                        let (t_interp, z_interp, xs_opt) = crate::geometry::densify_interior_node(
+                        let (t_interp, z_interp, mut xs_opt) = crate::geometry::densify_interior_node(
                             &xs_list[i],
                             &xs_list[i + 1],
                             &tables[i],
@@ -2909,6 +2875,22 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                             num_slices,
                             densify_policy,
                         );
+                        if xs_opt.is_none()
+                            && xs_list[i].blocked_obstructions.is_none()
+                            && xs_list[i + 1].blocked_obstructions.is_none()
+                            && tables[i].levee_left.is_none()
+                            && tables[i].levee_right.is_none()
+                            && tables[i + 1].levee_left.is_none()
+                            && tables[i + 1].levee_right.is_none()
+                            && xs_list[i].x == xs_list[i + 1].x
+                        {
+                            xs_opt = Some(crate::geometry::interpolate_cross_section(
+                                &xs_list[i],
+                                &xs_list[i + 1],
+                                t,
+                                s_interp,
+                            ));
+                        }
 
                         densified_tables.push(t_interp);
                         densified_z_mins.push(z_interp);
@@ -3177,7 +3159,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         2 => {
             let slope = inputs.downstream_bc_slope.unwrap_or(0.01);
             let q_local = densified_q[dm - 1];
-            Some(solve_normal_depth_table(
+            Some(solve_normal_depth(
+                densified_xs[dm - 1].as_ref(),
                 &densified_tables[dm - 1],
                 q_local,
                 slope,
@@ -3220,7 +3203,12 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         2 => {
             let slope = inputs.upstream_bc_slope.unwrap_or(0.01);
             let q_local = densified_q[0];
-            Some(solve_normal_depth_table(&densified_tables[0], q_local, slope))
+            Some(solve_normal_depth(
+                densified_xs[0].as_ref(),
+                &densified_tables[0],
+                q_local,
+                slope,
+            ))
         }
         3 => {
             if let (Some(rq), Some(rw)) = (
@@ -3645,7 +3633,12 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         //
                         // We seed A_us from the downstream area as a first approximation
                         // (iterate once to improve), which is conservative but smooth.
-                        let ds_row = densified_tables[i + 1].interpolate(sub_wsel[i + 1]);
+                        let ds_row = interpolate_step_row(
+                            &densified_tables[i + 1],
+                            densified_xs[i + 1].as_ref(),
+                            structure_ineffective.get(&(i + 1)),
+                            sub_wsel[i + 1],
+                        );
                         // Nothing conveys downstream, so there is no slope to extend.
                         if ds_row.conveyance < 1e-6 {
                             return critical_wsels[i];
@@ -3664,7 +3657,12 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         let y_us_guess = (egl_us - hv_ds).max(densified_z_mins[i] + ycs[i]);
 
                         // One refinement: use upstream area at y_us_guess
-                        let us_row = densified_tables[i].interpolate(y_us_guess);
+                        let us_row = interpolate_step_row(
+                            &densified_tables[i],
+                            densified_xs[i].as_ref(),
+                            structure_ineffective.get(&i),
+                            y_us_guess,
+                        );
                         let us_area = us_row.area.max(1e-6);
                         let hv_us = (q_local.abs() * q_local.abs()) / (2.0 * G_METRIC * us_area * us_area);
                         let y_us = (egl_us - hv_us).max(densified_z_mins[i] + ycs[i]);
@@ -5203,10 +5201,10 @@ mod tests {
 
         let mut xs_us = metric_rect_channel(200.0, 0.1);
         xs_us.ineffective_flow_areas =
-            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[9.0], &[2.5]).unwrap());
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[9.0], &[3.5]).unwrap());
         let mut xs_ds = metric_rect_channel(0.0, 0.0);
         xs_ds.ineffective_flow_areas =
-            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[2.0], &[2.5]).unwrap());
+            Some(IneffectiveFlowAreas::from_block_pairs(&[], &[], &[2.0], &[3.5]).unwrap());
         let base = SteadyInputs {
             cross_sections: vec![xs_us, xs_ds],
             flow_rate: 20.0,
@@ -5214,8 +5212,8 @@ mod tests {
             regime: 0,
             downstream_wsel: Some(1.6),
             max_spacing: Some(50.0),
-            // Use GlobalMin so downstream critical depth lands above the 2.5 m trigger (~2.525 m)
-            // rather than CRIT_PAR's high-energy first local minimum, keeping ineffective blocks active.
+            // Critical depth (2.17 m, 2 m wide) stays below the 3.5 m trigger: above it the energy is at
+            // least 3.52 m, against 3.25 m, so the ineffective areas stay active.
             critical_depth_method: Some(1),
             ..Default::default()
         };
@@ -9754,8 +9752,8 @@ mod tests {
             };
             let table1 = xs1.generate_lookup_table(100);
             let residual_at = |y1_val: f64, y2_val: f64| -> f64 {
-                let r1 = table1.interpolate(y1_val);
-                let r2 = table2.interpolate(y2_val);
+                let r1 = geometry_row_at_elevation(&table1, Some(&xs1), y1_val, None, None);
+                let r2 = geometry_row_at_elevation(&table2, Some(&xs2), y2_val, None, None);
                 let hv1 = r1.alpha * (q / r1.area).powi(2) / (2.0 * G_METRIC);
                 let hv2 = r2.alpha * (q / r2.area).powi(2) / (2.0 * G_METRIC);
                 let sf = reach.friction.slope(q, r1.conveyance, q, r2.conveyance).unwrap();

@@ -9,7 +9,7 @@ use super::low_flow::{
     net_opening_area_at_low_chord, solve_high_flow_energy, solve_high_flow_energy_fallback,
     upstream_energy_grade,
 };
-use super::opening::{obstructed_hydraulics, opening_height_below_deck_m, velocity_head};
+use super::opening::{lookup_row, obstructed_hydraulics, opening_height_below_deck_m, section_xs, velocity_head};
 use super::types::{BridgeFlowRegimeKind, BridgeHeadwaterSolve, HighFlowMethod};
 
 /// Share of free weir flow left at a given submergence: the Bradley (1978) trapezoidal-weir curve
@@ -349,7 +349,10 @@ pub(crate) fn solve_high_flow(
     }
 
     let a_net = net_opening_area_at_low_chord(geom, table_up, table_down);
-    let fallback_weir_width = table_up.interpolate(geom.high_chord_m).top_width.max(1.0);
+    let fallback_weir_width =
+        lookup_row(table_up, section_xs(geom, true), None, None, geom.high_chord_m)
+            .top_width
+            .max(1.0);
     let pressure_only = solve_pressure_headwater(q_metric, tw_clamped, geom, table_up, table_down);
     let e_pressure =
         upstream_energy_grade(pressure_only, q_metric, geom, table_up, geom.z_up_m, true);
@@ -519,7 +522,10 @@ pub(crate) fn solve_high_flow_tailwater(
     }
 
     let a_net = net_opening_area_at_low_chord(geom, table_up, table_down);
-    let fallback_weir_width = table_down.interpolate(geom.high_chord_m).top_width.max(1.0);
+    let fallback_weir_width =
+        lookup_row(table_down, section_xs(geom, false), None, None, geom.high_chord_m)
+            .top_width
+            .max(1.0);
     let e_up = upstream_energy_grade(hw_m, q_metric, geom, table_up, geom.z_up_m, true);
 
     if !weir_head_active_at_energy(e_up, geom) {

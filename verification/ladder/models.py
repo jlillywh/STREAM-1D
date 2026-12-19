@@ -406,7 +406,183 @@ def build_a01(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def compound_section(
+    z0: float,
+    *,
+    bottom_width: float = 20.0,
+    ch_side_slope: float = 2.0,
+    bank_height: float = 5.0,
+    ob_width: float = 100.0,
+    ob_rise: float = 1.0,
+    wall_run: float = 20.0,
+    total_depth: float = 100.0,
+) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    """8-point compound section with high ends: LOB, trapezoidal channel, ROB."""
+    x_lb = wall_run + ob_width
+    x_cl = x_lb + ch_side_slope * bank_height
+    x_cr = x_cl + bottom_width
+    x_rb = x_cr + ch_side_slope * bank_height
+    x_ro = x_rb + ob_width
+    x_end = x_ro + wall_run
+    z_bank = round(z0 + bank_height, 4)
+    z_ob = round(z0 + bank_height + ob_rise, 4)
+    z_top = round(z0 + total_depth, 4)
+    z_bed = round(z0, 4)
+    pts = [
+        (0.0, z_top),
+        (wall_run, z_ob),
+        (x_lb, z_bank),
+        (x_cl, z_bed),
+        (x_cr, z_bed),
+        (x_rb, z_bank),
+        (x_ro, z_ob),
+        (x_end, z_top),
+    ]
+    return pts, (x_lb, x_rb)
+
+
+def build_a00_trapezoid(work_root: Path = WORK_ROOT) -> Path:
+    """Step A00 case 1: A01 trapezoidal channel with 4 points, 100 ft high ends, low to high Q."""
+    folder_name = "lad_A00_trapezoid"
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A00_trap"
+    title = "A00 Exact Properties - Trapezoid High Ends"
+    short_id = "A00_Trap"
+
+    river = "TrapChan"
+    reach = "Main"
+    n_sections = 11
+    dx = 500.0
+    s0 = 0.0008
+    dn_slope = 0.0020
+    z_down = 100.0
+    manning_n = 0.035
+    bottom_width = 20.0
+    side_slope = 2.0
+    depth = 100.0
+    total_width = bottom_width + 2.0 * side_slope * depth  # 420.0 ft
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = z_down + s0 * dist_from_ds
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(
+            z0,
+            bottom_width=bottom_width,
+            side_slope=side_slope,
+            depth=depth,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[
+                    (0.0, manning_n),
+                    (side_slope * depth, manning_n),
+                    (side_slope * depth + bottom_width, manning_n),
+                ],
+                banks=(0.0, total_width),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5", "P6"]
+    flows = [10.0, 50.0, 250.0, 1500.0, 10000.0, 50000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a00_compound(work_root: Path = WORK_ROOT) -> Path:
+    """Step A00 case 2: 8-point compound section with 100 ft high ends, low to high Q."""
+    folder_name = "lad_A00_compound"
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A00_comp"
+    title = "A00 Exact Properties - Compound High Ends"
+    short_id = "A00_Comp"
+
+    river = "CompChan"
+    reach = "Main"
+    n_sections = 11
+    dx = 500.0
+    s0 = 0.0006
+    dn_slope = 0.0015
+    z_down = 100.0
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        dist_from_ds = (n_sections - 1 - k) * dx
+        rm = f"{int(round(dist_from_ds))}"
+        z0 = z_down + s0 * dist_from_ds
+        lengths = (dx, dx, dx) if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts, banks = compound_section(z0)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, 0.070), (banks[0], 0.035), (banks[1], 0.060)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = ["P1", "P2", "P3", "P4", "P5", "P6"]
+    flows = [10.0, 150.0, 450.0, 1000.0, 8000.0, 50000.0]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a00(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A00: Exact section properties in steady flow (trapezoid + compound, high ends)."""
+    return [
+        build_a00_trapezoid(work_root=work_root),
+        build_a00_compound(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
+    "A00": build_a00,
     "A01": build_a01,
 }
 
