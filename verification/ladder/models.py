@@ -1163,12 +1163,282 @@ def build_a04(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def asymmetric_compound_section(
+    z0: float,
+    *,
+    bottom_width: float = 24.0,
+    ch_side_slope: float = 2.0,
+    left_bank_height: float = 5.0,
+    right_bank_height: float = 5.0,
+    lob_width: float = 120.0,
+    rob_width: float = 180.0,
+    lob_rise: float = 1.5,
+    rob_rise: float = 2.0,
+    wall_run: float = 20.0,
+    total_depth: float = 100.0,
+) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    """8-point compound section with independent left/right bank heights and overbank widths."""
+    x_lb = wall_run + lob_width
+    x_cl = x_lb + ch_side_slope * left_bank_height
+    x_cr = x_cl + bottom_width
+    x_rb = x_cr + ch_side_slope * right_bank_height
+    x_ro = x_rb + rob_width
+    x_end = x_ro + wall_run
+    z_lb = round(z0 + left_bank_height, 4)
+    z_rb = round(z0 + right_bank_height, 4)
+    z_lob = round(z0 + left_bank_height + lob_rise, 4)
+    z_rob = round(z0 + right_bank_height + rob_rise, 4)
+    z_top = round(z0 + total_depth, 4)
+    z_bed = round(z0, 4)
+    pts = [
+        (0.0, z_top),
+        (wall_run, z_lob),
+        (x_lb, z_lb),
+        (x_cl, z_bed),
+        (x_cr, z_bed),
+        (x_rb, z_rb),
+        (x_ro, z_rob),
+        (x_end, z_top),
+    ]
+    return pts, (x_lb, x_rb)
+
+
+def build_a05_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    reach_lengths: Sequence[tuple[float, float, float]],
+    s0: float,
+    dn_slope: float,
+    n_lob: float,
+    n_ch: float,
+    n_rob: float,
+    bottom_width: float,
+    ch_side_slope: float,
+    left_bank_height: float,
+    right_bank_height: float,
+    lob_widths: Sequence[float],
+    rob_widths: Sequence[float],
+    lob_rise: float,
+    rob_rise: float,
+    flows: Sequence[float],
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build one A05 case: compound section with distinct overbank n and L/Ch/R reach lengths."""
+    n_sections = len(reach_lengths) + 1
+    if len(lob_widths) != n_sections or len(rob_widths) != n_sections:
+        raise ValueError("lob_widths and rob_widths must have length len(reach_lengths) + 1")
+
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A05"
+
+    river = "CompOB"
+    reach = "Main"
+    z_down = 100.0
+
+    ch_dists = [0.0] * n_sections
+    inverts = [0.0] * n_sections
+    inverts[-1] = z_down
+    for k in range(n_sections - 2, -1, -1):
+        l_ch = reach_lengths[k][1]
+        ch_dists[k] = ch_dists[k + 1] + l_ch
+        inverts[k] = inverts[k + 1] + s0 * l_ch
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        rm = f"{int(round(ch_dists[k]))}"
+        z0 = round(inverts[k], 4)
+        lengths = reach_lengths[k] if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=bottom_width,
+            ch_side_slope=ch_side_slope,
+            left_bank_height=left_bank_height,
+            right_bank_height=right_bank_height,
+            lob_width=lob_widths[k],
+            rob_width=rob_widths[k],
+            lob_rise=lob_rise,
+            rob_rise=rob_rise,
+            wall_run=20.0,
+            total_depth=100.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_lob), (banks[0], n_ch), (banks[1], n_rob)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a05(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A05: Overbanks (compound section, distinct overbank n, unequal L/Ch/R reach lengths)."""
+    return [
+        build_a05_case(
+            "lad_A05_meander",
+            "A05 Overbanks - Meandering Compound Channel",
+            "A05_Meander",
+            reach_lengths=[
+                (300.0, 500.0, 700.0),
+                (250.0, 500.0, 750.0),
+                (350.0, 500.0, 400.0),
+                (650.0, 500.0, 280.0),
+                (720.0, 500.0, 240.0),
+                (420.0, 500.0, 320.0),
+                (280.0, 500.0, 680.0),
+                (320.0, 500.0, 620.0),
+                (600.0, 500.0, 300.0),
+                (350.0, 500.0, 450.0),
+            ],
+            s0=0.0006,
+            dn_slope=0.0006,
+            n_lob=0.080,
+            n_ch=0.032,
+            n_rob=0.060,
+            bottom_width=24.0,
+            ch_side_slope=2.0,
+            left_bank_height=5.0,
+            right_bank_height=5.0,
+            lob_widths=[120.0] * 11,
+            rob_widths=[180.0] * 11,
+            lob_rise=1.5,
+            rob_rise=2.0,
+            flows=[150.0, 500.0, 1200.0, 3000.0, 8000.0, 20000.0],
+            work_root=work_root,
+        ),
+        build_a05_case(
+            "lad_A05_asymmetric",
+            "A05 Overbanks - Asymmetric Banks and Backwater",
+            "A05_Asym",
+            reach_lengths=[
+                (150.0, 500.0, 800.0),
+                (200.0, 500.0, 750.0),
+                (750.0, 500.0, 180.0),
+                (800.0, 500.0, 160.0),
+                (300.0, 600.0, 450.0),
+                (650.0, 450.0, 220.0),
+                (180.0, 550.0, 780.0),
+                (700.0, 500.0, 200.0),
+                (250.0, 450.0, 650.0),
+                (160.0, 500.0, 720.0),
+            ],
+            s0=0.0005,
+            dn_slope=0.00018,
+            n_lob=0.100,
+            n_ch=0.028,
+            n_rob=0.055,
+            bottom_width=20.0,
+            ch_side_slope=2.0,
+            left_bank_height=4.0,
+            right_bank_height=7.0,
+            lob_widths=[300.0] * 11,
+            rob_widths=[200.0] * 11,
+            lob_rise=1.0,
+            rob_rise=2.0,
+            flows=[100.0, 250.0, 600.0, 1500.0, 4500.0, 15000.0],
+            work_root=work_root,
+        ),
+        build_a05_case(
+            "lad_A05_drawdown_vary",
+            "A05 Overbanks - Varying Widths and Drawdown",
+            "A05_DrawVary",
+            reach_lengths=[
+                (700.0, 400.0, 180.0),
+                (650.0, 400.0, 200.0),
+                (200.0, 450.0, 700.0),
+                (180.0, 400.0, 650.0),
+                (550.0, 350.0, 250.0),
+                (300.0, 450.0, 600.0),
+                (680.0, 400.0, 170.0),
+                (220.0, 400.0, 580.0),
+                (500.0, 350.0, 220.0),
+                (600.0, 400.0, 190.0),
+            ],
+            s0=0.0005,
+            dn_slope=0.0025,
+            n_lob=0.045,
+            n_ch=0.030,
+            n_rob=0.095,
+            bottom_width=20.0,
+            ch_side_slope=1.5,
+            left_bank_height=5.0,
+            right_bank_height=4.5,
+            lob_widths=[220.0, 220.0, 120.0, 60.0, 60.0, 140.0, 260.0, 260.0, 100.0, 50.0, 180.0],
+            rob_widths=[140.0, 140.0, 240.0, 80.0, 80.0, 200.0, 120.0, 120.0, 260.0, 90.0, 220.0],
+            lob_rise=1.5,
+            rob_rise=1.2,
+            flows=[150.0, 500.0, 1200.0, 3000.0, 7500.0, 18000.0],
+            work_root=work_root,
+        ),
+        build_a05_case(
+            "lad_A05_rect_banks",
+            "A05 Overbanks - Vertical Channel Banks and Tight Bends",
+            "A05_RectBnk",
+            reach_lengths=[
+                (50.0, 400.0, 750.0),
+                (50.0, 400.0, 700.0),
+                (250.0, 400.0, 600.0),
+                (700.0, 400.0, 50.0),
+                (750.0, 400.0, 50.0),
+                (550.0, 400.0, 200.0),
+                (60.0, 400.0, 680.0),
+                (300.0, 400.0, 500.0),
+                (680.0, 400.0, 60.0),
+                (350.0, 400.0, 450.0),
+            ],
+            s0=0.0005,
+            dn_slope=0.0005,
+            n_lob=0.075,
+            n_ch=0.025,
+            n_rob=0.065,
+            bottom_width=24.0,
+            ch_side_slope=0.0,
+            left_bank_height=6.0,
+            right_bank_height=6.0,
+            lob_widths=[100.0] * 11,
+            rob_widths=[140.0] * 11,
+            lob_rise=1.5,
+            rob_rise=1.5,
+            flows=[150.0, 600.0, 1500.0, 3500.0, 8000.0, 18000.0],
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
     "A02": build_a02,
     "A03": build_a03,
     "A04": build_a04,
+    "A05": build_a05,
     "A16": build_a16,
 }
 

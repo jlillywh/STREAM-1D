@@ -11,7 +11,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] A02 | The engine's own downstream boundary | Same channel; normal depth (friction slope), critical depth and known level computed by the engine instead of taken from the HEC-RAS results.
 - [x] A03 | Changing slope and spacing | Breaks in slope (all mild), uneven reach lengths, n different from section to section, channel width constant.
 - [x] A04 | Contraction and expansion | Width narrows and widens; loss coefficients 0.1/0.3, 0.3/0.5 and 0.
-- [ ] A05 | Overbanks | Compound section, n of the overbanks different from the channel, left, channel and right reach lengths different.
+- [x] A05 | Overbanks | Compound section, n of the overbanks different from the channel, left, channel and right reach lengths different.
 - [ ] A06 | n changing inside the channel and the overbanks | Several n values, including inside the banks with steep side slopes (composite n of HEC-RAS).
 - [ ] A07 | Friction slope methods | Average conveyance, average friction slope, geometric mean, harmonic mean, and the program's own choice, on the A05 channel.
 - [ ] A08 | Ineffective areas | Normal and block form, permanent and not, flow levels below and above the trigger.

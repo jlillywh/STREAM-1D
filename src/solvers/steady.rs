@@ -1071,6 +1071,27 @@ fn smooth_minimum_energy_depth(
     minimum_energy_depth(table, xs_metric, q)
 }
 
+/// HEC-RAS `CRIT_PAR` flow-based floor on bank height used to cap the carried starting depth
+/// (`0.9 * max(bank_height, floor(Q))`), verified against level-6 `CRIT_PAR` logs at each
+/// discharge breakpoint (1k, 10k, 50k, 100k, 500k cfs).
+fn crit_par_bank_floor_m(q_cms: f64) -> f64 {
+    let q_cfs = q_cms.abs() / CFS_TO_CMS;
+    let floor_ft = if q_cfs <= 1_000.0 {
+        1.5
+    } else if q_cfs <= 10_000.0 {
+        2.5
+    } else if q_cfs <= 50_000.0 {
+        5.0
+    } else if q_cfs <= 100_000.0 {
+        12.5
+    } else if q_cfs <= 500_000.0 {
+        25.0
+    } else {
+        100.0
+    };
+    floor_ft * FT_TO_M
+}
+
 /// Solves critical depth (yc) relative to bottom elevation with optional exact cross-section
 /// geometry, critical-depth search method, and downstream-boundary starting-depth state.
 ///
@@ -1128,11 +1149,11 @@ fn solve_critical_depth_with_options(
             .unwrap_or(y_max);
         let bank_height = (bank_min - y_min).max(0.0);
         // Level-6 CRITCREK.LOG uses 0.2 * bank_height at the downstream boundary XS (STRWSE),
-        // and min(prev_yc_channel, 0.9 * bank_height) at interior cross sections (BCKWTR).
+        // and min(prev_yc_channel, 0.9 * max(bank_height, floor(Q))) at interior sections (BCKWTR).
         let start_depth = if is_downstream_boundary {
             0.2 * bank_height
         } else {
-            let cap = 0.9 * bank_height;
+            let cap = 0.9 * bank_height.max(crit_par_bank_floor_m(q));
             match prev_carry_depth {
                 Some(prev) if prev > 1e-6 => prev.min(cap),
                 _ => cap,
@@ -9648,6 +9669,8 @@ mod tests {
                 compound(sta, bed)
             })
             .collect();
+        // Tailwater 2.50 m exceeds the true n = 0.015 conjugate depth at station 100 so the
+        // hydraulic jump lands on the mild reach with both overbanks wet (beta > 1).
         let densified = solve_steady(&SteadyInputs {
             cross_sections: coarse_xss,
             flow_rate: 60.0,
@@ -9655,7 +9678,7 @@ mod tests {
             regime: 2,
             max_spacing: Some(20.0),
             downstream_bc_type: Some(0),
-            downstream_wsel: Some(1.95),
+            downstream_wsel: Some(2.50),
             upstream_bc_type: Some(2),
             upstream_bc_slope: Some(0.03),
             ..Default::default()
@@ -9666,7 +9689,7 @@ mod tests {
             num_slices: Some(100),
             regime: 2,
             downstream_bc_type: Some(0),
-            downstream_wsel: Some(1.95),
+            downstream_wsel: Some(2.50),
             upstream_bc_type: Some(2),
             upstream_bc_slope: Some(0.03),
             ..Default::default()
@@ -10406,5 +10429,55 @@ mod tests {
             (wn_ft - 138.0889).abs() < 0.001,
             "STRWSE normal depth got {wn_ft:.4} ft vs HEC-RAS 138.0889 ft"
         );
+    }
+
+    #[test]
+    fn crit_par_uses_hecras_flow_based_bank_height_floor() {
+        // Verify Q-based floor breakpoints (1k, 10k, 50k, 100k, 500k cfs).
+        let floor_ft = |q_cfs: f64| crit_par_bank_floor_m(q_cfs * CFS_TO_CMS) / FT_TO_M;
+        assert!((floor_ft(1_000.0) - 1.5).abs() < 1e-9);
+        assert!((floor_ft(1_001.0) - 2.5).abs() < 1e-9);
+        assert!((floor_ft(10_000.0) - 2.5).abs() < 1e-9);
+        assert!((floor_ft(10_001.0) - 5.0).abs() < 1e-9);
+        assert!((floor_ft(50_000.0) - 5.0).abs() < 1e-9);
+        assert!((floor_ft(50_001.0) - 12.5).abs() < 1e-9);
+        assert!((floor_ft(100_000.0) - 12.5).abs() < 1e-9);
+        assert!((floor_ft(100_001.0) - 25.0).abs() < 1e-9);
+        assert!((floor_ft(500_000.0) - 25.0).abs() < 1e-9);
+        assert!((floor_ft(500_001.0) - 100.0).abs() < 1e-9);
+
+        // lad_A05_drawdown_vary RS 400 (z0=100.2, lb=5.0, rb=4.5, lob_w=50, rob_w=90).
+        // With bank_height = 4.5 ft and Q > 10,000 cfs, HEC-RAS CRIT_PAR uses the 5.0 ft floor
+        // (start depth 0.9 * 5.0 = 4.50 ft instead of 0.9 * 4.5 = 4.05 ft), converging to
+        // 114.072 ft at Q = 18,000 cfs and 115.965 ft at Q = 24,300 cfs.
+        let xs = CrossSection {
+            station: 400.0,
+            x: vec![0.0, 20.0, 70.0, 77.5, 97.5, 104.25, 194.25, 214.25],
+            y: vec![200.2, 106.7, 105.2, 100.2, 100.2, 104.7, 105.9, 200.2],
+            n_stations: vec![0.0, 70.0, 104.25],
+            n_values: vec![0.045, 0.030, 0.095],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let xs_m = xs.to_metric();
+        let table = xs_m.generate_lookup_table(100);
+        for (q_cfs, hecras_wc_ft) in [(18_000.0, 114.072), (24_300.0, 115.965)] {
+            let (yc_m, _) = solve_critical_depth_with_options(
+                Some(&xs_m),
+                &table,
+                q_cfs * CFS_TO_CMS,
+                CriticalDepthMethod::Parabolic,
+                false,
+                Some(10.0 * FT_TO_M),
+                0.0001 * FT_TO_M,
+                true,
+            );
+            let wc_ft = (100.2 * FT_TO_M + yc_m) / FT_TO_M;
+            assert!(
+                (wc_ft - hecras_wc_ft).abs() < 0.002,
+                "RS 400 Q={q_cfs} CRIT_PAR got {wc_ft:.4} ft vs HEC-RAS {hecras_wc_ft:.3} ft"
+            );
+        }
     }
 }

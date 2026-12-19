@@ -498,6 +498,26 @@ impl CrossSection {
         active_n
     }
 
+    /// Manning's n immediately to the left of `x_coord` (used for rising vertical walls at an `n`
+    /// break, where the wetted flow sits on the left side of the wall).
+    pub fn get_manning_n_left(&self, x_coord: f64) -> f64 {
+        if self.n_stations.is_empty() {
+            return 0.035; // Default fallback
+        }
+        if x_coord <= self.n_stations[0] {
+            return self.n_values[0];
+        }
+        let mut active_n = self.n_values[0];
+        for (i, &st) in self.n_stations.iter().enumerate() {
+            if x_coord > st {
+                active_n = self.n_values[i];
+            } else {
+                break;
+            }
+        }
+        active_n
+    }
+
     /// Generates a sorted list of unique elevations for the slicing lookup table.
     /// Combines uniform spacing steps with the actual vertices of the channel profile.
     pub fn get_slicing_elevations(&self, num_uniform_slices: usize) -> Vec<f64> {
@@ -919,34 +939,55 @@ impl CrossSection {
                     (seg_width * seg_width + (yb - ya) * (yb - ya)).sqrt();
                 let seg_area = 0.5 * (seg_height_a + seg_height_b) * seg_width;
                 let x_mid = 0.5 * (xa + xb);
-                let n_val = self.get_manning_n(x_mid);
+                // A vertical wall bounds the flow on its wetted side: rising (yb > ya) faces left,
+                // dropping (yb < ya) faces right.
+                let is_rising_wall = seg_width <= 1e-12 && yb > ya;
+                let is_dropping_wall = seg_width <= 1e-12 && yb < ya;
+                let n_val = if is_rising_wall {
+                    self.get_manning_n_left(x_mid)
+                } else {
+                    self.get_manning_n(x_mid)
+                };
                 let is_ineffective = ineffective_active
                     .map(|inf| segment_is_ineffective(x_mid, elev, inf))
                     .unwrap_or(false);
                 let guide_frac = guide_limits
                     .map(|limits| crate::geometry::segment_guide_fraction(xa, xb, limits))
                     .unwrap_or(1.0);
-                let is_levee_inactive = left_levee_active.is_some_and(|sta| x_mid < sta)
-                    || right_levee_active.is_some_and(|sta| x_mid > sta);
+                let is_levee_inactive = left_levee_active.is_some_and(|sta| {
+                    if is_rising_wall { x_mid <= sta } else { x_mid < sta }
+                }) || right_levee_active.is_some_and(|sta| {
+                    if is_dropping_wall { x_mid >= sta } else { x_mid > sta }
+                });
 
                 let active_scale = if is_ineffective || is_levee_inactive { 0.0 } else { guide_frac };
 
                 // Dry ground does not divide the main channel.
-                let (zone, zone_active, split) = if is_subdivided && x_mid < left_bank_x {
+                let in_lob = is_subdivided && if is_rising_wall {
+                    x_mid <= left_bank_x
+                } else {
+                    x_mid < left_bank_x
+                };
+                let in_rob = is_subdivided && if is_dropping_wall {
+                    x_mid >= right_bank_x
+                } else {
+                    x_mid > right_bank_x
+                };
+                let (zone, zone_active, split) = if in_lob {
                     (&mut lob, &mut lob_active, Split::GapsAndN)
-                } else if is_subdivided && x_mid > right_bank_x {
+                } else if in_rob {
                     (&mut rob, &mut rob_active, Split::GapsAndN)
                 } else {
                     (&mut ch, &mut ch_active, if channel_divides { Split::N } else { Split::Never })
                 };
                 zone.add(xa, xb, seg_area, seg_wetted_len, n_val, 1.0, split);
                 if !is_levee_inactive {
-                    let side = if !is_subdivided || (left_bank_x..=right_bank_x).contains(&x_mid) {
-                        1
-                    } else if x_mid < left_bank_x {
+                    let side = if in_lob {
                         0
-                    } else {
+                    } else if in_rob {
                         2
+                    } else {
+                        1
                     };
                     storage[side] += seg_area;
                     area_moment += (seg_width / 6.0)
@@ -1005,7 +1046,7 @@ impl CrossSection {
         // Right edge wall  (x[n-1], y[n-1]), which belongs to the last subarea.
         if elev > self.y[n_pts - 1] {
             let wall_h = elev - self.y[n_pts - 1];
-            let n_right = self.get_manning_n(self.x[n_pts - 1]);
+            let n_right = self.get_manning_n_left(self.x[n_pts - 1]);
             let (zone, zone_active) = if is_subdivided && self.x[n_pts - 1] <= right_bank_x {
                 // Edge is inside or left of channel bank — assign to ch or lob
                 if self.x[n_pts - 1] < left_bank_x {
@@ -2549,6 +2590,38 @@ mod tests {
                 "depth {depth_ft} ft: rel_a={rel_a:.5}, rel_k={rel_k:.5}"
             );
         }
+    }
+
+    #[test]
+    fn vertical_bank_walls_use_wetted_side_manning_n() {
+        // Rectangular channel (b = 10 m, h = 2 m, n = 0.025) with overbanks (n_lob = 0.08,
+        // n_rob = 0.065) and vertical bank walls at x = 20 m and x = 30 m.
+        // At depth 1.5 m (in-channel): A = 15 m^2, P = 13 m, R = 15/13 m,
+        // K = (1/0.025) * 15 * (15/13)^(2/3). Both vertical walls must use n_ch = 0.025.
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 20.0, 20.0, 30.0, 30.0, 50.0],
+            y: vec![5.0, 2.0, 0.0, 0.0, 2.0, 5.0],
+            n_stations: vec![0.0, 20.0, 30.0],
+            n_values: vec![0.08, 0.025, 0.065],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, false, false, false, false, true]),
+            ..Default::default()
+        };
+        let row = xs.compute_properties_at_elevation(1.5);
+        let expected_a: f64 = 15.0;
+        let expected_p: f64 = 13.0;
+        let expected_k = (1.0 / 0.025) * expected_a * (expected_a / expected_p).powf(2.0 / 3.0);
+        assert!((row.area - expected_a).abs() < 1e-9);
+        assert!((row.perimeter - expected_p).abs() < 1e-9);
+        assert!(
+            (row.conveyance - expected_k).abs() / expected_k < 1e-9,
+            "got K={}, expected K={}",
+            row.conveyance,
+            expected_k
+        );
+        assert_eq!(row.conveyance_left, 0.0);
+        assert_eq!(row.conveyance_right, 0.0);
     }
 }
 
