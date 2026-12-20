@@ -4378,6 +4378,259 @@ def build_a13(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _write_a14_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    boundaries: Sequence[BoundarySpec],
+    *,
+    critical_method: str = "Secant",
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A14"
+    river = "MixedJump"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        regime="Mixed",
+        critical_method=critical_method,
+    )
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a14_trapezoid_jump(work_root: Path = WORK_ROOT) -> Path:
+    """A14 case 1: Mild -> steep -> mild trapezoidal channel with a free S3 jump on the lower mild reach."""
+    # 4 mild (0.0005, dx=150) + 6 steep (0.030, dx=80) + 10 mild (0.0010, dx=60) = 21 XS
+    # z_down = 0.0 ft keeps EG < 32 ft so HEC-RAS 7.0.2 REAL*4 CRIT_SEC stays free of >0.01 ft ULP jitter.
+    reach_slopes = [0.0005] * 4 + [0.030] * 6 + [0.0010] * 10
+    reach_lens = [150.0] * 4 + [80.0] * 6 + [60.0] * 10
+    n_sec = len(reach_slopes) + 1
+    dists = [0.0] * n_sec
+    inverts = [0.0] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        dists[k] = dists[k + 1] + reach_lens[k]
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k]
+
+    bw, ss, depth = 20.0, 2.0, 25.0
+    total_w = bw + 2.0 * ss * depth
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        L = reach_lens[k] if k < n_sec - 1 else 0.0
+        n_val = 0.015 if 4 <= k <= 10 else 0.018
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dists[k]))}",
+                lengths=(L, L, L),
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    flows = [250.0, 600.0, 1200.0, 2500.0, 5000.0, 8000.0]
+    bcs = [BoundarySpec(up_type=3, up_val=0.0005, dn_type=3, dn_val=0.0010) for _ in flows]
+    return _write_a14_project(
+        work_root / "lad_A14_trapezoid_jump",
+        "A14 Mixed Flow - Trapezoidal Mild-Steep-Mild Free S3 Jump",
+        "A14_TrapJmp",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a14_compound_jump(work_root: Path = WORK_ROOT) -> Path:
+    """A14 case 2: Mild -> steep -> mild asymmetric compound channel with wet-overbank hydraulic jump."""
+    reach_slopes = [0.0005] * 4 + [0.025] * 6 + [0.0005] * 8
+    ch_lens = [150.0] * 4 + [80.0] * 6 + [100.0] * 8
+    lr_pairs = [
+        (165.0, 135.0), (160.0, 140.0), (140.0, 160.0), (145.0, 155.0),
+        (90.0, 70.0), (90.0, 70.0), (80.0, 80.0), (70.0, 90.0), (70.0, 90.0), (80.0, 80.0),
+        (115.0, 85.0), (115.0, 85.0), (105.0, 95.0), (95.0, 105.0),
+        (85.0, 115.0), (85.0, 115.0), (100.0, 100.0), (110.0, 90.0),
+    ]
+    n_sec = len(reach_slopes) + 1
+    dists = [0.0] * n_sec
+    inverts = [0.0] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        dists[k] = dists[k + 1] + ch_lens[k]
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * ch_lens[k]
+
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        if k < n_sec - 1:
+            lengths = (lr_pairs[k][0], ch_lens[k], lr_pairs[k][1])
+        else:
+            lengths = (0.0, 0.0, 0.0)
+        if 4 <= k <= 10:
+            n_lob, n_ch, n_rob = 0.045, 0.016, 0.050
+        else:
+            n_lob, n_ch, n_rob = 0.055, 0.026, 0.060
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=18.0,
+            ch_side_slope=1.5,
+            left_bank_height=4.0,
+            right_bank_height=5.0,
+            lob_width=80.0,
+            rob_width=100.0,
+            lob_rise=4.0,
+            rob_rise=5.0,
+            wall_run=20.0,
+            total_depth=35.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dists[k]))}",
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_lob), (banks[0], n_ch), (banks[1], n_rob)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    flows = [200.0, 600.0, 1500.0, 3500.0, 7500.0, 12000.0]
+    bcs = [BoundarySpec(up_type=3, up_val=0.0005, dn_type=3, dn_val=0.0005) for _ in flows]
+    return _write_a14_project(
+        work_root / "lad_A14_compound_jump",
+        "A14 Mixed Flow - Asymmetric Compound Channel Hydraulic Jump",
+        "A14_CompJmp",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a14_double_chute(work_root: Path = WORK_ROOT) -> Path:
+    """A14 case 3: Mild -> steep -> mild -> steep -> mild (two jumps, MIX_NEXT supercritical restart)."""
+    # 3 mild (0.0005, dx=150) + 4 steep1 (0.025, dx=75) + 6 mild_pool (0.0005, dx=100)
+    # + 4 steep2 (0.028, dx=75) + 7 mild_tail (0.0005, dx=100) = 25 XS
+    reach_slopes = [0.0005] * 3 + [0.025] * 4 + [0.0005] * 6 + [0.028] * 4 + [0.0005] * 7
+    reach_lens = [150.0] * 3 + [75.0] * 4 + [100.0] * 6 + [75.0] * 4 + [100.0] * 7
+    n_sec = len(reach_slopes) + 1
+    dists = [0.0] * n_sec
+    inverts = [0.0] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        dists[k] = dists[k + 1] + reach_lens[k]
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k]
+
+    bw, ss, depth = 20.0, 2.0, 25.0
+    total_w = bw + 2.0 * ss * depth
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        L = reach_lens[k] if k < n_sec - 1 else 0.0
+        in_chute = (3 <= k <= 7) or (13 <= k <= 17)
+        n_val = 0.016 if in_chute else 0.028
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dists[k]))}",
+                lengths=(L, L, L),
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    flows = [300.0, 800.0, 1800.0, 3500.0, 6000.0]
+    bcs = [BoundarySpec(up_type=3, up_val=0.0005, dn_type=3, dn_val=0.0005) for _ in flows]
+    return _write_a14_project(
+        work_root / "lad_A14_double_chute",
+        "A14 Mixed Flow - Double Steep Chute and Two Hydraulic Jumps",
+        "A14_DblJmp",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a14_width_and_ce_jump(work_root: Path = WORK_ROOT) -> Path:
+    """A14 case 4: Mild -> steep -> mild with varying width, C&E coefficients, and backwater tailwater."""
+    reach_slopes = [0.0005] * 4 + [0.025] * 6 + [0.0005] * 8
+    reach_lens = [150.0] * 4 + [80.0] * 6 + [100.0] * 8
+    widths = [
+        26.0, 26.0, 24.0, 20.0,
+        18.0, 16.0, 16.0, 18.0, 22.0, 24.0,
+        26.0, 28.0, 28.0, 26.0, 24.0, 24.0, 26.0, 26.0, 26.0,
+    ]
+    ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ]
+    n_sec = len(widths)
+    dists = [0.0] * n_sec
+    inverts = [0.0] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        dists[k] = dists[k + 1] + reach_lens[k]
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k]
+
+    ss, depth = 1.5, 25.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        bw = widths[k]
+        L = reach_lens[k] if k < n_sec - 1 else 0.0
+        n_val = 0.016 if 4 <= k <= 10 else 0.026
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        total_w = bw + 2.0 * ss * depth
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dists[k]))}",
+                lengths=(L, L, L),
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=ec[k],
+            )
+        )
+    flows = [300.0, 900.0, 2000.0, 4000.0, 7000.0]
+    # Milder downstream slope (0.0003) generates an M1 backwater tailwater pushing the jump upstream
+    bcs = [BoundarySpec(up_type=3, up_val=0.0005, dn_type=3, dn_val=0.0003) for _ in flows]
+    return _write_a14_project(
+        work_root / "lad_A14_width_and_ce_jump",
+        "A14 Mixed Flow - Varying Width, C&E, and Backwater Jump",
+        "A14_WCEJmp",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a14(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A14: Mixed flow with a hydraulic jump (mild to steep to mild)."""
+    return [
+        build_a14_trapezoid_jump(work_root=work_root),
+        build_a14_compound_jump(work_root=work_root),
+        build_a14_double_chute(work_root=work_root),
+        build_a14_width_and_ce_jump(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -4393,6 +4646,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A11": build_a11,
     "A12": build_a12,
     "A13": build_a13,
+    "A14": build_a14,
     "A16": build_a16,
 }
 

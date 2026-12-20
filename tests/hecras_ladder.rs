@@ -3673,3 +3673,286 @@ fn ladder_a13_supercritical_flow() {
         }
     }
 }
+
+/// Step A14: Mixed flow with hydraulic jumps (mild -> steep -> mild) across four models:
+/// free S3 jump on a lower mild reach, asymmetric compound channel with wet-overbank jumps,
+/// double steep chute with two jumps (`MIX_NEXT` supercritical restart), and varying width /
+/// C&E coefficients with backwater tailwater. Every section of all 22 profiles (460 sections)
+/// matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_a14_mixed_flow_hydraulic_jump() {
+    let solve_mixed = |sections: &[CrossSection],
+                       q: f64,
+                       up_slope: f64,
+                       dn_slope: f64,
+                       left_lens: Option<Vec<f64>>,
+                       right_lens: Option<Vec<f64>>| {
+        let mut inputs = SteadyInputs::default();
+        inputs.cross_sections = sections.to_vec();
+        inputs.flow_rate = q;
+        inputs.flow_rates = Some(vec![q; sections.len()]);
+        inputs.regime = 2;
+        inputs.upstream_bc_type = Some(2);
+        inputs.upstream_bc_slope = Some(up_slope);
+        inputs.downstream_bc_type = Some(2);
+        inputs.downstream_bc_slope = Some(dn_slope);
+        inputs.reach_lengths_left = left_lens;
+        inputs.reach_lengths_right = right_lens;
+        inputs.critical_depth_method = Some(2);
+        inputs.std_step_tol = Some(0.0001);
+        inputs.critical_tol = Some(0.0001);
+        inputs.max_std_step_trials = Some(40);
+        inputs.calc_critical_always = Some(true);
+        solve_steady(&inputs)
+    };
+
+    // 1. lad_A14_trapezoid_jump: 4 mild (0.0005, dx=150) + 6 steep (0.030, dx=80) + 10 mild (0.0010, dx=60).
+    let mut trap_slopes = vec![0.0005; 4];
+    trap_slopes.extend(std::iter::repeat_n(0.030, 6));
+    trap_slopes.extend(std::iter::repeat_n(0.0010, 10));
+    let mut trap_lens = vec![150.0; 4];
+    trap_lens.extend(std::iter::repeat_n(80.0, 6));
+    trap_lens.extend(std::iter::repeat_n(60.0, 10));
+    let mut trap_dists = vec![0.0; 21];
+    let mut trap_invs = vec![0.0_f64; 21];
+    for k in (0..20).rev() {
+        trap_dists[k] = trap_dists[k + 1] + trap_lens[k];
+        trap_invs[k] = trap_invs[k + 1] + trap_slopes[k] * trap_lens[k];
+    }
+    let trap_secs: Vec<CrossSection> = (0..21)
+        .map(|k| {
+            let z0 = (trap_invs[k] * 10000.0).round() / 10000.0;
+            let n_val = if (4..=10).contains(&k) { 0.015 } else { 0.018 };
+            let ws = 2.0 * 25.0;
+            CrossSection {
+                station: trap_dists[k],
+                x: vec![0.0, ws, ws + 20.0, 2.0 * ws + 20.0],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![n_val],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let trap_profiles: &[(f64, [f64; 21])] = &[
+        (250.0, [17.8781, 17.7276, 17.5493, 17.3146, 16.5985, 13.4198, 11.0181, 8.6177, 6.2176, 3.8175, 1.4175, 2.9879, 2.9279, 2.8678, 2.8078, 2.7478, 2.6877, 2.6276, 2.5676, 2.5075, 2.4474]),
+        (600.0, [19.3417, 19.1554, 18.9325, 18.6354, 17.7538, 14.2189, 11.6807, 9.2230, 6.7959, 4.3825, 1.9757, 2.2947, 4.4717, 4.4117, 4.3517, 4.2917, 4.2317, 4.1716, 4.1116, 4.0516, 3.9915]),
+        (1200.0, [21.0269, 20.8086, 20.5464, 20.1955, 19.1644, 15.2894, 12.6132, 10.0731, 7.5916, 5.1412, 2.7089, 2.9844, 6.2704, 6.2103, 6.1503, 6.0903, 6.0302, 5.9702, 5.9101, 5.8501, 5.7900]),
+        (2500.0, [23.5066, 23.2519, 22.9455, 22.5350, 21.3285, 17.0428, 14.1936, 11.5385, 8.9722, 6.4564, 3.9727, 4.2118, 4.5282, 4.8827, 8.8029, 8.7429, 8.6829, 8.6229, 8.5628, 8.5028, 8.4428]),
+        (5000.0, [26.7147, 26.4245, 26.0756, 25.6095, 24.1999, 19.4955, 16.4584, 13.6722, 11.0045, 8.4065, 5.8542, 6.0666, 6.3467, 6.6445, 6.9708, 12.1595, 12.0995, 12.0395, 11.9795, 11.9195, 11.8594]),
+        (8000.0, [29.4956, 29.1805, 28.8020, 28.2976, 26.7411, 21.7249, 18.5462, 15.6591, 12.9118, 10.2478, 7.6393, 7.8369, 8.0982, 8.3719, 8.6634, 8.9811, 15.0464, 14.9864, 14.9264, 14.8664, 14.8063]),
+    ];
+    for (p_idx, &(q, expected)) in trap_profiles.iter().enumerate() {
+        let res = solve_mixed(&trap_secs, q, 0.0005, 0.0010, None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A14_trapezoid_jump P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+        assert!(res.wsel[0] > res.critical_wsel[0] && res.wsel[7] < res.critical_wsel[7] && res.wsel[20] > res.critical_wsel[20]);
+    }
+
+    // 2. lad_A14_compound_jump: asymmetric compound channel with wet-overbank hydraulic jumps.
+    let mut comp_slopes = vec![0.0005; 4];
+    comp_slopes.extend(std::iter::repeat_n(0.025, 6));
+    comp_slopes.extend(std::iter::repeat_n(0.0005, 8));
+    let mut comp_ch = vec![150.0; 4];
+    comp_ch.extend(std::iter::repeat_n(80.0, 6));
+    comp_ch.extend(std::iter::repeat_n(100.0, 8));
+    let comp_left = vec![
+        165.0, 160.0, 140.0, 145.0,
+        90.0, 90.0, 80.0, 70.0, 70.0, 80.0,
+        115.0, 115.0, 105.0, 95.0, 85.0, 85.0, 100.0, 110.0, 0.0,
+    ];
+    let comp_right = vec![
+        135.0, 140.0, 160.0, 155.0,
+        70.0, 70.0, 80.0, 90.0, 90.0, 80.0,
+        85.0, 85.0, 95.0, 105.0, 115.0, 115.0, 100.0, 90.0, 0.0,
+    ];
+    let mut comp_dists = vec![0.0; 19];
+    let mut comp_invs = vec![0.0_f64; 19];
+    for k in (0..18).rev() {
+        comp_dists[k] = comp_dists[k + 1] + comp_ch[k];
+        comp_invs[k] = comp_invs[k + 1] + comp_slopes[k] * comp_ch[k];
+    }
+    let comp_secs: Vec<CrossSection> = (0..19)
+        .map(|k| {
+            let z0 = (comp_invs[k] * 10000.0).round() / 10000.0;
+            let (n_lob, n_ch, n_rob) = if (4..=10).contains(&k) {
+                (0.045, 0.016, 0.050)
+            } else {
+                (0.055, 0.026, 0.060)
+            };
+            CrossSection {
+                station: comp_dists[k],
+                x: vec![0.0, 20.0, 100.0, 106.0, 124.0, 131.5, 231.5, 251.5],
+                y: vec![z0 + 35.0, z0 + 8.0, z0 + 4.0, z0, z0, z0 + 5.0, z0 + 10.0, z0 + 35.0],
+                n_stations: vec![0.0, 100.0, 131.5],
+                n_values: vec![n_lob, n_ch, n_rob],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let comp_profiles: &[(f64, [f64; 19])] = &[
+        (200.0, [15.5265, 15.3375, 15.1046, 14.7727, 13.8965, 11.2121, 9.2440, 7.2418, 5.2414, 3.2414, 3.8830, 3.8545, 3.8045, 3.7545, 3.7045, 3.6545, 3.6045, 3.5545, 3.5045]),
+        (600.0, [17.5692, 17.3156, 16.9972, 16.5308, 15.3846, 12.2803, 10.1362, 8.0742, 6.0443, 4.0291, 6.4207, 6.3975, 6.3471, 6.2970, 6.2470, 6.1973, 6.1475, 6.0975, 6.0472]),
+        (1500.0, [20.0899, 19.8373, 19.5220, 19.0713, 17.6393, 14.0194, 11.6834, 9.5023, 7.3908, 5.3176, 9.0079, 9.0187, 8.9679, 8.9176, 8.8678, 8.8185, 8.7692, 8.7192, 8.6687]),
+        (3500.0, [23.0294, 22.8218, 22.5849, 22.3165, 20.8504, 16.8461, 14.2671, 11.9090, 9.6606, 7.4800, 12.0531, 12.1151, 12.0644, 12.0142, 11.9643, 11.9149, 11.8655, 11.8155, 11.7650]),
+        (7500.0, [26.2502, 26.0424, 25.8182, 25.5747, 23.6065, 19.6578, 17.0567, 14.6780, 12.4034, 15.7997, 16.1557, 16.2752, 16.2248, 16.1746, 16.1246, 16.0748, 16.0250, 15.9749, 15.9246]),
+        (12000.0, [28.8549, 28.6300, 28.3901, 28.1327, 25.5744, 21.4790, 18.8501, 16.4499, 18.7755, 19.4867, 19.7598, 19.9283, 19.8782, 19.8281, 19.7782, 19.7283, 19.6784, 19.6284, 19.5783]),
+    ];
+    for (p_idx, &(q, expected)) in comp_profiles.iter().enumerate() {
+        let res = solve_mixed(
+            &comp_secs,
+            q,
+            0.0005,
+            0.0005,
+            Some(comp_left.clone()),
+            Some(comp_right.clone()),
+        );
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A14_compound_jump P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+
+    // 3. lad_A14_double_chute: two steep chutes and two hydraulic jumps (MIX_NEXT restart).
+    let mut dbl_slopes = vec![0.0005; 3];
+    dbl_slopes.extend(std::iter::repeat_n(0.025, 4));
+    dbl_slopes.extend(std::iter::repeat_n(0.0005, 6));
+    dbl_slopes.extend(std::iter::repeat_n(0.028, 4));
+    dbl_slopes.extend(std::iter::repeat_n(0.0005, 7));
+    let mut dbl_lens = vec![150.0; 3];
+    dbl_lens.extend(std::iter::repeat_n(75.0, 4));
+    dbl_lens.extend(std::iter::repeat_n(100.0, 6));
+    dbl_lens.extend(std::iter::repeat_n(75.0, 4));
+    dbl_lens.extend(std::iter::repeat_n(100.0, 7));
+    let mut dbl_dists = vec![0.0; 25];
+    let mut dbl_invs = vec![0.0_f64; 25];
+    for k in (0..24).rev() {
+        dbl_dists[k] = dbl_dists[k + 1] + dbl_lens[k];
+        dbl_invs[k] = dbl_invs[k + 1] + dbl_slopes[k] * dbl_lens[k];
+    }
+    let dbl_secs: Vec<CrossSection> = (0..25)
+        .map(|k| {
+            let z0 = (dbl_invs[k] * 10000.0).round() / 10000.0;
+            let n_val = if (3..=7).contains(&k) || (13..=17).contains(&k) { 0.016 } else { 0.028 };
+            let ws = 2.0 * 25.0;
+            CrossSection {
+                station: dbl_dists[k],
+                x: vec![0.0, ws, ws + 20.0, 2.0 * ws + 20.0],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![n_val],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let dbl_profiles: &[(f64, [f64; 25])] = &[
+        (300.0, [19.9588, 19.6941, 19.3073, 18.3408, 15.7065, 13.8078, 11.9261, 12.3121, 12.2419, 12.0882, 11.9075, 11.6804, 11.3451, 10.5448, 7.6445, 5.5235, 3.4178, 4.5304, 4.5047, 4.4546, 4.4046, 4.3546, 4.3046, 4.2546, 4.2045]),
+        (800.0, [21.9109, 21.5574, 21.0330, 19.8274, 16.8133, 14.7586, 12.7998, 14.3193, 14.2281, 14.0251, 13.7854, 13.4827, 13.0322, 12.0299, 8.7302, 6.4481, 4.2642, 7.3899, 7.3644, 7.3143, 7.2643, 7.2143, 7.1642, 7.1142, 7.0641]),
+        (1800.0, [24.3374, 23.8997, 23.2479, 21.8100, 18.4248, 16.2072, 14.1432, 12.1490, 16.6889, 16.4389, 16.1436, 15.7709, 15.2171, 14.0035, 10.3190, 7.8674, 10.7411, 10.9188, 10.8934, 10.8434, 10.7933, 10.7432, 10.6931, 10.6430, 10.5930]),
+        (3500.0, [27.0829, 26.5702, 25.8070, 24.1552, 20.4314, 18.0593, 15.8880, 13.8115, 19.4641, 19.1717, 18.8265, 18.3914, 17.7459, 16.3552, 12.3035, 9.6906, 14.6987, 14.8672, 14.8420, 14.7919, 14.7419, 14.6918, 14.6418, 14.5917, 14.5417]),
+        (6000.0, [29.9511, 29.3740, 28.5165, 26.6759, 22.6538, 20.1427, 17.8720, 15.7172, 22.3590, 22.0301, 21.6423, 21.1545, 20.4332, 18.8759, 14.5061, 18.4495, 18.7768, 18.9443, 18.9193, 18.8692, 18.8191, 18.7690, 18.7189, 18.6688, 18.6187]),
+    ];
+    for (p_idx, &(q, expected)) in dbl_profiles.iter().enumerate() {
+        let res = solve_mixed(&dbl_secs, q, 0.0005, 0.0005, None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A14_double_chute P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+        // Verify both supercritical chutes and both subcritical reaches downstream of each jump.
+        assert!(
+            res.wsel[5] < res.critical_wsel[5]
+                && res.wsel[10] > res.critical_wsel[10]
+                && res.wsel[14] < res.critical_wsel[14]
+                && res.wsel[20] > res.critical_wsel[20]
+        );
+    }
+
+    // 4. lad_A14_width_and_ce_jump: varying width, C&E coefficients, and M1 backwater tailwater.
+    let mut wce_slopes = vec![0.0005; 4];
+    wce_slopes.extend(std::iter::repeat_n(0.025, 6));
+    wce_slopes.extend(std::iter::repeat_n(0.0005, 8));
+    let mut wce_lens = vec![150.0; 4];
+    wce_lens.extend(std::iter::repeat_n(80.0, 6));
+    wce_lens.extend(std::iter::repeat_n(100.0, 8));
+    let wce_widths = [
+        26.0, 26.0, 24.0, 20.0,
+        18.0, 16.0, 16.0, 18.0, 22.0, 24.0,
+        26.0, 28.0, 28.0, 26.0, 24.0, 24.0, 26.0, 26.0, 26.0,
+    ];
+    let wce_ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ];
+    let mut wce_dists = vec![0.0; 19];
+    let mut wce_invs = vec![0.0_f64; 19];
+    for k in (0..18).rev() {
+        wce_dists[k] = wce_dists[k + 1] + wce_lens[k];
+        wce_invs[k] = wce_invs[k + 1] + wce_slopes[k] * wce_lens[k];
+    }
+    let wce_secs: Vec<CrossSection> = (0..19)
+        .map(|k| {
+            let z0 = (wce_invs[k] * 10000.0).round() / 10000.0;
+            let bw = wce_widths[k];
+            let ws = 1.5 * 25.0;
+            let n_val = if (4..=10).contains(&k) { 0.016 } else { 0.026 };
+            let (exp, contr) = wce_ec[k];
+            CrossSection {
+                station: wce_dists[k],
+                x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![n_val],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(contr),
+                coeff_expansion: Some(exp),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let wce_profiles: &[(f64, [f64; 19])] = &[
+        (300.0, [16.0149, 15.9054, 15.7535, 15.4411, 14.3412, 11.7199, 9.6105, 7.4606, 5.3048, 3.2945, 4.4667, 4.4536, 4.4256, 4.3861, 4.3399, 4.3034, 4.2779, 4.2477, 4.2180]),
+        (900.0, [18.6261, 18.4940, 18.2903, 17.8243, 16.2158, 13.3544, 11.0246, 8.6424, 6.2427, 7.9469, 8.0492, 8.0400, 8.0130, 7.9676, 7.9151, 7.8802, 7.8604, 7.8307, 7.8012]),
+        (2000.0, [21.6181, 21.4677, 21.2153, 20.6014, 18.4871, 15.4525, 12.9193, 10.2942, 7.6179, 12.0800, 12.1717, 12.1655, 12.1386, 12.0876, 12.0293, 11.9953, 11.9801, 11.9505, 11.9211]),
+        (4000.0, [25.2535, 25.0854, 24.7816, 24.0111, 21.3595, 18.1693, 15.4325, 12.5599, 16.9120, 17.0929, 17.1834, 17.1798, 17.1528, 17.0963, 17.0326, 16.9994, 16.9883, 16.9589, 16.9296]),
+        (7000.0, [29.0959, 28.9125, 28.5613, 27.6473, 24.4623, 21.1500, 18.2327, 15.1430, 22.2261, 22.3829, 22.4747, 22.4733, 22.4462, 22.3850, 22.3170, 22.2845, 22.2766, 22.2474, 22.2182]),
+    ];
+    for (p_idx, &(q, expected)) in wce_profiles.iter().enumerate() {
+        let res = solve_mixed(&wce_secs, q, 0.0005, 0.0003, None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A14_width_and_ce_jump P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+}

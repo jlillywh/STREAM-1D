@@ -20,7 +20,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] A11 | Flow change along the reach | Two flow changes, with the coefficients and overbanks of A05.
 - [x] A12 | Critical depth | Critical depth itself on rectangular, trapezoidal and compound sections, including two energy minima.
 - [x] A13 | Supercritical flow | Steep slope, supercritical regime, upstream level given.
-- [ ] A14 | Mixed flow with a hydraulic jump | Mild to steep to mild; mixed regime; jump between sections.
+- [x] A14 | Mixed flow with a hydraulic jump | Mild to steep to mild; mixed regime; jump between sections.
 
 ## B. Bridges (subcritical, on the A05 channel, unless the step says otherwise)
 - [ ] B01 | Opening without piers, low flow, energy method | Deck high above the water.
