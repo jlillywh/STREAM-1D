@@ -4776,6 +4776,7 @@ def _build_b_a05_bridge_case(
     reach_scale: float = 1.0,
     n_ch: float = 0.032,
     bridge_span_len: float = 80.0,
+    custom_deck: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]] | None = None,
     work_root: Path = WORK_ROOT,
 ) -> Path:
     """Build a Stage B bridge model on the A05 meandering compound channel."""
@@ -4815,10 +4816,16 @@ def _build_b_a05_bridge_case(
     z_hi = round(z_br + high_chord_offset, 4)
     z_emb_base = round(z_br - 5.0, 4)
     x_end = 384.0
-    deck_x = (0.0, open_left, open_left, open_right, open_right, x_end)
-    deck_high = (z_hi, z_hi, z_hi, z_hi, z_hi, z_hi)
-    deck_low = (z_emb_base, z_emb_base, z_lo, z_lo, z_emb_base, z_emb_base)
-    ineff_trig = round(z_hi - 0.5, 4)
+    if custom_deck is not None:
+        deck_x = custom_deck[0]
+        deck_high = tuple(round(z_br + dh, 4) for dh in custom_deck[1])
+        deck_low = tuple(round(z_br + dl, 4) for dl in custom_deck[2])
+        ineff_trig = round(min(deck_high) - 0.5, 4)
+    else:
+        deck_x = (0.0, open_left, open_left, open_right, open_right, x_end)
+        deck_high = (z_hi, z_hi, z_hi, z_hi, z_hi, z_hi)
+        deck_low = (z_emb_base, z_emb_base, z_lo, z_lo, z_emb_base, z_emb_base)
+        ineff_trig = round(z_hi - 0.5, 4)
 
     sections: list[CrossSection] = []
     for k in range(n_sec):
@@ -5493,6 +5500,91 @@ def build_b09(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b10(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B10: Pressure and weir flow (level and sagging road, low and high submergence)."""
+    pier4 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),)
+    # Sagging road: dips over LOB to +8.2 ft and ROB to +8.8 ft, rises to +10.5 ft across bridge.
+    sag_deck = (
+        (0.0, 40.0, 80.0, 120.0, 140.0, 140.0, 184.0, 184.0, 230.0, 290.0, 350.0, 384.0),
+        (11.5, 9.6, 8.2, 9.4, 10.5, 10.5, 10.5, 10.5, 9.5, 8.8, 10.0, 12.0),
+        (-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0),
+    )
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B10_level_free",
+            "B10 Pressure and Weir Flow - Level Road, Low Submergence",
+            "B10_LvFr",
+            stem="B10",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.0,
+            flows=[1500.0, 3000.0, 5500.0, 9000.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B10_level_submerged",
+            "B10 Pressure and Weir Flow - Level Road, High Submergence",
+            "B10_LvSb",
+            stem="B10",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.0,
+            flows=[1500.0, 3000.0, 5500.0, 9000.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            s0=0.0006,
+            dn_slope=0.00008,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B10_sagging_free",
+            "B10 Pressure and Weir Flow - Sagging Road With Pier, Low Submergence",
+            "B10_SgFr",
+            stem="B10",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.5,
+            custom_deck=sag_deck,
+            piers=pier4,
+            flows=[1500.0, 3000.0, 5500.0, 9000.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B10_sagging_submerged",
+            "B10 Pressure and Weir Flow - Sagging Road With Pier, High Submergence",
+            "B10_SgSb",
+            stem="B10",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.5,
+            custom_deck=sag_deck,
+            piers=pier4,
+            flows=[1500.0, 3000.0, 5500.0, 9000.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            s0=0.0006,
+            dn_slope=0.00008,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5519,6 +5611,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B07": build_b07,
     "B08": build_b08,
     "B09": build_b09,
+    "B10": build_b10,
 }
 
 

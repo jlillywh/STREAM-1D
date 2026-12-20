@@ -1977,11 +1977,9 @@ impl FourSectionBridge<'_> {
             any_wet = true;
             let h0 = (energy - wy0).max(0.0);
             let h1 = (energy - wy1).max(0.0);
-            let q_free = if (h1 - h0).abs() > 1e-12 {
-                self.weir_coeff * len * 0.4 * (h1.powf(2.5) - h0.powf(2.5)) / (h1 - h0)
-            } else {
-                self.weir_coeff * len * (0.5 * (h0 + h1)).powf(1.5)
-            };
+            // HEC-RAS B_WEIR evaluates free weir flow on each wetted linear crest segment from
+            // segment length and average head `H_mid = 0.5 * (h0 + h1)` (`Q_free = C * L * H_mid^1.5`).
+            let q_free = self.weir_coeff * len * (0.5 * (h0 + h1)).powf(1.5);
             let crest_mid = 0.5 * (wy0 + wy1);
             let sub = effective_weir_submergence(energy, tailwater, eg_down, crest_mid);
             let q = q_free * bradley_weir_submergence_factor(sub);

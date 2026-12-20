@@ -4953,3 +4953,106 @@ fn ladder_b09_pressure_flow() {
         }
     }
 }
+
+/// Step B10: Pressure and weir flow (level road and sagging multi-segment road with pier,
+/// low and high tailwater submergence including Bradley submergence and Energy transition).
+/// Every section of all 20 profiles (200 sections) matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b10_pressure_and_weir() {
+    let sag_x = [0.0, 40.0, 80.0, 120.0, 140.0, 140.0, 184.0, 184.0, 230.0, 290.0, 350.0, 384.0];
+    let sag_hi_off = [11.5, 9.6, 8.2, 9.4, 10.5, 10.5, 10.5, 10.5, 9.5, 8.8, 10.0, 12.0];
+    let sag_lo_off = [-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0];
+    let z_br = 10.936_f64;
+
+    let cases: &[(&str, f64, bool, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B10_level_free",
+            0.0006,
+            false,
+            &[
+                (1500.0, [19.5819, 19.4208, 19.2697, 18.7657, 18.4698, 18.4006, 18.2095, 18.0166, 17.8305, 17.6389]),
+                (3000.0, [21.9459, 21.8157, 21.6914, 21.6330, 20.0165, 20.2304, 20.0400, 19.8462, 19.6600, 19.4687]),
+                (5500.0, [23.8184, 23.6349, 23.4525, 23.3652, 22.6335, 22.4844, 22.2943, 22.0999, 21.9135, 21.7223]),
+                (9000.0, [25.8879, 25.6586, 25.4252, 25.3122, 25.1442, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+                (14000.0, [28.9538, 28.7287, 28.4995, 28.3888, 28.1095, 27.9605, 27.7709, 27.5759, 27.3896, 27.1986]),
+            ],
+        ),
+        (
+            "lad_B10_level_submerged",
+            0.00008,
+            false,
+            &[
+                (1500.0, [21.3201, 21.2759, 21.2360, 21.2178, 20.6863, 20.6578, 20.6249, 20.5944, 20.5676, 20.5425]),
+                (3000.0, [24.0960, 24.0503, 24.0071, 23.9871, 23.8485, 23.8234, 23.7936, 23.7648, 23.7389, 23.7138]),
+                (5500.0, [28.0449, 28.0032, 27.9630, 27.9440, 27.9001, 27.8768, 27.8487, 27.8210, 27.7956, 27.7706]),
+                (9000.0, [32.6041, 32.5655, 32.5276, 32.5096, 32.4887, 32.4665, 32.4394, 32.4123, 32.3873, 32.3624]),
+                (14000.0, [38.0925, 38.0561, 38.0199, 38.0027, 37.9811, 37.9597, 37.9333, 37.9067, 37.8819, 37.8571]),
+            ],
+        ),
+        (
+            "lad_B10_sagging_free",
+            0.0006,
+            true,
+            &[
+                (1500.0, [19.6154, 19.4594, 19.3134, 19.2450, 18.4698, 18.4006, 18.2095, 18.0166, 17.8305, 17.6389]),
+                (3000.0, [21.8568, 21.7195, 21.5882, 21.5264, 20.3797, 20.2304, 20.0400, 19.8462, 19.6600, 19.4687]),
+                (5500.0, [23.5941, 23.3901, 23.1857, 23.0873, 22.6335, 22.4844, 22.2943, 22.0999, 21.9135, 21.7223]),
+                (9000.0, [25.8654, 25.6341, 25.3986, 25.2846, 25.1442, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+                (14000.0, [28.8922, 28.6633, 28.4298, 28.3170, 28.1095, 27.9605, 27.7709, 27.5759, 27.3896, 27.1986]),
+            ],
+        ),
+        (
+            "lad_B10_sagging_submerged",
+            0.00008,
+            true,
+            &[
+                (1500.0, [21.1200, 21.0700, 21.0249, 21.0043, 20.6863, 20.6578, 20.6249, 20.5944, 20.5676, 20.5425]),
+                (3000.0, [24.0566, 24.0100, 23.9662, 23.9458, 23.8485, 23.8234, 23.7936, 23.7648, 23.7389, 23.7138]),
+                (5500.0, [28.0344, 27.9926, 27.9523, 27.9333, 27.9001, 27.8768, 27.8487, 27.8210, 27.7956, 27.7706]),
+                (9000.0, [32.6039, 32.5654, 32.5274, 32.5094, 32.4887, 32.4665, 32.4394, 32.4123, 32.3873, 32.3624]),
+                (14000.0, [38.0956, 38.0592, 38.0230, 38.0058, 37.9811, 37.9597, 37.9333, 37.9067, 37.8819, 37.8571]),
+            ],
+        ),
+    ];
+
+    for &(name, dn_slope, is_sag, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inputs = stage_b_a05_bridge_inputs_ex(
+                q, 140.0, 184.0, 3, 0.0006, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 7.5, 10.0, 0,
+            );
+            inputs.downstream_bc_slope = Some(dn_slope);
+            if is_sag {
+                let d_x = sag_x.to_vec();
+                let d_hi: Vec<f64> = sag_hi_off.iter().map(|d| ((z_br + d) * 10000.0).round() / 10000.0).collect();
+                let d_lo: Vec<f64> = sag_lo_off.iter().map(|d| ((z_br + d) * 10000.0).round() / 10000.0).collect();
+                let trig = ((z_br + 8.2 - 0.5) * 10000.0).round() / 10000.0;
+                for k in [3, 4] {
+                    if let Some(ref mut ineff) = inputs.cross_sections[k].ineffective_flow_areas {
+                        for b in &mut ineff.left_blocks {
+                            b.elevation = trig;
+                        }
+                    }
+                }
+                inputs.bridge_deck_stations = Some(vec![d_x.clone()]);
+                inputs.bridge_deck_high_elevations = Some(vec![d_hi.clone()]);
+                inputs.bridge_deck_low_elevations = Some(vec![d_lo.clone()]);
+                inputs.bridge_deck_stations_downstream = Some(vec![d_x]);
+                inputs.bridge_deck_high_elevations_downstream = Some(vec![d_hi]);
+                inputs.bridge_deck_low_elevations_downstream = Some(vec![d_lo]);
+                inputs.bridge_pier_stations = Some(vec![vec![162.0]]);
+                inputs.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+                inputs.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0]]]);
+                inputs.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+            }
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}
