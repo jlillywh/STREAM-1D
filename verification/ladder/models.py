@@ -4140,6 +4140,244 @@ def build_a12(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _write_a13_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    boundaries: Sequence[BoundarySpec],
+    *,
+    critical_method: str = "Secant",
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A13"
+    river = "SuperChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        regime="Supercritical",
+        critical_method=critical_method,
+    )
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a13_known_ws(work_root: Path = WORK_ROOT) -> Path:
+    """A13 case 1: Steep trapezoidal chute with upstream Known WS (alternating S2 drawdown and S3 rising)."""
+    n_sec = 11
+    dx = 100.0
+    s0 = 0.02
+    z_down = 10.0
+    bw, ss, depth, n_val = 20.0, 2.0, 25.0, 0.015
+    total_w = bw + 2.0 * ss * depth
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    z_up = round(z_down + s0 * (n_sec - 1) * dx, 4)
+    flows = [400.0, 900.0, 1800.0, 3200.0, 5500.0, 9000.0]
+    up_depths = [1.45, 1.35, 3.60, 2.80, 6.80, 5.00]
+    bcs = [BoundarySpec(up_type=1, up_val=round(z_up + d, 4), dn_type=0) for d in up_depths]
+    return _write_a13_project(
+        work_root / "lad_A13_known_ws",
+        "A13 Supercritical - Upstream Known WS (S2 and S3)",
+        "A13_Known",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a13_normal_and_crit_bc(work_root: Path = WORK_ROOT) -> Path:
+    """A13 case 2: Steep trapezoidal chute with upstream Normal Depth (P1..P3) and Critical Depth (P4..P6) BCs."""
+    n_sec = 11
+    dx = 100.0
+    s0 = 0.02
+    z_down = 10.0
+    bw, ss, depth, n_val = 20.0, 2.0, 25.0, 0.015
+    total_w = bw + 2.0 * ss * depth
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    flows = [400.0, 1800.0, 6000.0, 400.0, 1800.0, 6000.0]
+    bcs = [
+        BoundarySpec(up_type=3, up_val=s0, dn_type=0),
+        BoundarySpec(up_type=3, up_val=s0, dn_type=0),
+        BoundarySpec(up_type=3, up_val=s0, dn_type=0),
+        BoundarySpec(up_type=2, dn_type=0),
+        BoundarySpec(up_type=2, dn_type=0),
+        BoundarySpec(up_type=2, dn_type=0),
+    ]
+    return _write_a13_project(
+        work_root / "lad_A13_normal_and_crit_bc",
+        "A13 Supercritical - Upstream Normal and Critical BCs",
+        "A13_NormCr",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a13_slope_and_ce(work_root: Path = WORK_ROOT) -> Path:
+    """A13 case 3: Steep varying-width and slope-break chute with contraction and expansion losses."""
+    # Slopes between consecutive sections: steep 0.015 -> steeper 0.030 -> less steep 0.012
+    reach_slopes = [0.015, 0.015, 0.015, 0.030, 0.030, 0.030, 0.030, 0.012, 0.012, 0.012]
+    reach_lens = [100.0, 100.0, 80.0, 80.0, 100.0, 120.0, 120.0, 100.0, 100.0, 100.0]
+    widths = [24.0, 24.0, 20.0, 16.0, 14.0, 16.0, 20.0, 24.0, 26.0, 24.0, 22.0]
+    ns = [0.015, 0.015, 0.016, 0.016, 0.015, 0.015, 0.017, 0.018, 0.018, 0.017, 0.016]
+    ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ]
+    n_sec = len(widths)
+    dists = [0.0] * n_sec
+    inverts = [10.0] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        dists[k] = dists[k + 1] + reach_lens[k]
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k]
+
+    ss, depth = 1.5, 25.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        bw = widths[k]
+        L = reach_lens[k] if k < n_sec - 1 else 0.0
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        total_w = bw + 2.0 * ss * depth
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dists[k]))}",
+                lengths=(L, L, L),
+                sta_elev=pts,
+                mann=[(0.0, ns[k])],
+                banks=(0.0, total_w),
+                exp_contr=ec[k],
+            )
+        )
+    flows = [300.0, 800.0, 1800.0, 3500.0, 6500.0, 10000.0]
+    bcs = [BoundarySpec(up_type=3, up_val=reach_slopes[0], dn_type=0) for _ in flows]
+    return _write_a13_project(
+        work_root / "lad_A13_slope_and_ce",
+        "A13 Supercritical - Slope Breaks and Contraction/Expansion",
+        "A13_SlpCE",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a13_compound_steep(work_root: Path = WORK_ROOT) -> Path:
+    """A13 case 4: Steep asymmetric compound channel with overbank n and unequal L/Ch/R reach lengths."""
+    n_sec = 11
+    s0 = 0.02
+    z_down = 10.0
+    reach_lens = [
+        (115.0, 100.0, 85.0),
+        (115.0, 100.0, 85.0),
+        (110.0, 100.0, 90.0),
+        (100.0, 100.0, 100.0),
+        (90.0, 100.0, 110.0),
+        (85.0, 100.0, 115.0),
+        (85.0, 100.0, 115.0),
+        (95.0, 100.0, 105.0),
+        (105.0, 100.0, 95.0),
+        (115.0, 100.0, 85.0),
+        (0.0, 0.0, 0.0),
+    ]
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * 100.0
+        z0 = round(z_down + s0 * dist, 4)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=20.0,
+            ch_side_slope=1.5,
+            left_bank_height=4.0,
+            right_bank_height=5.0,
+            lob_width=80.0,
+            rob_width=100.0,
+            lob_rise=4.0,
+            rob_rise=5.0,
+            wall_run=20.0,
+            total_depth=35.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(dist))}",
+                lengths=reach_lens[k],
+                sta_elev=pts,
+                mann=[(0.0, 0.040), (banks[0], 0.015), (banks[1], 0.045)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    flows = [200.0, 600.0, 1500.0, 4000.0, 10000.0, 20000.0]
+    bcs = [BoundarySpec(up_type=3, up_val=s0, dn_type=0) for _ in flows]
+    return _write_a13_project(
+        work_root / "lad_A13_compound_steep",
+        "A13 Supercritical - Asymmetric Compound Channel",
+        "A13_Comp",
+        sections,
+        flows,
+        bcs,
+    )
+
+
+def build_a13(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A13: Supercritical flow on steep prismatic, slope-break/C&E, and compound channels."""
+    return [
+        build_a13_known_ws(work_root=work_root),
+        build_a13_normal_and_crit_bc(work_root=work_root),
+        build_a13_slope_and_ce(work_root=work_root),
+        build_a13_compound_steep(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -4154,6 +4392,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A10": build_a10,
     "A11": build_a11,
     "A12": build_a12,
+    "A13": build_a13,
     "A16": build_a16,
 }
 

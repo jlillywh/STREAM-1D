@@ -3790,6 +3790,20 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         })
         .collect();
     let step_reach = |i: usize| step_reaches[i];
+    // HEC-RAS reads contraction/expansion coefficients from the cross section being computed
+    // (`target` = `xs2`: upstream section `i` in subcritical flow, downstream section `i + 1` in
+    // supercritical flow), while reach lengths always belong to interval `i`.
+    let step_reach_to = |interval: usize, target: usize| -> StepReach {
+        let mut r = step_reaches[interval];
+        if let Some(xs) = densified_xs[target]
+            .as_ref()
+            .filter(|xs| xs.coeff_contraction.is_some() || xs.coeff_expansion.is_some())
+        {
+            r.contraction = xs.coeff_contraction.unwrap_or(c_contraction);
+            r.expansion = xs.coeff_expansion.unwrap_or(c_expansion);
+        }
+        r
+    };
     let mut unbalanced_nodes = std::collections::BTreeSet::new();
     let mut min_error_nodes = std::collections::BTreeSet::new();
 
@@ -4567,7 +4581,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         ycs[i + 1],
                         densified_q[i].abs(),
                         densified_q[i + 1].abs(),
-                        &step_reach(i),
+                        &step_reach_to(i, i + 1),
                         true,
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
@@ -4738,7 +4752,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         sup_ycs[i + 1],
                         densified_q[i].abs(),
                         densified_q[i + 1].abs(),
-                        &step_reach(i),
+                        &step_reach_to(i, i + 1),
                         false,
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
@@ -5027,7 +5041,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     sup_ycs[outlet],
                     densified_q[inlet].abs(),
                     densified_q[outlet].abs(),
-                    &step_reach(interval),
+                    &step_reach_to(interval, outlet),
                     false,
                     structure_adjacent_indices.contains(&inlet),
                     structure_adjacent_indices.contains(&outlet),
@@ -11419,6 +11433,73 @@ mod tests {
         assert!(
             (wc_par - wc_sec).abs() < 0.01 && wc_par < 140.0,
             "CRIT_PAR HV>15 fallback must match CRIT_SEC: par={wc_par:.4} ft vs sec={wc_sec:.4} ft"
+        );
+    }
+
+    #[test]
+    fn supercritical_step_uses_computed_downstream_section_ce_coefficients() {
+        // Supercritical standard step solves the downstream section (xs2) from upstream (xs1),
+        // so HEC-RAS reads C_c / C_e from the computed downstream section.
+        // Note: HEC-RAS applies C_e when velocity head decreases downstream (decelerating flow,
+        // e.g. narrowing supercritical chute 24 -> 14 ft) and C_c when velocity head increases
+        // downstream (accelerating flow, e.g. widening steep chute 14 -> 24 ft).
+        let make_xs = |sta: f64, z0: f64, bw: f64, cc: f64, ce: f64| {
+            let ss = 1.5;
+            let d = 25.0;
+            let ws = ss * d;
+            CrossSection {
+                station: sta,
+                x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                y: vec![z0 + d, z0, z0, z0 + d],
+                n_stations: vec![0.0],
+                n_values: vec![0.015],
+                unit_system: UnitSystem::USCustomary,
+                coeff_contraction: Some(cc),
+                coeff_expansion: Some(ce),
+                ..Default::default()
+            }
+        };
+        let solve = |bw_up: f64, bw_dn: f64, s0: f64, up_ce: (f64, f64), dn_ce: (f64, f64)| {
+            solve_steady(&SteadyInputs {
+                cross_sections: vec![
+                    make_xs(100.0, 10.0 + 100.0 * s0, bw_up, up_ce.0, up_ce.1),
+                    make_xs(0.0, 10.0, bw_dn, dn_ce.0, dn_ce.1),
+                ],
+                flow_rate: 3500.0,
+                regime: 1,
+                upstream_bc_type: Some(2),
+                upstream_bc_slope: Some(s0),
+                std_step_tol: Some(0.0001),
+                critical_tol: Some(0.0001),
+                ..Default::default()
+            })
+            .wsel[1]
+        };
+
+        // 1. Decelerating supercritical flow (24 -> 14 ft): hv_dn < hv_up, so downstream C_e applies.
+        let ce_dn05_up03 = solve(24.0, 14.0, 0.02, (0.1, 0.3), (0.1, 0.5));
+        let ce_dn05_up05 = solve(24.0, 14.0, 0.02, (0.1, 0.5), (0.1, 0.5));
+        let ce_dn01_up05 = solve(24.0, 14.0, 0.02, (0.1, 0.5), (0.1, 0.1));
+        assert!(
+            (ce_dn05_up03 - ce_dn05_up05).abs() < 1e-9,
+            "supercritical step must use downstream C_e=0.5 regardless of upstream C_e: {ce_dn05_up03:.6} vs {ce_dn05_up05:.6}"
+        );
+        assert!(
+            ce_dn05_up03 > ce_dn01_up05 + 0.05,
+            "larger downstream C_e=0.5 must raise decelerating supercritical WSEL vs C_e=0.1: {ce_dn05_up03:.4} vs {ce_dn01_up05:.4}"
+        );
+
+        // 2. Accelerating supercritical flow (14 -> 24 ft): hv_dn > hv_up, so downstream C_c applies.
+        let cc_dn03_up01 = solve(14.0, 24.0, 0.03, (0.1, 0.3), (0.3, 0.3));
+        let cc_dn03_up03 = solve(14.0, 24.0, 0.03, (0.3, 0.3), (0.3, 0.3));
+        let cc_dn01_up03 = solve(14.0, 24.0, 0.03, (0.3, 0.3), (0.1, 0.3));
+        assert!(
+            (cc_dn03_up01 - cc_dn03_up03).abs() < 1e-9,
+            "supercritical step must use downstream C_c=0.3 regardless of upstream C_c: {cc_dn03_up01:.6} vs {cc_dn03_up03:.6}"
+        );
+        assert!(
+            cc_dn03_up01 > cc_dn01_up03 + 0.005,
+            "larger downstream C_c=0.3 must raise accelerating supercritical WSEL vs C_c=0.1: {cc_dn03_up01:.4} vs {cc_dn01_up03:.4}"
         );
     }
 }

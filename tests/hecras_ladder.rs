@@ -3472,3 +3472,204 @@ fn ladder_a12_critical_depth() {
         }
     }
 }
+
+/// Step A13: Supercritical flow on steep prismatic, slope-break/C&E, and asymmetric compound
+/// channels with upstream Known WS (S2 drawdown and S3 rising), Normal Depth, and Critical Depth
+/// boundary conditions. Every section of all 24 profiles (264 sections) matches HEC-RAS 7.0.2
+/// within 0.01 ft.
+#[test]
+fn ladder_a13_supercritical_flow() {
+    let make_trap_reach = |n_sec: usize, dx: f64, s0: f64, z_down: f64, bw: f64, ss: f64, depth: f64, n_val: f64| -> Vec<CrossSection> {
+        let ws = ss * depth;
+        (0..n_sec)
+            .map(|k| {
+                let dist = (n_sec - 1 - k) as f64 * dx;
+                let z0 = ((z_down + s0 * dist) * 10000.0).round() / 10000.0;
+                CrossSection {
+                    station: dist,
+                    x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                    y: vec![z0 + depth, z0, z0, z0 + depth],
+                    n_stations: vec![0.0],
+                    n_values: vec![n_val],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![false; 4]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+
+    let solve_sup = |sections: &[CrossSection],
+                     q: f64,
+                     up_bc_type: i32,
+                     up_wsel: Option<f64>,
+                     up_slope: Option<f64>,
+                     left_lens: Option<Vec<f64>>,
+                     right_lens: Option<Vec<f64>>| {
+        let mut inputs = SteadyInputs::default();
+        inputs.cross_sections = sections.to_vec();
+        inputs.flow_rate = q;
+        inputs.flow_rates = Some(vec![q; sections.len()]);
+        inputs.regime = 1;
+        inputs.upstream_bc_type = Some(up_bc_type);
+        inputs.upstream_wsel = up_wsel;
+        inputs.upstream_bc_slope = up_slope;
+        inputs.reach_lengths_left = left_lens;
+        inputs.reach_lengths_right = right_lens;
+        inputs.critical_depth_method = Some(2);
+        inputs.std_step_tol = Some(0.0001);
+        inputs.critical_tol = Some(0.0001);
+        inputs.max_std_step_trials = Some(40);
+        inputs.calc_critical_always = Some(true);
+        solve_steady(&inputs)
+    };
+
+    // 1. lad_A13_known_ws: S2 drawdown and S3 rising profiles from upstream Known WS.
+    let trap_secs = make_trap_reach(11, 100.0, 0.02, 10.0, 20.0, 2.0, 25.0, 0.015);
+    let known_profiles: &[(f64, f64, [f64; 11])] = &[
+        (400.0, 31.45, [31.4500, 29.2750, 27.2344, 25.2217, 23.2175, 21.2161, 19.2156, 17.2155, 15.2154, 13.2154, 11.2154]),
+        (900.0, 31.35, [31.3500, 29.6310, 27.8031, 25.8887, 23.9252, 21.9395, 19.9449, 17.9469, 15.9476, 13.9478, 11.9480]),
+        (1800.0, 33.60, [33.6000, 31.3349, 29.1852, 27.0915, 25.0300, 22.9883, 20.9596, 18.9396, 16.9255, 14.9155, 12.9085]),
+        (3200.0, 32.80, [32.8000, 31.0614, 29.2812, 27.4600, 25.6005, 23.7076, 21.7870, 19.8446, 17.8857, 15.9145, 13.9346]),
+        (5500.0, 36.80, [36.8000, 34.4734, 32.2416, 30.0682, 27.9343, 25.8285, 23.7436, 21.6747, 19.6182, 17.5716, 15.5330]),
+        (9000.0, 35.00, [35.0000, 33.2313, 31.4435, 29.6365, 27.8105, 25.9658, 24.1032, 22.2237, 20.3284, 18.4188, 16.4963]),
+    ];
+    for (p_idx, &(q, up_ws, expected)) in known_profiles.iter().enumerate() {
+        let res = solve_sup(&trap_secs, q, 0, Some(up_ws), None, None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A13_known_ws P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+
+    // 2. lad_A13_normal_and_crit_bc: P1..P3 upstream Normal Depth (S=0.02), P4..P6 upstream Critical Depth.
+    let norm_crit_profiles: &[(f64, i32, Option<f64>, [f64; 11])] = &[
+        (400.0, 2, Some(0.02), [31.2151, 29.2154, 27.2154, 25.2154, 23.2154, 21.2154, 19.2154, 17.2154, 15.2154, 13.2154, 11.2154]),
+        (1800.0, 2, Some(0.02), [32.8896, 30.8901, 28.8905, 26.8906, 24.8907, 22.8908, 20.8908, 18.8908, 16.8908, 14.8908, 12.8908]),
+        (6000.0, 2, Some(0.02), [35.5776, 33.5780, 31.5782, 29.5784, 27.5786, 25.5787, 23.5788, 21.5788, 19.5789, 17.5789, 15.5790]),
+        (400.0, 1, None, [32.1453, 29.2752, 27.2344, 25.2217, 23.2176, 21.2161, 19.2156, 17.2155, 15.2154, 13.2154, 11.2154]),
+        (1800.0, 1, None, [35.2537, 31.7245, 29.3976, 27.2225, 25.1155, 23.0459, 20.9992, 18.9672, 16.9449, 14.9292, 12.9182]),
+        (6000.0, 1, None, [40.1253, 35.9331, 33.3038, 30.9180, 28.6488, 26.4489, 24.2949, 22.1732, 20.0753, 17.9957, 15.9301]),
+    ];
+    for (p_idx, &(q, bc_type, slope, expected)) in norm_crit_profiles.iter().enumerate() {
+        let res = solve_sup(&trap_secs, q, bc_type, None, slope, None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A13_normal_and_crit_bc P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+
+    // 3. lad_A13_slope_and_ce: steep slope breaks, varying width/n, and changing C&E coefficients.
+    let reach_slopes = [0.015, 0.015, 0.015, 0.030, 0.030, 0.030, 0.030, 0.012, 0.012, 0.012];
+    let reach_lens = [100.0, 100.0, 80.0, 80.0, 100.0, 120.0, 120.0, 100.0, 100.0, 100.0];
+    let widths = [24.0, 24.0, 20.0, 16.0, 14.0, 16.0, 20.0, 24.0, 26.0, 24.0, 22.0];
+    let ns = [0.015, 0.015, 0.016, 0.016, 0.015, 0.015, 0.017, 0.018, 0.018, 0.017, 0.016];
+    let ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ];
+    let mut dists = [0.0_f64; 11];
+    let mut inverts = [10.0_f64; 11];
+    for k in (0..10).rev() {
+        dists[k] = dists[k + 1] + reach_lens[k];
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k];
+    }
+    let slp_ce_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let z0 = (inverts[k] * 10000.0).round() / 10000.0;
+            let bw = widths[k];
+            let ws = 1.5 * 25.0;
+            let (exp, contr) = ec[k];
+            CrossSection {
+                station: dists[k],
+                x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![ns[k]],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(contr),
+                coeff_expansion: Some(exp),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let slp_ce_profiles: &[(f64, [f64; 11])] = &[
+        (300.0, [31.4131, 29.9133, 28.6373, 27.6726, 25.1322, 21.8703, 18.1165, 14.4945, 13.5459, 12.4257, 11.2579]),
+        (800.0, [32.2134, 30.7137, 29.6156, 28.8770, 26.3713, 22.8937, 18.8876, 15.1432, 14.2057, 13.3430, 12.2743]),
+        (1800.0, [33.3169, 31.8174, 30.9065, 30.4396, 28.0190, 24.3690, 20.1028, 16.1191, 15.1094, 14.3769, 13.5044]),
+        (3500.0, [34.6764, 33.1769, 32.4278, 32.1640, 29.8559, 26.1196, 21.6494, 17.4584, 16.3387, 15.6631, 14.9007]),
+        (6500.0, [36.4558, 34.9560, 34.3519, 34.2389, 32.0391, 28.2681, 23.6450, 19.2685, 18.0355, 17.4043, 16.7142]),
+        (10000.0, [38.0651, 36.5653, 36.0550, 36.0271, 33.8949, 30.1153, 25.4092, 20.9188, 19.6091, 19.0084, 18.3605]),
+    ];
+    for (p_idx, &(q, expected)) in slp_ce_profiles.iter().enumerate() {
+        let res = solve_sup(&slp_ce_secs, q, 2, None, Some(0.015), None, None);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A13_slope_and_ce P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+
+    // 4. lad_A13_compound_steep: steep asymmetric compound channel with unequal L/Ch/R lengths.
+    let comp_left = vec![115.0, 115.0, 110.0, 100.0, 90.0, 85.0, 85.0, 95.0, 105.0, 115.0, 0.0];
+    let comp_right = vec![85.0, 85.0, 90.0, 100.0, 110.0, 115.0, 115.0, 105.0, 95.0, 85.0, 0.0];
+    let comp_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let dist = (10 - k) as f64 * 100.0;
+            let z0 = ((10.0 + 0.02 * dist) * 10000.0).round() / 10000.0;
+            CrossSection {
+                station: dist,
+                x: vec![0.0, 20.0, 100.0, 106.0, 126.0, 133.5, 233.5, 253.5],
+                y: vec![z0 + 35.0, z0 + 8.0, z0 + 4.0, z0, z0, z0 + 5.0, z0 + 10.0, z0 + 35.0],
+                n_stations: vec![0.0, 100.0, 133.5],
+                n_values: vec![0.040, 0.015, 0.045],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let comp_profiles: &[(f64, [f64; 11])] = &[
+        (200.0, [30.8131, 28.8132, 26.8132, 24.8132, 22.8132, 20.8132, 18.8132, 16.8132, 14.8132, 12.8132, 10.8132]),
+        (600.0, [31.5607, 29.5610, 27.5610, 25.5610, 23.5610, 21.5610, 19.5610, 17.5610, 15.5610, 13.5610, 11.5610]),
+        (1500.0, [32.6669, 30.6674, 28.6677, 26.6678, 24.6679, 22.6680, 20.6680, 18.6680, 16.6680, 14.6680, 12.6680]),
+        (4000.0, [34.6114, 32.6119, 30.6122, 28.6124, 26.6125, 24.6124, 22.6124, 20.6124, 18.6124, 16.6125, 14.6127]),
+        (10000.0, [37.0478, 35.0496, 33.0512, 31.0520, 29.0519, 27.0512, 25.0503, 23.0494, 21.0492, 19.0499, 17.0514]),
+        (20000.0, [39.3180, 37.3203, 35.3225, 33.3237, 31.3235, 29.3224, 27.3210, 25.3196, 23.3192, 21.3200, 19.3222]),
+    ];
+    for (p_idx, &(q, expected)) in comp_profiles.iter().enumerate() {
+        let res = solve_sup(
+            &comp_secs,
+            q,
+            2,
+            None,
+            Some(0.02),
+            Some(comp_left.clone()),
+            Some(comp_right.clone()),
+        );
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "lad_A13_compound_steep P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
+        }
+    }
+}
