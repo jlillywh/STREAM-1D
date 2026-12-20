@@ -650,10 +650,13 @@ impl FourSectionBridge<'_> {
                     } else {
                         p1.deck_moment
                     };
+                    // HEC-RAS Ch. 5 Eq. 5-7: pier drag F_D = 0.5 * C_D * A_p * V_3^2 / g
+                    // evaluates the obstructed pier area A_p at the upstream WSEL (w2).
+                    let pier_area_up = self.props(from, w2).map_or(p1.pier_area, |p| p.pier_area);
                     p1.specific_force(q)
                         + p1.pier_moment
                         + deck_m
-                        + 0.5 * self.drag_coeff * p1.pier_area * q * q
+                        + 0.5 * self.drag_coeff * pier_area_up * q * q
                             / (G_METRIC * p2.area * p2.area)
                 }
                 _ => p1.specific_force(q),
@@ -1382,6 +1385,21 @@ impl FourSectionBridge<'_> {
         match self.low_flow {
             LowFlowChoice::Energy => {
                 let (bd, bu, two) = self.energy_profile(tailwater, q);
+                // Per HEC-RAS Ch. 5 (B_D_M), on bridges with piers even when Energy is the only
+                // selected low-flow method, HEC-RAS checks momentum for Class B low flow (below
+                // the low chord and weir crest) and adopts momentum when Class B occurs.
+                let eg_e = self.energy_grade(Section::Two, two, q);
+                if !self.piers.is_empty() && eg_e < self.min_weir_elevation() {
+                    let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
+                    let valid_m = self.energy_grade(Section::Two, two_m, q)
+                        >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                    if valid_m
+                        && bu_m < deck_low
+                        && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
+                    {
+                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                    }
+                }
                 (bd, bu, two, false, false, None, None, None)
             }
             LowFlowChoice::Momentum => {

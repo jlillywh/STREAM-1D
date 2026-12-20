@@ -4899,6 +4899,45 @@ def build_b01(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B02: Same bridge with a single pier of constant width, low flow, energy method."""
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B02_center_pier",
+            "B02 Bridge One Pier Energy - Center 4 ft Pier",
+            "B02_Ctr4",
+            stem="B02",
+            open_left=140.0,
+            open_right=184.0,
+            piers=(PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(5.0, 45.0)),),
+            flows=[150.0, 500.0, 1200.0, 3000.0, 6000.0, 10000.0],
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B02_offset_wide_pier",
+            "B02 Bridge One Pier Energy - Wide Opening Offset 6 ft Pier",
+            "B02_Off6",
+            stem="B02",
+            open_left=100.0,
+            open_right=234.0,
+            piers=(PierSpec(up_sta=156.0, dn_sta=156.0, widths=(6.0, 6.0), elevs=(5.0, 45.0)),),
+            flows=[150.0, 600.0, 1800.0, 4500.0, 10000.0, 18000.0],
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B02_heavy_pier",
+            "B02 Bridge One Pier Energy - Heavy 8 ft Center Pier",
+            "B02_Hvy8",
+            stem="B02",
+            open_left=140.0,
+            open_right=184.0,
+            piers=(PierSpec(up_sta=162.0, dn_sta=162.0, widths=(8.0, 8.0), elevs=(5.0, 45.0)),),
+            flows=[150.0, 450.0, 1000.0, 2200.0, 4500.0, 7500.0],
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -4917,6 +4956,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A14": build_a14,
     "A16": build_a16,
     "B01": build_b01,
+    "B02": build_b02,
 }
 
 
