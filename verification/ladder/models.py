@@ -5134,6 +5134,79 @@ def build_b05(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b06(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B06: Several piers - width changing with height, piers in the overbank, different up/dn stations."""
+    stepped_piers = (
+        PierSpec(up_sta=124.0, dn_sta=124.0, widths=(5.0, 5.0, 3.0, 3.0), elevs=(8.0, 18.0, 18.5, 45.0)),
+        PierSpec(up_sta=162.0, dn_sta=162.0, widths=(7.0, 7.0, 5.0, 5.0, 3.0, 3.0), elevs=(8.0, 14.0, 14.5, 20.0, 20.5, 45.0)),
+        PierSpec(up_sta=204.0, dn_sta=204.0, widths=(6.0, 3.5, 3.5), elevs=(8.0, 20.0, 45.0)),
+    )
+    overbank_piers = (
+        PierSpec(up_sta=90.0, dn_sta=90.0, widths=(4.0, 4.0, 2.5, 2.5), elevs=(10.0, 19.0, 19.5, 45.0)),
+        PierSpec(up_sta=128.0, dn_sta=128.0, widths=(5.0, 3.0), elevs=(10.0, 30.0)),
+        PierSpec(up_sta=162.0, dn_sta=162.0, widths=(6.0, 6.0, 3.5, 3.5), elevs=(8.0, 14.0, 14.5, 45.0)),
+        PierSpec(up_sta=215.0, dn_sta=215.0, widths=(4.5, 4.5, 3.0, 3.0), elevs=(10.0, 19.0, 19.5, 45.0)),
+        PierSpec(up_sta=265.0, dn_sta=265.0, widths=(5.0, 3.0), elevs=(10.0, 30.0)),
+    )
+    shifted_piers = (
+        PierSpec(up_sta=120.0, dn_sta=126.0, widths=(5.0, 3.5, 3.5), elevs=(8.0, 19.0, 45.0)),
+        PierSpec(up_sta=160.0, dn_sta=166.0, widths=(6.0, 6.0, 4.0, 4.0), elevs=(8.0, 14.5, 15.0, 45.0)),
+        PierSpec(up_sta=208.0, dn_sta=202.0, widths=(5.0, 3.5, 3.5), elevs=(8.0, 19.0, 45.0)),
+    )
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B06_stepped_piers",
+            "B06 Several Piers - Variable Width With Height (3 Piers)",
+            "B06_Step",
+            stem="B06",
+            open_left=100.0,
+            open_right=234.0,
+            piers=stepped_piers,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.0,
+            yarnell_k=1.05,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B06_overbank_piers",
+            "B06 Several Piers - Channel and Overbank Piers (5 Piers)",
+            "B06_OB",
+            stem="B06",
+            open_left=60.0,
+            open_right=310.0,
+            piers=overbank_piers,
+            flows=[150.0, 600.0, 2000.0, 5000.0, 10000.0, 18000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.0,
+            yarnell_k=1.25,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B06_shifted_stations",
+            "B06 Several Piers - Different Up and Downstream Stations (3 Piers)",
+            "B06_Shft",
+            stem="B06",
+            open_left=90.0,
+            open_right=244.0,
+            piers=shifted_piers,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=False,
+            low_select=0,
+            cd_pier=2.0,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5156,6 +5229,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B03": build_b03,
     "B04": build_b04,
     "B05": build_b05,
+    "B06": build_b06,
 }
 
 
