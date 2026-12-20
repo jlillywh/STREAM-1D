@@ -151,7 +151,7 @@ class BridgeSpec:
     use_wspro: bool = False
     low_select: int = 1
     high_flow_energy: bool = False
-    cd_sluice: float = 0.5
+    cd_sluice: float | None = 0.5
     cd_orifice: float = 0.8
     cd_pier: float | None = None
     yarnell_k: float | None = None
@@ -246,8 +246,9 @@ def _format_bridge_lines(b: BridgeSpec) -> list[str]:
     yk = "" if b.yarnell_k is None else f"{b.yarnell_k:g}"
     wc = "" if b.wspro_c is None else f"{b.wspro_c:g}"
     cp = "" if b.cd_pier is None else f"{b.cd_pier:g}"
+    cs = "" if b.cd_sluice is None else f"{b.cd_sluice:g}"
     lines.append(
-        f"BR Coef={ef} , {mf} , {yf} ,{yk}, {wf} ,{wc},{b.cd_sluice:g},{b.cd_orifice:g},{hf},{cp},{b.low_select},"
+        f"BR Coef={ef} , {mf} , {yf} ,{yk}, {wf} ,{wc},{cs},{b.cd_orifice:g},{hf},{cp},{b.low_select},"
     )
     lines.append("WSPro=,,,, 1 ,,,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 ")
     lines.append("")
@@ -4762,6 +4763,7 @@ def _build_b_a05_bridge_case(
     low_select: int = 1,
     high_flow_energy: bool = False,
     cd_pier: float | None = None,
+    cd_sluice: float | None = 0.5,
     yarnell_k: float | None = None,
     add_friction: bool = True,
     add_weight: bool = True,
@@ -4869,6 +4871,7 @@ def _build_b_a05_bridge_case(
         low_select=low_select,
         high_flow_energy=high_flow_energy,
         cd_pier=cd_pier,
+        cd_sluice=cd_sluice,
         yarnell_k=yarnell_k,
         add_friction=add_friction,
         add_weight=add_weight,
@@ -5407,6 +5410,89 @@ def build_b08(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b09(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B09: Pressure flow (sluice and full orifice; started from energy level and water surface)."""
+    pier4 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),)
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B09_sluice_eg",
+            "B09 Pressure Flow - Sluice Gate Triggered From Energy Level",
+            "B09_SlEG",
+            stem="B09",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=30.0,
+            flows=[400.0, 1250.0, 2200.0, 3500.0, 5500.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            cd_sluice=None,
+            pressure_use_energy=True,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B09_sluice_ws",
+            "B09 Pressure Flow - Sluice Gate Triggered From Water Surface",
+            "B09_SlWS",
+            stem="B09",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=30.0,
+            flows=[400.0, 1250.0, 2200.0, 3500.0, 5500.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            cd_sluice=None,
+            pressure_use_energy=False,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B09_orifice_eg",
+            "B09 Pressure Flow - Full Submerged Orifice With Pier (Energy Trigger)",
+            "B09_OrEG",
+            stem="B09",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=30.0,
+            piers=pier4,
+            flows=[400.0, 1200.0, 2200.0, 3500.0, 5500.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            pressure_use_energy=True,
+            s0=0.0006,
+            dn_slope=0.00008,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B09_orifice_ws",
+            "B09 Pressure Flow - Full Submerged Orifice With Pier (WSEL Trigger)",
+            "B09_OrWS",
+            stem="B09",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=30.0,
+            piers=pier4,
+            flows=[400.0, 1200.0, 2200.0, 3500.0, 5500.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=False,
+            pressure_use_energy=False,
+            s0=0.0006,
+            dn_slope=0.00008,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5432,6 +5518,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B06": build_b06,
     "B07": build_b07,
     "B08": build_b08,
+    "B09": build_b09,
 }
 
 
