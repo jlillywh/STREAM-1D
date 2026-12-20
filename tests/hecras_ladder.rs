@@ -4570,3 +4570,109 @@ fn ladder_b06_several_piers() {
         }
     }
 }
+
+/// Step B07: Sloping abutments (left and right, symmetric, asymmetric/benched, and bank-toe
+/// Momentum with HEC-RAS B_D_END energy-monotonicity fallback) combined with constant and
+/// stepped piers (verifying exact pier-footprint integration on sloping banks).
+/// Every section of all 18 profiles (180 sections) matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b07_sloping_abutments() {
+    type PierDef = (f64, f64, &'static [f64], &'static [f64]);
+    type AbutDef = (&'static [f64], &'static [f64], &'static [f64], &'static [f64]);
+    let cases: &[(&str, f64, f64, i32, Option<f64>, Option<f64>, &[PierDef], AbutDef, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B07_sloping_energy",
+            100.0,
+            234.0,
+            3,
+            None,
+            None,
+            &[
+                (152.0, 152.0, &[8.0, 45.0], &[4.0, 4.0]),
+                (174.0, 174.0, &[8.0, 45.0], &[4.0, 4.0]),
+            ],
+            (&[100.0, 130.0], &[41.0, 15.0], &[204.0, 234.0], &[15.0, 41.0]),
+            &[
+                (150.0, [14.2789, 14.0560, 13.8391, 13.7330, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (600.0, [17.2844, 17.0662, 16.8526, 16.7482, 16.5430, 16.3926, 16.2006, 16.0085, 15.8224, 15.6303]),
+                (1800.0, [20.0368, 19.8745, 19.7209, 19.4424, 18.9382, 18.8248, 18.6339, 18.4408, 18.2547, 18.0632]),
+                (4500.0, [23.6900, 23.5636, 23.4411, 22.8636, 21.6337, 21.6527, 21.4626, 21.2685, 21.0824, 20.8913]),
+                (9000.0, [28.1302, 28.0187, 27.9088, 26.9556, 24.7594, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+                (15000.0, [32.7314, 32.6248, 32.5186, 31.1109, 27.9980, 28.5037, 28.3143, 28.1195, 27.9334, 27.7426]),
+            ],
+        ),
+        (
+            "lad_B07_sloping_highest",
+            90.0,
+            250.0,
+            7,
+            Some(2.0),
+            Some(1.25),
+            &[
+                (136.0, 136.0, &[10.0, 35.0], &[4.0, 3.0]),
+                (162.0, 162.0, &[8.0, 14.5, 15.0, 45.0], &[6.0, 6.0, 4.0, 4.0]),
+                (192.0, 192.0, &[10.0, 35.0], &[4.0, 3.0]),
+            ],
+            (&[90.0, 118.0], &[41.0, 15.0], &[206.0, 224.0, 234.0, 250.0], &[15.0, 22.0, 22.0, 41.0]),
+            &[
+                (150.0, [14.2619, 14.0330, 13.8081, 13.6974, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (600.0, [17.2426, 17.0149, 16.7900, 16.6788, 16.5426, 16.3926, 16.2006, 16.0085, 15.8224, 15.6303]),
+                (1800.0, [19.9284, 19.7500, 19.5791, 19.3386, 18.9491, 18.8248, 18.6339, 18.4408, 18.2547, 18.0632]),
+                (4500.0, [23.4698, 23.3298, 23.1937, 22.7371, 21.6874, 21.6527, 21.4626, 21.2685, 21.0824, 20.8913]),
+                (9000.0, [27.7679, 27.6441, 27.5219, 26.8108, 24.8901, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+                (15000.0, [32.1296, 32.0088, 31.8883, 30.8580, 28.2287, 28.5037, 28.3143, 28.1195, 27.9334, 27.7426]),
+            ],
+        ),
+        (
+            "lad_B07_sloping_narrow",
+            116.0,
+            208.0,
+            2,
+            Some(2.0),
+            None,
+            &[(162.0, 162.0, &[8.0, 45.0], &[4.0, 4.0])],
+            (&[116.0, 140.0], &[41.0, 15.9], &[184.0, 208.0], &[15.9, 41.0]),
+            &[
+                (150.0, [14.2495, 14.0162, 13.7852, 13.6709, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (500.0, [16.7892, 16.5565, 16.3255, 16.2107, 16.1089, 15.9588, 15.7667, 15.5746, 15.3884, 15.1963]),
+                (1200.0, [18.8548, 18.6514, 18.4553, 18.1989, 18.0505, 17.9216, 17.7301, 17.5376, 17.3515, 17.1597]),
+                (2800.0, [21.8277, 21.7074, 21.5933, 21.0052, 20.0139, 20.0182, 19.8277, 19.6340, 19.4477, 19.2563]),
+                (5500.0, [26.1087, 26.0336, 25.9610, 25.0859, 22.2033, 22.4844, 22.2943, 22.0999, 21.9135, 21.7223]),
+                (9000.0, [31.0700, 31.0166, 30.9642, 29.8592, 24.3314, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+            ],
+        ),
+    ];
+
+    for &(name, open_l, open_r, low_method, cd, yarn_k, piers, abut, profiles) in cases {
+        let up_sta: Vec<f64> = piers.iter().map(|p| p.0).collect();
+        let dn_sta: Vec<f64> = piers.iter().map(|p| p.1).collect();
+        let elevs: Vec<Vec<f64>> = piers.iter().map(|p| p.2.to_vec()).collect();
+        let widths: Vec<Vec<f64>> = piers.iter().map(|p| p.3.to_vec()).collect();
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inputs = stage_b_a05_bridge_inputs(q, open_l, open_r, low_method);
+            inputs.bridge_pier_stations = Some(vec![up_sta.clone()]);
+            inputs.bridge_pier_stations_downstream = Some(vec![dn_sta.clone()]);
+            inputs.bridge_pier_width_elevations = Some(vec![elevs.clone()]);
+            inputs.bridge_pier_width_values = Some(vec![widths.clone()]);
+            inputs.bridge_abutment_left_top_profile_stations = Some(vec![abut.0.to_vec()]);
+            inputs.bridge_abutment_left_top_profile_elevations = Some(vec![abut.1.to_vec()]);
+            inputs.bridge_abutment_right_top_profile_stations = Some(vec![abut.2.to_vec()]);
+            inputs.bridge_abutment_right_top_profile_elevations = Some(vec![abut.3.to_vec()]);
+            if let Some(c) = cd {
+                inputs.bridge_pier_drag_coeffs = Some(vec![c]);
+            }
+            if let Some(k) = yarn_k {
+                inputs.bridge_yarnell_coeffs = Some(vec![k]);
+            }
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}

@@ -119,6 +119,15 @@ class PierSpec:
 
 
 @dataclass(frozen=True)
+class AbutmentSpec:
+    stations: tuple[float, ...]
+    elevs: tuple[float, ...]
+    dn_stations: tuple[float, ...] | None = None
+    dn_elevs: tuple[float, ...] | None = None
+    skew: float | None = None
+
+
+@dataclass(frozen=True)
 class BridgeSpec:
     rm: str
     distance: float
@@ -134,6 +143,7 @@ class BridgeSpec:
     max_submergence: float = 0.95
     is_ogee: bool = False
     piers: tuple[PierSpec, ...] = ()
+    abutments: tuple[AbutmentSpec, ...] = ()
     # Low-flow methods: energy, momentum, yarnell, wspro; low_select: 0=highest energy, 1=energy, 2=momentum, 3=wspro
     use_energy: bool = True
     use_momentum: bool = False
@@ -219,6 +229,15 @@ def _format_bridge_lines(b: BridgeSpec) -> list[str]:
         lines.extend(format_fixed8_lines(p.elevs, per_line=10))
         lines.extend(format_fixed8_lines(p.widths, per_line=10))
         lines.extend(format_fixed8_lines(p.elevs, per_line=10))
+    for ab in b.abutments:
+        sk = "" if ab.skew is None else f"{ab.skew:g}"
+        dn_x = ab.dn_stations if ab.dn_stations is not None else ab.stations
+        dn_z = ab.dn_elevs if ab.dn_elevs is not None else ab.elevs
+        lines.append(f"Abutment Skew #Up #Dn= {sk} , {len(ab.stations)} , {len(dn_x)} ")
+        lines.extend(format_fixed8_lines(ab.stations, per_line=10))
+        lines.extend(format_fixed8_lines(ab.elevs, per_line=10))
+        lines.extend(format_fixed8_lines(dn_x, per_line=10))
+        lines.extend(format_fixed8_lines(dn_z, per_line=10))
     ef = -1 if b.use_energy else 0
     mf = -1 if b.use_momentum else 0
     yf = -1 if b.use_yarnell else 0
@@ -4735,6 +4754,7 @@ def _build_b_a05_bridge_case(
     deck_width: float = 40.0,
     flows: Sequence[float] = (150.0, 500.0, 1200.0, 3000.0, 7000.0, 14000.0),
     piers: tuple[PierSpec, ...] = (),
+    abutments: tuple[AbutmentSpec, ...] = (),
     use_energy: bool = True,
     use_momentum: bool = False,
     use_yarnell: bool = False,
@@ -4831,6 +4851,7 @@ def _build_b_a05_bridge_case(
         deck_high=deck_high,
         deck_low=deck_low,
         piers=piers,
+        abutments=abutments,
         use_energy=use_energy,
         use_momentum=use_momentum,
         use_yarnell=use_yarnell,
@@ -5207,6 +5228,82 @@ def build_b06(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b07(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B07: Sloping abutments (left and right, symmetric and asymmetric/benched) with piers."""
+    abut_sym = (
+        AbutmentSpec(stations=(100.0, 130.0), elevs=(41.0, 15.0)),
+        AbutmentSpec(stations=(204.0, 234.0), elevs=(15.0, 41.0)),
+    )
+    piers_2 = (
+        PierSpec(up_sta=152.0, dn_sta=152.0, widths=(4.0, 4.0), elevs=(8.0, 45.0)),
+        PierSpec(up_sta=174.0, dn_sta=174.0, widths=(4.0, 4.0), elevs=(8.0, 45.0)),
+    )
+    abut_asym = (
+        AbutmentSpec(stations=(90.0, 118.0), elevs=(41.0, 15.0)),
+        AbutmentSpec(stations=(206.0, 224.0, 234.0, 250.0), elevs=(15.0, 22.0, 22.0, 41.0)),
+    )
+    piers_3 = (
+        PierSpec(up_sta=136.0, dn_sta=136.0, widths=(4.0, 3.0), elevs=(10.0, 35.0)),
+        PierSpec(up_sta=162.0, dn_sta=162.0, widths=(6.0, 6.0, 4.0, 4.0), elevs=(8.0, 14.5, 15.0, 45.0)),
+        PierSpec(up_sta=192.0, dn_sta=192.0, widths=(4.0, 3.0), elevs=(10.0, 35.0)),
+    )
+    abut_narrow = (
+        AbutmentSpec(stations=(116.0, 140.0), elevs=(41.0, 15.9)),
+        AbutmentSpec(stations=(184.0, 208.0), elevs=(15.9, 41.0)),
+    )
+    pier_1 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(8.0, 45.0)),)
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B07_sloping_energy",
+            "B07 Sloping Abutments - Left & Right With 2 Piers (Energy)",
+            "B07_En",
+            stem="B07",
+            open_left=100.0,
+            open_right=234.0,
+            piers=piers_2,
+            abutments=abut_sym,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0],
+            use_energy=True,
+            low_select=1,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B07_sloping_highest",
+            "B07 Sloping Abutments - Asymmetric & Benched With 3 Piers (Highest)",
+            "B07_Hi",
+            stem="B07",
+            open_left=90.0,
+            open_right=250.0,
+            piers=piers_3,
+            abutments=abut_asym,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.0,
+            yarnell_k=1.25,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B07_sloping_narrow",
+            "B07 Sloping Abutments - Bank-Toe Opening With Center Pier (Momentum)",
+            "B07_Nar",
+            stem="B07",
+            open_left=116.0,
+            open_right=208.0,
+            piers=pier_1,
+            abutments=abut_narrow,
+            flows=[150.0, 500.0, 1200.0, 2800.0, 5500.0, 9000.0],
+            use_energy=False,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5230,6 +5327,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B04": build_b04,
     "B05": build_b05,
     "B06": build_b06,
+    "B07": build_b07,
 }
 
 

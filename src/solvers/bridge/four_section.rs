@@ -79,6 +79,99 @@ impl FacePier {
         self.widths[n - 1]
     }
 
+    /// Exact strictly-increasing pier obstruction layers up to `z_cap` (the deck low chord) when
+    /// pier width is non-increasing with elevation (HEC-RAS standard pier geometry). Vertical
+    /// width steps are emitted as separate stacked layers so every [`BlockedObstruction`] has
+    /// strictly increasing stations. Returns `None` only for overhanging piers whose width
+    /// increases with height.
+    fn as_obstructions(&self, z_cap: f64) -> Option<Vec<BlockedObstruction>> {
+        let n = self.elevations.len();
+        if n == 0 || self.widths.len() != n || self.widths[0] <= 1e-9 {
+            return None;
+        }
+        if !self.widths.windows(2).all(|w| w[1] <= w[0] + 1e-9)
+            || !self.elevations.windows(2).all(|z| z[1] >= z[0] - 1e-9)
+        {
+            return None;
+        }
+        let mut left: Vec<(f64, f64)> = Vec::with_capacity(n + 1);
+        let push_left = |pts: &mut Vec<(f64, f64)>, x: f64, z: f64| {
+            let len = pts.len();
+            if let Some(last) = pts.last_mut() {
+                if (last.0 - x).abs() < 1e-9 {
+                    if len == 1 {
+                        last.1 = last.1.max(z);
+                        return;
+                    }
+                    if (last.1 - z).abs() < 1e-9 {
+                        return;
+                    }
+                }
+            }
+            pts.push((x, z));
+        };
+        let mut reached_cap = false;
+        for i in 0..n {
+            if self.elevations[i] >= z_cap {
+                let w_cap = self.width_at(z_cap);
+                if w_cap > 1e-9 {
+                    push_left(&mut left, self.station - 0.5 * w_cap, z_cap);
+                }
+                reached_cap = true;
+                break;
+            }
+            if self.widths[i] > 1e-9 {
+                push_left(&mut left, self.station - 0.5 * self.widths[i], self.elevations[i]);
+            }
+        }
+        if !reached_cap {
+            let w_top = self.widths[n - 1];
+            if w_top > 1e-9 {
+                push_left(&mut left, self.station - 0.5 * w_top, z_cap);
+            }
+        }
+        if left.is_empty() {
+            return None;
+        }
+        // Split `left` into strictly increasing runs in `x`; each run mirrors symmetrically around
+        // `self.station` into a valid `BlockedObstruction`, and their pointwise maximum equals the
+        // exact stepped/tapered pier profile.
+        let mut layers: Vec<BlockedObstruction> = Vec::new();
+        let mut run: Vec<(f64, f64)> = Vec::new();
+        let emit_run = |run: &[(f64, f64)], layers: &mut Vec<BlockedObstruction>| {
+            if run.is_empty() {
+                return;
+            }
+            let mut stations = Vec::with_capacity(run.len() * 2);
+            let mut elevations = Vec::with_capacity(run.len() * 2);
+            for &(x, z) in run {
+                stations.push(x);
+                elevations.push(z);
+            }
+            for &(x, z) in run.iter().rev() {
+                let xr = 2.0 * self.station - x;
+                if stations.last().is_none_or(|&prev| xr > prev + 1e-9) {
+                    stations.push(xr);
+                    elevations.push(z);
+                }
+            }
+            if stations.len() >= 2 {
+                layers.push(BlockedObstruction { stations, elevations });
+            }
+        };
+        for &(x, z) in &left {
+            if let Some(&prev) = run.last() {
+                if x <= prev.0 + 1e-9 {
+                    emit_run(&run, &mut layers);
+                    run.clear();
+                }
+            }
+            run.push((x, z));
+        }
+        emit_run(&run, &mut layers);
+        (!layers.is_empty()).then_some(layers)
+    }
+
     /// Length of both sides between two elevations, along their slope.
     fn side_length(&self, bottom: f64, top: f64) -> f64 {
         let mut levels = vec![bottom];
@@ -624,6 +717,135 @@ impl FourSectionBridge<'_> {
         self.bed(section)
     }
 
+    /// Mean bed rise across the main channel caused by bridge abutments encroaching inside the
+    /// channel banks below the main-channel critical depth for the channel discharge share
+    /// `q_ch = q * K_ch / K_tot`. Used for HEC-RAS's `WEIGHT` term on the approach (`Bu -> Two`)
+    /// and exit (`Three -> Bd`) momentum steps when `Add Weight` is enabled.
+    fn abutment_channel_bed_rise(&self, reach: &ReachSection<'_>, w_stage: f64, q: f64) -> f64 {
+        let xs = reach.xs;
+        if self.abutments.is_empty() || xs.x.len() < 2 {
+            return 0.0;
+        }
+        let Some((bank_l, bank_r)) =
+            xs.is_overbank.as_ref().filter(|f| f.len() == xs.x.len()).and_then(|flags| {
+                let first = flags.iter().position(|&f| !f)?;
+                let last = flags.iter().rposition(|&f| !f)?;
+                Some((xs.x[first], xs.x[last]))
+            })
+        else {
+            return 0.0;
+        };
+        let ch_width = bank_r - bank_l;
+        if ch_width <= 1e-6 {
+            return 0.0;
+        }
+        let row = geometry_row_at_elevation(reach.table, Some(xs), w_stage, None, None);
+        let k_ch = (row.conveyance - row.conveyance_left - row.conveyance_right).max(0.0);
+        let q_ch = if row.conveyance > 1e-9 && k_ch > 1e-9 {
+            q * (k_ch / row.conveyance).clamp(0.0, 1.0)
+        } else {
+            q
+        };
+        let abut_slice = Some(self.abutments.as_slice());
+        let mut breaks: Vec<f64> = vec![bank_l, bank_r];
+        breaks.extend(xs.x.iter().copied().filter(|&x| x > bank_l && x < bank_r));
+        for a in &self.abutments {
+            breaks.extend(a.stations.iter().copied().filter(|&x| x > bank_l && x < bank_r));
+        }
+        breaks.sort_by(|a, b| a.total_cmp(b));
+        breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let mut ch_bed = f64::INFINITY;
+        let mut ch_top = f64::NEG_INFINITY;
+        let mut segs: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        for seg in breaks.windows(2) {
+            let dx = seg[1] - seg[0];
+            if dx <= 1e-9 {
+                continue;
+            }
+            let eps = 1e-6 * dx;
+            let ga = ground_between(xs, seg[0], eps);
+            let gb = ground_between(xs, seg[1], -eps);
+            let aa = obstruction_top_at(seg[0] + eps, abut_slice).map_or(ga, |t| t.max(ga));
+            let ab = obstruction_top_at(seg[1] - eps, abut_slice).map_or(gb, |t| t.max(gb));
+            ch_bed = ch_bed.min(ga).min(gb);
+            ch_top = ch_top.max(ga).max(gb).max(aa).max(ab);
+            segs.push((dx, ga, gb, aa, ab));
+        }
+        if !ch_bed.is_finite() {
+            return 0.0;
+        }
+        let has_abut = segs.iter().any(|&(_, ga, gb, aa, ab)| aa > ga + 1e-12 || ab > gb + 1e-12);
+        if !has_abut {
+            return 0.0;
+        }
+        // Main-channel critical water level for `q_ch` (unobstructed channel between bank_l..bank_r).
+        let ch_area = |w: f64| -> f64 {
+            let mut a = 0.0;
+            for &(dx, ga, gb, _, _) in &segs {
+                if w <= ga && w <= gb {
+                    continue;
+                }
+                if w >= ga && w >= gb {
+                    a += dx * (w - 0.5 * (ga + gb));
+                } else {
+                    let t = ((w - ga) / (gb - ga)).clamp(0.0, 1.0);
+                    let wet = if w > ga { t * dx } else { (1.0 - t) * dx };
+                    let depth = (w - ga.min(gb)).max(0.0);
+                    a += 0.5 * wet * depth;
+                }
+            }
+            a
+        };
+        let eg_ch = |w: f64| -> f64 {
+            let a = ch_area(w);
+            if a <= 1e-9 {
+                f64::INFINITY
+            } else {
+                w + (q_ch / a).powi(2) / (2.0 * G_METRIC)
+            }
+        };
+        let mut lo = ch_bed + 1e-4;
+        let mut hi = ch_top.max(w_stage) + 10.0;
+        for _ in 0..40 {
+            let m1 = lo + (hi - lo) / 3.0;
+            let m2 = hi - (hi - lo) / 3.0;
+            if eg_ch(m1) < eg_ch(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        let w = 0.5 * (lo + hi);
+        let mut area = 0.0;
+        for &(dx, ga, gb, aa, ab) in &segs {
+            if aa <= ga + 1e-12 && ab <= gb + 1e-12 {
+                continue;
+            }
+            let mut cuts = vec![0.0, 1.0];
+            let lines = [(ga, gb), (aa, ab), (w, w)];
+            for i in 0..lines.len() {
+                for j in 0..i {
+                    let (da, db) = (lines[i].0 - lines[j].0, lines[i].1 - lines[j].1);
+                    if da * db < 0.0 {
+                        cuts.push(da / (da - db));
+                    }
+                }
+            }
+            cuts.sort_by(|a, b| a.total_cmp(b));
+            for c in cuts.windows(2).filter(|c| c[1] - c[0] > 1e-9) {
+                let tm = 0.5 * (c[0] + c[1]);
+                let g = ga + tm * (gb - ga);
+                let a = aa + tm * (ab - aa);
+                let top = a.min(w);
+                let bot = g.min(w);
+                if top > bot {
+                    area += (c[1] - c[0]) * dx * (top - bot);
+                }
+            }
+        }
+        area / ch_width
+    }
+
     fn momentum_step_weighted(
         &self,
         from: Section,
@@ -634,9 +856,22 @@ impl FourSectionBridge<'_> {
     ) -> f64 {
         let critical = self.critical(to, q);
         let length = self.length_between(from, to);
-        // Bed weight acts inside the bridge (Bd -> Bu) when enabled by "Add Weight".
-        let bed_drop = if add_weight && matches!((from, to), (Section::Bd, Section::Bu)) {
-            self.momentum_bed_elevation(to, q) - self.momentum_bed_elevation(from, q)
+        // Bed weight acts across all three bridge steps when enabled by "Add Weight": inside the
+        // bridge (Bd -> Bu) from mean critical bed slope, and across the exit/approach steps
+        // (Three -> Bd and Bu -> Two) when sloping abutments raise the main-channel bed.
+        let bed_drop = if add_weight {
+            match (from, to) {
+                (Section::Bd, Section::Bu) => {
+                    self.momentum_bed_elevation(to, q) - self.momentum_bed_elevation(from, q)
+                }
+                (Section::Three, Section::Bd) => {
+                    self.abutment_channel_bed_rise(&self.downstream, w1, q)
+                }
+                (Section::Bu, Section::Two) => {
+                    -self.abutment_channel_bed_rise(&self.upstream, w1, q)
+                }
+                _ => 0.0,
+            }
         } else {
             0.0
         };
@@ -1397,6 +1632,21 @@ impl FourSectionBridge<'_> {
         ))
     }
 
+    /// Checks HEC-RAS's B_D_END momentum energy-monotonicity criterion: total energy must not
+    /// decrease across the bridge (`Two >= Three`) or drop significantly on any individual step
+    /// (`Three -> Bd -> Bu -> Two`, within HEC-RAS's ~0.03 ft / 0.0091 m step tolerance).
+    fn momentum_energy_valid(&self, tailwater: f64, bd: f64, bu: f64, two: f64, q: f64) -> bool {
+        const STEP_DROP_TOL_M: f64 = 0.03 * 0.3048;
+        let eg_three = self.energy_grade(Section::Three, tailwater, q);
+        let eg_bd = self.energy_grade(Section::Bd, bd, q);
+        let eg_bu = self.energy_grade(Section::Bu, bu, q);
+        let eg_two = self.energy_grade(Section::Two, two, q);
+        eg_two >= eg_three - 1e-6
+            && eg_bd >= eg_three - STEP_DROP_TOL_M
+            && eg_bu >= eg_bd - STEP_DROP_TOL_M
+            && eg_two >= eg_bu - STEP_DROP_TOL_M
+    }
+
     fn low_flow_choice_detail(
         &self,
         tailwater: f64,
@@ -1414,8 +1664,7 @@ impl FourSectionBridge<'_> {
                 let eg_e = self.energy_grade(Section::Two, two, q);
                 if !self.piers.is_empty() && eg_e < deck_low && eg_e < self.min_weir_elevation() {
                     let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
-                    let valid_m = self.energy_grade(Section::Two, two_m, q)
-                        >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                    let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     if valid_m
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
@@ -1426,12 +1675,11 @@ impl FourSectionBridge<'_> {
                 (bd, bu, two, false, false, None, None, None)
             }
             LowFlowChoice::Momentum => {
-                // Faces of different width can give the balance a level with less energy than the
-                // water downstream has.
+                // Per HEC-RAS Ch. 5 (B_D_END), if the momentum balance still produces an energy
+                // decrease going upstream on any bridge step after disabling weight, HEC-RAS
+                // defaults to the Energy (Standard Step) solution.
                 let (bd, bu, two) = self.momentum_profile(tailwater, q);
-                let gains = self.energy_grade(Section::Two, two, q)
-                    < self.energy_grade(Section::Three, tailwater, q) - 1e-6;
-                if gains {
+                if !self.momentum_energy_valid(tailwater, bd, bu, two, q) {
                     let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
                     (bd_e, bu_e, two_e, false, false, None, None, Some(("momentum", "energy")))
                 } else {
@@ -1445,7 +1693,7 @@ impl FourSectionBridge<'_> {
                 if !self.piers.is_empty() {
                     let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
                     let eg_m = self.energy_grade(Section::Two, two_m, q);
-                    let valid_m = eg_m >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                    let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     if valid_m
                         && bu_m < deck_low
                         && eg_m < self.min_weir_elevation()
@@ -1474,8 +1722,7 @@ impl FourSectionBridge<'_> {
                 let mut best = (bd_e, bu_e, two_e, false, false, None, None, None);
                 if momentum {
                     let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
-                    let valid_m = self.energy_grade(Section::Two, two_m, q)
-                        >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                    let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     // Per HEC-RAS Ch. 5 (Class B low flow), when momentum is enabled and the
                     // water passes through critical depth inside the bridge below the low chord,
                     // momentum controls over energy even under Highest Energy selection.
@@ -1824,9 +2071,10 @@ impl FourSectionBridge<'_> {
                     }
                 }
                 if momentum {
-                    let m_ws = self.momentum_answer(tailwater, q);
+                    let (bd_m, bu_m, m_ws) = self.momentum_profile(tailwater, q);
+                    let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, m_ws, q);
                     let m_e = self.energy_grade(Section::Two, m_ws, q);
-                    if best.is_some_and(|b| m_e > b.1) {
+                    if valid_m && best.is_some_and(|b| m_e > b.1) {
                         return Some(FourSectionResult {
                             wsel: m_ws,
                             regime: low_result.regime,
@@ -2244,10 +2492,35 @@ fn integrate(
             }
         }
     }
-    let mut blocked = base_blocked.clone();
-    blocked.extend(abutments.iter().cloned());
+    let mut no_pier_blocked = base_blocked.clone();
+    no_pier_blocked.extend(abutments.iter().cloned());
+    let mut pier_blocked: Vec<BlockedObstruction> = Vec::new();
+    let mut fallback_piers: Vec<&FacePier> = Vec::new();
+    for pier in piers {
+        if pier.station <= x_min || pier.station >= x_max {
+            continue;
+        }
+        let low = deck
+            .chords_between(pier.station - 1e-6, pier.station + 1e-6)
+            .map_or(f64::INFINITY, |c| c[0].0);
+        let z_cap = if low.is_finite() {
+            low
+        } else {
+            wsel.max(pier.elevations.last().copied().unwrap_or(wsel)) + 1.0
+        };
+        if let Some(obs) = pier.as_obstructions(z_cap) {
+            pier_blocked.extend(obs);
+        } else {
+            fallback_piers.push(pier);
+        }
+    }
+    let mut all_blocked = no_pier_blocked.clone();
+    all_blocked.extend(pier_blocked.iter().cloned());
+
     let base_blocked = Some(base_blocked.as_slice()).filter(|b| !b.is_empty());
-    let blocked = Some(blocked.as_slice()).filter(|b| !b.is_empty());
+    let no_pier_blocked = Some(no_pier_blocked.as_slice()).filter(|b| !b.is_empty());
+    let pier_blocked = Some(pier_blocked.as_slice()).filter(|b| !b.is_empty());
+    let all_blocked = Some(all_blocked.as_slice()).filter(|b| !b.is_empty());
 
     let banks = xs.is_overbank.as_ref().filter(|f| f.len() == xs.x.len()).and_then(|flags| {
         let first = flags.iter().position(|&f| !f)?;
@@ -2265,15 +2538,19 @@ fn integrate(
         let g = ground_between(xs, x, inset);
         obstruction_top_at(x + inset, base_blocked).map_or(g, |top| top.max(g))
     };
-    let ground_at = |x: f64, inset: f64| {
+    let no_pier_ground_at = |x: f64, inset: f64| {
         let g = ground_between(xs, x, inset);
-        obstruction_top_at(x + inset, blocked).map_or(g, |top| top.max(g))
+        obstruction_top_at(x + inset, no_pier_blocked).map_or(g, |top| top.max(g))
+    };
+    let ground_at = |x: f64, inset: f64| {
+        let g = no_pier_ground_at(x, inset);
+        obstruction_top_at(x + inset, pier_blocked).map_or(g, |top| top.max(g))
     };
 
-    // Active piers in an overbank split that overbank into separate wetted panels, as in HEC-RAS.
+    // Active overhanging fallback piers in an overbank split that overbank into separate panels.
     let mut overbank_pier_cuts: Vec<f64> = Vec::new();
-    for pier in piers {
-        if pier.station <= x_min || pier.station >= x_max || zone_at(pier.station) == 1 {
+    for pier in &fallback_piers {
+        if zone_at(pier.station) == 1 {
             continue;
         }
         let bottom = ground_at(pier.station, 0.0);
@@ -2289,7 +2566,7 @@ fn integrate(
     breaks.extend(&deck.stations);
     breaks.extend(&xs.n_stations);
     breaks.extend(&overbank_pier_cuts);
-    blocked.iter().flat_map(|b| b.iter()).for_each(|b| breaks.extend(&b.stations));
+    all_blocked.iter().flat_map(|b| b.iter()).for_each(|b| breaks.extend(&b.stations));
     if let Some(i) = ineffective {
         breaks.extend(i.edges());
     }
@@ -2305,25 +2582,39 @@ fn integrate(
     let mut previous = [None::<(f64, f64)>; 2];
     let mut previous_n15 = 0.0f64;
 
-    // Also break where the top of an obstruction or abutment meets the ground.
-    let crossings: Vec<f64> = breaks
-        .windows(2)
-        .filter_map(|w| {
-            let eps = 1e-6 * (w[1] - w[0]);
-            let gap = |x: f64, inset: f64| {
-                obstruction_top_at(x + inset, blocked).map(|t| t - ground_between(xs, x, inset))
-            };
-            let (a, b) = (gap(w[0], eps)?, gap(w[1], -eps)?);
-            (a * b < 0.0).then(|| w[0] + a / (a - b) * (w[1] - w[0]))
-        })
-        .collect();
+    // Also break where abutments/obstructions meet the ground, and where piers meet abutments/ground.
+    let mut crossings: Vec<f64> = Vec::new();
+    for w in breaks.windows(2) {
+        let eps = 1e-6 * (w[1] - w[0]);
+        let gap_ob = |x: f64, inset: f64| {
+            obstruction_top_at(x + inset, no_pier_blocked)
+                .map(|t| t - ground_between(xs, x, inset))
+        };
+        if let (Some(a), Some(b)) = (gap_ob(w[0], eps), gap_ob(w[1], -eps)) {
+            if a * b < 0.0 {
+                crossings.push(w[0] + a / (a - b) * (w[1] - w[0]));
+            }
+        }
+        let gap_pier = |x: f64, inset: f64| {
+            obstruction_top_at(x + inset, pier_blocked)
+                .map(|t| t - no_pier_ground_at(x, inset))
+        };
+        if let (Some(a), Some(b)) = (gap_pier(w[0], eps), gap_pier(w[1], -eps)) {
+            if a * b < 0.0 {
+                crossings.push(w[0] + a / (a - b) * (w[1] - w[0]));
+            }
+        }
+    }
     breaks.extend(crossings);
     breaks.sort_by(|a, b| a.total_cmp(b));
+    breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
 
     for w in breaks.windows(2) {
         let eps = 1e-6 * (w[1] - w[0]);
         let bga = base_ground_at(w[0], eps);
         let bgb = base_ground_at(w[1], -eps);
+        let npa = no_pier_ground_at(w[0], eps);
+        let npb = no_pier_ground_at(w[1], -eps);
         let ga = ground_at(w[0], eps);
         let gb = ground_at(w[1], -eps);
         let chords = deck.chords_between(w[0], w[1]);
@@ -2335,8 +2626,11 @@ fn integrate(
         }
         // Every line is straight between breaks, so split where any two of them cross.
         let mut lines = vec![(ga, gb), (wsel, wsel)];
-        if bga < ga - 1e-9 || bgb < gb - 1e-9 {
+        if bga < npa - 1e-9 || bgb < npb - 1e-9 {
             lines.push((bga, bgb));
+        }
+        if npa < ga - 1e-9 || npb < gb - 1e-9 {
+            lines.push((npa, npb));
         }
         if let Some([(la, ha), (lb, hb)]) = chords {
             lines.push((la, lb));
@@ -2363,27 +2657,39 @@ fn integrate(
             let n15 = xs.get_manning_n(x_mid).powf(1.5);
             // Bottom and top lines of the water under and over the deck.
             let base_ground = (bga, bgb);
+            let no_pier_ground = (npa, npb);
             let ground = (ga, gb);
             let surface = (wsel, wsel);
+            let moment_between = |bot: (f64, f64), top: (f64, f64)| {
+                let m = [c[0], tm, c[1]].map(|t| {
+                    let (b, t) = (at(bot, t), at(top, t));
+                    0.5 * ((wsel - b).powi(2) - (wsel - t).powi(2))
+                });
+                width * (m[0] + 4.0 * m[1] + m[2]) / 6.0
+            };
             if !ineff && !opening_only {
-                let moment_between = |bot: (f64, f64), top: (f64, f64)| {
-                    let m = [c[0], tm, c[1]].map(|t| {
-                        let (b, t) = (at(bot, t), at(top, t));
-                        0.5 * ((wsel - b).powi(2) - (wsel - t).powi(2))
-                    });
-                    width * (m[0] + 4.0 * m[1] + m[2]) / 6.0
-                };
-                if at(ground, tm) > at(base_ground, tm) && wsel > at(base_ground, tm) {
-                    let top = if wsel > at(ground, tm) { ground } else { surface };
+                if at(no_pier_ground, tm) > at(base_ground, tm) && wsel > at(base_ground, tm) {
+                    let top = if wsel > at(no_pier_ground, tm) { no_pier_ground } else { surface };
                     out.deck_moment += moment_between(base_ground, top);
                 }
                 if let Some([(la, ha), (lb, hb)]) = chords {
                     let (low, high) = ((la, lb), (ha, hb));
-                    let bot = if at(low, tm) > at(ground, tm) { low } else { ground };
+                    let bot = if at(low, tm) > at(no_pier_ground, tm) { low } else { no_pier_ground };
                     if at(high, tm) > at(bot, tm) && wsel > at(bot, tm) {
                         let top = if wsel > at(high, tm) { high } else { surface };
                         out.deck_moment += moment_between(bot, top);
                     }
+                }
+            }
+            if !ineff && at(ground, tm) > at(no_pier_ground, tm) + 1e-12 && wsel > at(no_pier_ground, tm) {
+                let p_lim = match chords {
+                    Some([(la, _), (lb, _)]) if at((la, lb), tm) < wsel => (la, lb),
+                    _ => surface,
+                };
+                if at(p_lim, tm) > at(no_pier_ground, tm) {
+                    let p_top = if at(ground, tm) < at(p_lim, tm) { ground } else { p_lim };
+                    out.pier_area += width * (at(p_top, tm) - at(no_pier_ground, tm));
+                    out.pier_moment += moment_between(no_pier_ground, p_top);
                 }
             }
             let mut spans = [None; 2];
@@ -2472,10 +2778,9 @@ fn integrate(
         }
     }
 
-    for pier in piers {
-        if pier.station <= x_min || pier.station >= x_max {
-            continue;
-        }
+    let mut fallback_pier_area = 0.0;
+    let mut fallback_pier_moment = 0.0;
+    for pier in fallback_piers {
         let bottom = ground_at(pier.station, 0.0);
         let eps = 1e-6;
         let low = deck
@@ -2518,6 +2823,8 @@ fn integrate(
         let n15 = xs.get_manning_n(pier.station).powf(1.5);
         out.pier_area += area;
         out.pier_moment += moment;
+        fallback_pier_area += area;
+        fallback_pier_moment += moment;
         let w_bed = pier.width_at(bottom);
         let w_ceil = if wsel > low { pier.width_at(low) } else { 0.0 };
         bed_sum -= w_bed * bottom;
@@ -2545,8 +2852,8 @@ fn integrate(
             out.top_width -= pier.width_at(wsel);
         }
     }
-    out.area -= out.pier_area;
-    out.moment -= out.pier_moment;
+    out.area -= fallback_pier_area;
+    out.moment -= fallback_pier_moment;
     out.bed_elevation = if bed_width > 1e-9 { bed_sum / bed_width } else { 0.0 };
     out.wetted_width = bed_width.max(0.0);
 

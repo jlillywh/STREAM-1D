@@ -29,7 +29,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B04 | One pier, Yarnell method | Two pier shape coefficients.
 - [x] B05 | Highest energy of the methods | Energy, momentum and Yarnell selected together.
 - [x] B06 | Several piers | Width changing with height, piers in the overbank, different stations up and downstream.
-- [ ] B07 | Sloping abutments | Left and right, with piers.
+- [x] B07 | Sloping abutments | Left and right, with piers.
 - [ ] B08 | Class B and C flow | Narrow opening that goes through critical depth; steep channel.
 - [ ] B09 | Pressure flow | Sluice and full orifice; started from the energy level and from the water surface.
 - [ ] B10 | Pressure and weir flow | Level and sagging road, low and high submergence.
