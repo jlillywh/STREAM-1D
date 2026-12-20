@@ -4938,6 +4938,84 @@ def build_b02(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b03(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B03: One pier, momentum method, with/without added friction and weight, Cd=1.2 and 2.0."""
+    pier = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(5.0, 45.0)),)
+    flows = [150.0, 500.0, 1200.0, 3000.0, 6000.0, 10000.0]
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B03_mom_cd20_fw",
+            "B03 Bridge One Pier Momentum - Cd=2.0, Friction + Weight",
+            "B03_20FW",
+            stem="B03",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier,
+            flows=flows,
+            use_energy=False,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            add_friction=True,
+            add_weight=True,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B03_mom_cd12_fw",
+            "B03 Bridge One Pier Momentum - Cd=1.2, Friction + Weight",
+            "B03_12FW",
+            stem="B03",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier,
+            flows=flows,
+            use_energy=False,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=1.2,
+            add_friction=True,
+            add_weight=True,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B03_mom_cd20_nofw",
+            "B03 Bridge One Pier Momentum - Cd=2.0, No Friction / No Weight",
+            "B03_20NoFW",
+            stem="B03",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier,
+            flows=flows,
+            use_energy=False,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            add_friction=False,
+            add_weight=False,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B03_mom_cd12_nowt",
+            "B03 Bridge One Pier Momentum - Cd=1.2, Friction Only (No Weight)",
+            "B03_12F",
+            stem="B03",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier,
+            flows=flows,
+            use_energy=False,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=1.2,
+            add_friction=True,
+            add_weight=False,
+            s0=0.0012,
+            dn_slope=0.0012,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -4957,6 +5035,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A16": build_a16,
     "B01": build_b01,
     "B02": build_b02,
+    "B03": build_b03,
 }
 
 

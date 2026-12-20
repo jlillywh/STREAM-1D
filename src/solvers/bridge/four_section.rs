@@ -146,6 +146,9 @@ pub struct FourSectionBridge<'a> {
     /// Pressure flow trigger criterion: true = upstream energy grade line (default),
     /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
     pub pressure_flow_use_energy: bool,
+    /// Include the channel friction force term in bridge momentum steps, matching HEC-RAS's
+    /// "Add Friction" momentum option (`Bridge Culvert` field 1).
+    pub momentum_add_friction: bool,
     /// Include the channel bed weight term in the momentum balance inside the bridge (`Bu <-> Bd`),
     /// matching HEC-RAS's "Add Weight" momentum option (`Bridge Culvert` field 2).
     pub momentum_add_weight: bool,
@@ -661,9 +664,13 @@ impl FourSectionBridge<'_> {
                 }
                 _ => p1.specific_force(q),
             };
-            let sf = (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2);
+            let fric_term = if self.momentum_add_friction {
+                (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2) * length
+            } else {
+                0.0
+            };
             // Friction holds the water back and the bed slope carries it along.
-            let outside = 0.5 * (p1.area + p2.area) * (sf * length - bed_drop);
+            let outside = 0.5 * (p1.area + p2.area) * (fric_term - bed_drop);
             Some(p2.specific_force(q) - target - outside)
         };
         match residual(critical) {
@@ -692,8 +699,12 @@ impl FourSectionBridge<'_> {
         };
         let residual = |w2: f64| {
             let p2 = self.force_props(to, w2)?;
-            let sf = (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2);
-            let friction = 0.5 * (p1.area + p2.area) * sf * length;
+            let friction = if self.momentum_add_friction {
+                let sf = (2.0 * q / (p1.conveyance + p2.conveyance)).powi(2);
+                0.5 * (p1.area + p2.area) * sf * length
+            } else {
+                0.0
+            };
             let weight = 0.5 * (p1.area + p2.area) * bed_drop;
             let structure_net = match (from, to) {
                 (Section::Two, Section::Bu) => {
@@ -1389,7 +1400,7 @@ impl FourSectionBridge<'_> {
                 // selected low-flow method, HEC-RAS checks momentum for Class B low flow (below
                 // the low chord and weir crest) and adopts momentum when Class B occurs.
                 let eg_e = self.energy_grade(Section::Two, two, q);
-                if !self.piers.is_empty() && eg_e < self.min_weir_elevation() {
+                if !self.piers.is_empty() && eg_e < deck_low && eg_e < self.min_weir_elevation() {
                     let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
                     let valid_m = self.energy_grade(Section::Two, two_m, q)
                         >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
@@ -2596,6 +2607,7 @@ mod tests {
             low_flow,
             high_flow_energy,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             drag_coeff: 2.0,
             yarnell_k: 1.25,
@@ -2754,6 +2766,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: true,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2824,6 +2837,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -2971,6 +2985,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3046,6 +3061,7 @@ mod tests {
             low_flow,
             high_flow_energy: true,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: add_weight,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3235,6 +3251,7 @@ mod tests {
             low_flow,
             high_flow_energy,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3344,6 +3361,7 @@ mod tests {
             low_flow: LowFlowChoice::Momentum,
             high_flow_energy: true,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: add_weight,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3409,6 +3427,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: false,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3611,6 +3630,7 @@ mod tests {
             low_flow: LowFlowChoice::Momentum,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: true,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3664,6 +3684,7 @@ mod tests {
             low_flow,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: add_weight,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -3739,6 +3760,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
             pressure_flow_use_energy: use_energy,
+            momentum_add_friction: true,
             momentum_add_weight: false,
             inlet_coeff: 0.34,
             orifice_coeff: 0.8,
@@ -3859,6 +3881,7 @@ mod tests {
             low_flow: choice,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: false,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -4007,6 +4030,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: true,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: false,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,
@@ -4079,6 +4103,7 @@ mod tests {
             low_flow: LowFlowChoice::Energy,
             high_flow_energy: false,
             pressure_flow_use_energy: true,
+            momentum_add_friction: true,
             momentum_add_weight: false,
             inlet_coeff: 0.0,
             orifice_coeff: 0.8,

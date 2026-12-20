@@ -127,6 +127,7 @@ def read_bridge(g, i):
             }
         elif line.startswith("Bridge Culvert-"):
             f = line[len("Bridge Culvert-"):].split(",")
+            b["add_friction"] = bool(number(f[0], 1)) if len(f) > 0 else True
             b["add_weight"] = bool(number(f[1], 1)) if len(f) > 1 else True
             b["pressure_use_energy"] = bool(number(f[2], -1)) if len(f) > 2 else True
     return b
@@ -377,7 +378,15 @@ def bridge_fields(bridges, station):
     def method(v):
         code = int(v[10])
         if code == 0:
+            en = bool(v[0])
             bits = (1 if v[1] else 0) + (2 if v[2] else 0) + (4 if v[4] else 0)
+            if not en:
+                if bits == 1:
+                    return 2
+                if bits == 2:
+                    return 1
+                if bits == 4:
+                    return 4
             return 3 if bits == 0 else 4 + bits
         return {1: 3, 2: 2, 3: 4}[code]
     out = {
@@ -386,6 +395,7 @@ def bridge_fields(bridges, station):
         "bridge_low_flow_methods": [method(v) for v in c],
         "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
         "bridge_pressure_flow_use_energy": [x.get("pressure_use_energy", True) for _, x in bridges],
+        "bridge_momentum_add_friction": [x.get("add_friction", True) for _, x in bridges],
         "bridge_momentum_add_weight": [x.get("add_weight", True) for _, x in bridges],
         "bridge_pressure_flow_coeffs_inlet": [v[6] for v in c],
         "bridge_orifice_coeffs": [v[7] for v in c],

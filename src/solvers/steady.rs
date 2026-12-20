@@ -263,6 +263,10 @@ pub struct SteadyInputs {
     /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
     #[serde(default)]
     pub bridge_pressure_flow_use_energy: Option<Vec<bool>>,
+    /// Include the channel friction force term in bridge momentum calculations (`Add Friction` in
+    /// HEC-RAS; defaults to true when omitted).
+    #[serde(default)]
+    pub bridge_momentum_add_friction: Option<Vec<bool>>,
     /// Include the channel bed weight term in bridge momentum calculations (`Add Weight` in HEC-RAS;
     /// defaults to true when omitted).
     #[serde(default)]
@@ -3343,6 +3347,7 @@ fn four_section_bridge<'a>(
         },
         high_flow_energy: pick(&inputs.bridge_high_flow_methods, b_idx) == Some(1),
         pressure_flow_use_energy: pick(&inputs.bridge_pressure_flow_use_energy, b_idx).unwrap_or(true),
+        momentum_add_friction: pick(&inputs.bridge_momentum_add_friction, b_idx).unwrap_or(true),
         momentum_add_weight: pick(&inputs.bridge_momentum_add_weight, b_idx).unwrap_or(true),
         drag_coeff: positive(&inputs.bridge_pier_drag_coeffs)
             .unwrap_or_else(|| shape.drag_coefficient()),

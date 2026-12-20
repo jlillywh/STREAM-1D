@@ -203,6 +203,10 @@ export interface BridgeArrays {
   bridge_low_flow_methods?: number[];
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
   bridge_high_flow_methods?: number[];
+  /** Include channel friction in bridge momentum balance (default true). */
+  bridge_momentum_add_friction?: boolean[];
+  /** Include bed weight in bridge momentum balance (default true). */
+  bridge_momentum_add_weight?: boolean[];
   /**
    * Pressure flow trigger criterion per bridge (HEC-RAS "Use EG for Pressure Criteria"):
    * `true` (default) compares the controlling low-flow upstream energy grade line against the

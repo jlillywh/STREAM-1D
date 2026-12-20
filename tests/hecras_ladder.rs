@@ -3958,13 +3958,13 @@ fn ladder_a14_mixed_flow_hydraulic_jump() {
 }
 
 /// Shared A05 meandering compound channel + four-section bridge builder for Stage B tests.
-fn stage_b_a05_bridge_inputs(
+fn stage_b_a05_bridge_inputs_with_slope(
     q: f64,
     open_left: f64,
     open_right: f64,
     low_flow_method: i32,
+    s0: f64,
 ) -> SteadyInputs {
-    let s0 = 0.0006;
     let z_down = 10.0;
     let reach_lengths: [(f64, f64, f64); 10] = [
         (420.0, 400.0, 380.0),
@@ -4067,6 +4067,15 @@ fn stage_b_a05_bridge_inputs(
     inputs.bridge_deck_high_elevations_downstream = Some(vec![deck_hi]);
     inputs.bridge_deck_low_elevations_downstream = Some(vec![deck_lo]);
     inputs
+}
+
+fn stage_b_a05_bridge_inputs(
+    q: f64,
+    open_left: f64,
+    open_right: f64,
+    low_flow_method: i32,
+) -> SteadyInputs {
+    stage_b_a05_bridge_inputs_with_slope(q, open_left, open_right, low_flow_method, 0.0006)
 }
 
 /// Step B01: Bridge opening without piers, low flow, energy method (deck high above water) on the
@@ -4192,6 +4201,97 @@ fn ladder_b02_one_pier_energy() {
             inputs.bridge_pier_stations_downstream = Some(vec![vec![pier_sta]]);
             inputs.bridge_pier_width_elevations = Some(vec![vec![vec![5.0, 45.0]]]);
             inputs.bridge_pier_width_values = Some(vec![vec![vec![pier_w, pier_w]]]);
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}
+
+/// Step B03: One pier, momentum method with and without added friction and weight, and drag
+/// coefficients 1.2 and 2.0 on the A05 bridge. Every section of all 24 profiles (240 sections)
+/// matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b03_one_pier_momentum() {
+    let cases: &[(&str, f64, bool, bool, f64, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B03_mom_cd20_fw",
+            2.0,
+            true,
+            true,
+            0.0006,
+            &[
+                (150.0, [14.2495, 14.0162, 13.7852, 13.6709, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (500.0, [16.7913, 16.5591, 16.3287, 16.2136, 16.1089, 15.9588, 15.7667, 15.5746, 15.3884, 15.1963]),
+                (1200.0, [18.9565, 18.7753, 18.6043, 18.2443, 18.0296, 17.9216, 17.7301, 17.5376, 17.3515, 17.1597]),
+                (3000.0, [22.2114, 22.0994, 21.9932, 20.7493, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687]),
+                (6000.0, [27.0293, 26.9624, 26.8977, 24.4764, 21.7974, 22.8785, 22.6887, 22.4944, 22.3083, 22.1173]),
+                (10000.0, [32.8383, 32.7927, 32.7478, 29.2587, 23.7568, 25.6340, 25.4445, 25.2499, 25.0639, 24.8730]),
+            ],
+        ),
+        (
+            "lad_B03_mom_cd12_fw",
+            1.2,
+            true,
+            true,
+            0.0006,
+            &[
+                (150.0, [14.2467, 14.0123, 13.7799, 13.6646, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (500.0, [16.7843, 16.5506, 16.3182, 16.2020, 16.1089, 15.9588, 15.7667, 15.5746, 15.3884, 15.1963]),
+                (1200.0, [18.9381, 18.7531, 18.5780, 18.2154, 18.0296, 17.9216, 17.7301, 17.5376, 17.3515, 17.1597]),
+                (3000.0, [22.1491, 22.0332, 21.9231, 20.6493, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687]),
+                (6000.0, [26.9096, 26.8403, 26.7731, 24.2661, 21.7974, 22.8785, 22.6887, 22.4944, 22.3083, 22.1173]),
+                (10000.0, [32.6660, 32.6189, 32.5724, 28.9548, 23.7568, 25.6340, 25.4445, 25.2499, 25.0639, 24.8730]),
+            ],
+        ),
+        (
+            "lad_B03_mom_cd20_nofw",
+            2.0,
+            false,
+            false,
+            0.0006,
+            &[
+                (150.0, [14.2393, 14.0021, 13.7659, 13.6482, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (500.0, [16.7751, 16.5392, 16.3043, 16.1866, 16.1089, 15.9588, 15.7667, 15.5746, 15.3884, 15.1963]),
+                (1200.0, [18.8997, 18.7066, 18.5222, 18.1541, 18.0296, 17.9216, 17.7301, 17.5376, 17.3515, 17.1597]),
+                (3000.0, [21.9819, 21.8544, 21.7328, 20.3691, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687]),
+                (6000.0, [26.6040, 26.5277, 26.4537, 23.6843, 21.7974, 22.8785, 22.6887, 22.4944, 22.3083, 22.1173]),
+                (10000.0, [32.3244, 32.2738, 32.2240, 28.3083, 23.7568, 25.6340, 25.4445, 25.2499, 25.0639, 24.8730]),
+            ],
+        ),
+        (
+            "lad_B03_mom_cd12_nowt",
+            1.2,
+            true,
+            false,
+            0.0012,
+            &[
+                (150.0, [15.3310, 14.8787, 14.4577, 14.2634, 14.0134, 13.7134, 13.3293, 12.9453, 12.5732, 12.1891]),
+                (500.0, [17.5148, 17.0694, 16.6406, 16.4332, 16.1526, 15.8525, 15.4684, 15.0842, 14.7119, 14.3275]),
+                (1200.0, [19.7034, 19.3258, 18.9973, 18.6002, 18.2251, 17.9459, 17.5624, 17.1778, 16.8056, 16.4216]),
+                (3000.0, [22.8270, 22.6573, 22.5153, 21.0562, 19.9090, 19.9997, 19.6186, 19.2315, 18.8589, 18.4757]),
+                (6000.0, [27.9089, 27.8333, 27.7653, 25.2824, 21.2887, 22.1872, 21.8075, 21.4191, 21.0466, 20.6644]),
+                (10000.0, [33.6609, 33.6116, 33.5654, 29.9741, 24.6707, 24.4368, 24.0577, 23.6685, 23.2960, 22.9141]),
+            ],
+        ),
+    ];
+
+    for &(name, cd, add_fric, add_wt, s0, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inputs = stage_b_a05_bridge_inputs_with_slope(q, 140.0, 184.0, 2, s0);
+            inputs.bridge_pier_stations = Some(vec![vec![162.0]]);
+            inputs.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+            inputs.bridge_pier_width_elevations = Some(vec![vec![vec![5.0, 45.0]]]);
+            inputs.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+            inputs.bridge_pier_drag_coeffs = Some(vec![cd]);
+            inputs.bridge_momentum_add_friction = Some(vec![add_fric]);
+            inputs.bridge_momentum_add_weight = Some(vec![add_wt]);
             let res = solve_steady(&inputs);
             for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
                 let diff = (got - exp).abs();
