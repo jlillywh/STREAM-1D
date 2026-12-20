@@ -5072,6 +5072,68 @@ def build_b04(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b05(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B05: Highest energy of Energy, Momentum, and Yarnell selected together."""
+    pier4 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(5.0, 45.0)),)
+    pier6 = (PierSpec(up_sta=156.0, dn_sta=156.0, widths=(6.0, 6.0), elevs=(5.0, 45.0)),)
+    pier8 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(8.0, 8.0), elevs=(5.0, 45.0)),)
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B05_highest_std",
+            "B05 Highest Energy - Energy, Momentum (Cd=2.0), Yarnell (K=1.25)",
+            "B05_Std",
+            stem="B05",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier4,
+            flows=[150.0, 500.0, 1200.0, 3000.0, 6000.0, 10000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.0,
+            yarnell_k=1.25,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B05_highest_mom_wins",
+            "B05 Highest Energy - High Drag Momentum (Cd=2.5) vs Energy & Yarnell",
+            "B05_Mom",
+            stem="B05",
+            open_left=100.0,
+            open_right=234.0,
+            deck_dist=15.0,
+            deck_width=20.0,
+            piers=pier6,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 10000.0, 16000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.5,
+            yarnell_k=1.05,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B05_highest_yarn_wins",
+            "B05 Highest Energy - High K Yarnell (K=1.50) vs Energy & Momentum",
+            "B05_Yarn",
+            stem="B05",
+            open_left=100.0,
+            open_right=234.0,
+            piers=pier8,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=0.9,
+            yarnell_k=1.50,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5093,6 +5155,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B02": build_b02,
     "B03": build_b03,
     "B04": build_b04,
+    "B05": build_b05,
 }
 
 
