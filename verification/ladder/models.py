@@ -109,6 +109,48 @@ class BoundarySpec:
     dn_val: float | None = None
 
 
+@dataclass(frozen=True)
+class PierSpec:
+    up_sta: float
+    dn_sta: float
+    widths: tuple[float, ...]
+    elevs: tuple[float, ...]
+    skew: float | None = None
+
+
+@dataclass(frozen=True)
+class BridgeSpec:
+    rm: str
+    distance: float
+    width: float
+    deck_x: tuple[float, ...]
+    deck_high: tuple[float, ...]
+    deck_low: tuple[float, ...]
+    deck_dn_x: tuple[float, ...] | None = None
+    deck_dn_high: tuple[float, ...] | None = None
+    deck_dn_low: tuple[float, ...] | None = None
+    weir_coeff: float = 2.6
+    skew: float = 0.0
+    max_submergence: float = 0.95
+    is_ogee: bool = False
+    piers: tuple[PierSpec, ...] = ()
+    # Low-flow methods: energy, momentum, yarnell, wspro; low_select: 0=highest energy, 1=energy, 2=momentum, 3=wspro
+    use_energy: bool = True
+    use_momentum: bool = False
+    use_yarnell: bool = False
+    use_wspro: bool = False
+    low_select: int = 1
+    high_flow_energy: bool = False
+    cd_sluice: float = 0.5
+    cd_orifice: float = 0.8
+    cd_pier: float | None = None
+    yarnell_k: float | None = None
+    wspro_c: float | None = None
+    add_friction: bool = True
+    add_weight: bool = True
+    pressure_use_energy: bool = True
+
+
 def write_prj(
     path: Path,
     title: str,
@@ -148,12 +190,58 @@ def write_prj(
     write_crlf(path, lines)
 
 
+def _format_bridge_lines(b: BridgeSpec) -> list[str]:
+    up_x, up_hi, up_lo = b.deck_x, b.deck_high, b.deck_low
+    dn_x = b.deck_dn_x if b.deck_dn_x is not None else up_x
+    dn_hi = b.deck_dn_high if b.deck_dn_high is not None else up_hi
+    dn_lo = b.deck_dn_low if b.deck_dn_low is not None else up_lo
+    af = -1 if b.add_friction else 0
+    aw = -1 if b.add_weight else 0
+    pe = -1 if b.pressure_use_energy else 0
+    og = -1 if b.is_ogee else 0
+    lines = [
+        f"Type RM Length L Ch R = 3 ,{b.rm:<8s},,,",
+        f"Bridge Culvert-{af},{aw},{pe},-1, 0 ",
+        "Deck Dist Width WeirC Skew NumUp NumDn MinLoCord MaxHiCord MaxSubmerge Is_Ogee",
+        f"{b.distance:g},{b.width:g},{b.weir_coeff:g},{b.skew:g}, {len(up_x)}, {len(dn_x)}, , , {b.max_submergence:g}, {og}, 0,0,,",
+    ]
+    lines.extend(format_fixed8_lines(up_x, per_line=10))
+    lines.extend(format_fixed8_lines(up_hi, per_line=10))
+    lines.extend(format_fixed8_lines(up_lo, per_line=10))
+    lines.extend(format_fixed8_lines(dn_x, per_line=10))
+    lines.extend(format_fixed8_lines(dn_hi, per_line=10))
+    lines.extend(format_fixed8_lines(dn_lo, per_line=10))
+    for p in b.piers:
+        sk = "" if p.skew is None else f"{p.skew:g}"
+        n = len(p.widths)
+        lines.append(f"Pier Skew, UpSta & Num, DnSta & Num= {sk} ,{p.up_sta:g}, {n} ,{p.dn_sta:g}, {n} , 0 , 0 , 0 ,,")
+        lines.extend(format_fixed8_lines(p.widths, per_line=10))
+        lines.extend(format_fixed8_lines(p.elevs, per_line=10))
+        lines.extend(format_fixed8_lines(p.widths, per_line=10))
+        lines.extend(format_fixed8_lines(p.elevs, per_line=10))
+    ef = -1 if b.use_energy else 0
+    mf = -1 if b.use_momentum else 0
+    yf = -1 if b.use_yarnell else 0
+    wf = -1 if b.use_wspro else 0
+    hf = -1 if b.high_flow_energy else 0
+    yk = "" if b.yarnell_k is None else f"{b.yarnell_k:g}"
+    wc = "" if b.wspro_c is None else f"{b.wspro_c:g}"
+    cp = "" if b.cd_pier is None else f"{b.cd_pier:g}"
+    lines.append(
+        f"BR Coef={ef} , {mf} , {yf} ,{yk}, {wf} ,{wc},{b.cd_sluice:g},{b.cd_orifice:g},{hf},{cp},{b.low_select},"
+    )
+    lines.append("WSPro=,,,, 1 ,,,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 ")
+    lines.append("")
+    return lines
+
+
 def write_geometry(
     path: Path,
     title: str,
     river: str,
     reach: str,
     sections: Sequence[CrossSection],
+    bridges: dict[int, BridgeSpec] | None = None,
 ) -> None:
     lines = [
         f"Geom Title={title}",
@@ -168,7 +256,7 @@ def write_geometry(
         "",
     ]
 
-    for xs in sections:
+    for idx, xs in enumerate(sections):
         l_len, ch_len, r_len = xs.lengths
         lines.append(
             f"Type RM Length L Ch R = 1 ,{xs.rm:<8s},{l_len:g},{ch_len:g},{r_len:g}"
@@ -221,6 +309,8 @@ def write_geometry(
         lines.append("XS Rating Curve= 0 ,0")
         lines.append(f"Exp/Cntr={xs.exp_contr[0]:g},{xs.exp_contr[1]:g}")
         lines.append("")
+        if bridges and idx in bridges:
+            lines.extend(_format_bridge_lines(bridges[idx]))
 
     lines.extend(
         [
@@ -4631,6 +4721,184 @@ def build_a14(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _build_b_a05_bridge_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    open_left: float,
+    open_right: float,
+    low_chord_offset: float = 30.0,
+    high_chord_offset: float = 33.0,
+    deck_dist: float = 20.0,
+    deck_width: float = 40.0,
+    flows: Sequence[float] = (150.0, 500.0, 1200.0, 3000.0, 7000.0, 14000.0),
+    piers: tuple[PierSpec, ...] = (),
+    use_energy: bool = True,
+    use_momentum: bool = False,
+    use_yarnell: bool = False,
+    use_wspro: bool = False,
+    low_select: int = 1,
+    high_flow_energy: bool = False,
+    cd_pier: float | None = None,
+    yarnell_k: float | None = None,
+    add_friction: bool = True,
+    add_weight: bool = True,
+    s0: float = 0.0006,
+    dn_slope: float = 0.0006,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage B bridge model on the A05 meandering compound channel."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "BridgeCh"
+    reach = "Main"
+    z_down = 10.0
+
+    # 10 sections with bridge between k=3 (RS 1600, Sec 3) and k=4 (RS 1520, Sec 2)
+    reach_lengths = [
+        (420.0, 400.0, 380.0),  # k=0 RS 2600
+        (380.0, 400.0, 420.0),  # k=1 RS 2200
+        (220.0, 200.0, 180.0),  # k=2 RS 1800 (Sec 4 approach)
+        (80.0, 80.0, 80.0),     # k=3 RS 1600 (Sec 3 upstream bounding -> Bridge -> Sec 2)
+        (260.0, 250.0, 240.0),  # k=4 RS 1520 (Sec 2 downstream bounding)
+        (340.0, 320.0, 300.0),  # k=5 RS 1270 (Sec 1 exit)
+        (300.0, 320.0, 340.0),  # k=6 RS 950
+        (310.0, 310.0, 310.0),  # k=7 RS 630
+        (330.0, 320.0, 310.0),  # k=8 RS 320
+        (0.0, 0.0, 0.0),        # k=9 RS 0
+    ]
+    n_sec = len(reach_lengths)
+    ch_dists = [0.0] * n_sec
+    inverts = [z_down] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        l_ch = reach_lengths[k][1]
+        ch_dists[k] = ch_dists[k + 1] + l_ch
+        inverts[k] = inverts[k + 1] + s0 * l_ch
+
+    # Bridge deck coordinates based on Sec 3 / Sec 2 invert
+    z_br = round(0.5 * (inverts[3] + inverts[4]), 4)
+    z_lo = round(z_br + low_chord_offset, 4)
+    z_hi = round(z_br + high_chord_offset, 4)
+    z_emb_base = round(z_br - 5.0, 4)
+    x_end = 384.0
+    deck_x = (0.0, open_left, open_left, open_right, open_right, x_end)
+    deck_high = (z_hi, z_hi, z_hi, z_hi, z_hi, z_hi)
+    deck_low = (z_emb_base, z_emb_base, z_lo, z_lo, z_emb_base, z_emb_base)
+    ineff_trig = round(z_hi - 0.5, 4)
+
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=24.0,
+            ch_side_slope=2.0,
+            left_bank_height=5.0,
+            right_bank_height=5.0,
+            lob_width=120.0,
+            rob_width=180.0,
+            lob_rise=1.5,
+            rob_rise=2.0,
+            wall_run=20.0,
+            total_depth=60.0,
+        )
+        ec = (0.5, 0.3) if k in (2, 3, 4) else (0.3, 0.1)
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (3, 4):
+            ineff = (
+                IneffectiveArea(left_sta=None, right_sta=open_left, elev=ineff_trig, permanent=False),
+                IneffectiveArea(left_sta=open_right, right_sta=None, elev=ineff_trig, permanent=False),
+            )
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(ch_dists[k]))}",
+                lengths=reach_lengths[k],
+                sta_elev=pts,
+                mann=[(0.0, 0.080), (banks[0], 0.032), (banks[1], 0.060)],
+                banks=banks,
+                exp_contr=ec,
+                ineff=ineff,
+            )
+        )
+
+    bridge = BridgeSpec(
+        rm="1560",
+        distance=deck_dist,
+        width=deck_width,
+        deck_x=deck_x,
+        deck_high=deck_high,
+        deck_low=deck_low,
+        piers=piers,
+        use_energy=use_energy,
+        use_momentum=use_momentum,
+        use_yarnell=use_yarnell,
+        use_wspro=use_wspro,
+        low_select=low_select,
+        high_flow_energy=high_flow_energy,
+        cd_pier=cd_pier,
+        yarnell_k=yarnell_k,
+        add_friction=add_friction,
+        add_weight=add_weight,
+    )
+
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections, bridges={3: bridge})
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_b01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B01: Bridge opening without piers, low flow, energy method (deck high above water)."""
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B01_channel_opening",
+            "B01 Bridge Low Flow Energy - Main Channel Opening (No Piers)",
+            "B01_Chan",
+            stem="B01",
+            open_left=140.0,
+            open_right=184.0,
+            flows=[150.0, 500.0, 1200.0, 3000.0, 6500.0, 11000.0],
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B01_wide_opening",
+            "B01 Bridge Low Flow Energy - Wide Overbank Opening (No Piers)",
+            "B01_Wide",
+            stem="B01",
+            open_left=100.0,
+            open_right=234.0,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 10000.0, 18000.0],
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B01_tight_throat",
+            "B01 Bridge Low Flow Energy - Contracted Throat Opening (No Piers)",
+            "B01_Tight",
+            stem="B01",
+            open_left=144.0,
+            open_right=180.0,
+            flows=[150.0, 450.0, 1000.0, 2200.0, 4500.0, 7500.0],
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -4648,6 +4916,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A13": build_a13,
     "A14": build_a14,
     "A16": build_a16,
+    "B01": build_b01,
 }
 
 

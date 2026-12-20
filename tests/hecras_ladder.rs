@@ -3956,3 +3956,178 @@ fn ladder_a14_mixed_flow_hydraulic_jump() {
         }
     }
 }
+
+/// Shared A05 meandering compound channel + four-section bridge builder for Stage B tests.
+fn stage_b_a05_bridge_inputs(
+    q: f64,
+    open_left: f64,
+    open_right: f64,
+    low_flow_method: i32,
+) -> SteadyInputs {
+    let s0 = 0.0006;
+    let z_down = 10.0;
+    let reach_lengths: [(f64, f64, f64); 10] = [
+        (420.0, 400.0, 380.0),
+        (380.0, 400.0, 420.0),
+        (220.0, 200.0, 180.0),
+        (80.0, 80.0, 80.0),
+        (260.0, 250.0, 240.0),
+        (340.0, 320.0, 300.0),
+        (300.0, 320.0, 340.0),
+        (310.0, 310.0, 310.0),
+        (330.0, 320.0, 310.0),
+        (0.0, 0.0, 0.0),
+    ];
+    let mut dists = [0.0_f64; 10];
+    let mut invs = [z_down; 10];
+    for k in (0..9).rev() {
+        dists[k] = dists[k + 1] + reach_lengths[k].1;
+        invs[k] = invs[k + 1] + s0 * reach_lengths[k].1;
+    }
+    let z_br = ((0.5 * (invs[3] + invs[4])) * 10000.0).round() / 10000.0;
+    let z_lo = ((z_br + 30.0) * 10000.0).round() / 10000.0;
+    let z_hi = ((z_br + 33.0) * 10000.0).round() / 10000.0;
+    let z_emb = ((z_br - 5.0) * 10000.0).round() / 10000.0;
+    let ineff_trig = ((z_hi - 0.5) * 10000.0).round() / 10000.0;
+
+    let sections: Vec<CrossSection> = (0..10)
+        .map(|k| {
+            let z0 = (invs[k] * 10000.0).round() / 10000.0;
+            let (exp, contr) = if (2..=4).contains(&k) { (0.5, 0.3) } else { (0.3, 0.1) };
+            let ineff = if k == 3 || k == 4 {
+                Some(IneffectiveFlowAreas {
+                    left_blocks: vec![
+                        IneffectiveBlock {
+                            station: open_left,
+                            elevation: ineff_trig,
+                            start: None,
+                            permanent: false,
+                        },
+                        IneffectiveBlock {
+                            station: 384.0,
+                            elevation: ineff_trig,
+                            start: Some(open_right),
+                            permanent: false,
+                        },
+                    ],
+                    right_blocks: vec![],
+                })
+            } else {
+                None
+            };
+            CrossSection {
+                station: dists[k],
+                x: vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0],
+                y: vec![z0 + 60.0, z0 + 6.5, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 7.0, z0 + 60.0],
+                n_stations: vec![0.0, 140.0, 184.0],
+                n_values: vec![0.080, 0.032, 0.060],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(contr),
+                coeff_expansion: Some(exp),
+                ineffective_flow_areas: ineff,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let deck_x = vec![0.0, open_left, open_left, open_right, open_right, 384.0];
+    let deck_hi = vec![z_hi; 6];
+    let deck_lo = vec![z_emb, z_emb, z_lo, z_lo, z_emb, z_emb];
+
+    let mut inputs = SteadyInputs::default();
+    inputs.cross_sections = sections;
+    inputs.flow_rate = q;
+    inputs.flow_rates = Some(vec![q; 10]);
+    inputs.regime = 0;
+    inputs.downstream_bc_type = Some(2);
+    inputs.downstream_bc_slope = Some(s0);
+    inputs.reach_lengths_left = Some(reach_lengths.iter().map(|r| r.0).collect());
+    inputs.reach_lengths_right = Some(reach_lengths.iter().map(|r| r.2).collect());
+    inputs.std_step_tol = Some(0.0001);
+    inputs.critical_tol = Some(0.0001);
+    inputs.max_std_step_trials = Some(40);
+    inputs.calc_critical_always = Some(true);
+    inputs.bridge_stations = Some(vec![0.5 * (dists[3] + dists[4])]);
+    inputs.bridge_computation_methods = Some(vec![1]);
+    inputs.bridge_low_flow_methods = Some(vec![low_flow_method]);
+    inputs.bridge_high_flow_methods = Some(vec![0]);
+    inputs.bridge_upstream_distances = Some(vec![20.0]);
+    inputs.bridge_lengths = Some(vec![40.0]);
+    inputs.bridge_weir_coeffs = Some(vec![2.6]);
+    inputs.bridge_max_weir_submergence = Some(vec![0.95]);
+    inputs.bridge_pressure_flow_coeffs_inlet = Some(vec![0.5]);
+    inputs.bridge_orifice_coeffs = Some(vec![0.8]);
+    inputs.bridge_pressure_flow_use_energy = Some(vec![true]);
+    inputs.bridge_momentum_add_weight = Some(vec![true]);
+    inputs.bridge_deck_stations = Some(vec![deck_x.clone()]);
+    inputs.bridge_deck_high_elevations = Some(vec![deck_hi.clone()]);
+    inputs.bridge_deck_low_elevations = Some(vec![deck_lo.clone()]);
+    inputs.bridge_deck_stations_downstream = Some(vec![deck_x]);
+    inputs.bridge_deck_high_elevations_downstream = Some(vec![deck_hi]);
+    inputs.bridge_deck_low_elevations_downstream = Some(vec![deck_lo]);
+    inputs
+}
+
+/// Step B01: Bridge opening without piers, low flow, energy method (deck high above water) on the
+/// A05 meandering compound channel across main-channel, wide-overbank, and tight-throat openings.
+/// Every section of all 18 profiles (180 sections) matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b01_bridge_opening_energy() {
+    let cases: &[(&str, f64, f64, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B01_channel_opening",
+            140.0,
+            184.0,
+            &[
+                (150.0, [14.2326, 13.9927, 13.7530, 13.6331, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (500.0, [16.7584, 16.5187, 16.2790, 16.1587, 16.1089, 15.9588, 15.7667, 15.5746, 15.3884, 15.1963]),
+                (1200.0, [18.8775, 18.6793, 18.4893, 18.1180, 18.0296, 17.9216, 17.7301, 17.5376, 17.3515, 17.1597]),
+                (3000.0, [21.9474, 21.8172, 21.6931, 20.3087, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687]),
+                (6500.0, [26.9890, 26.9092, 26.8317, 23.4273, 21.9938, 23.2574, 23.0676, 22.8733, 22.6872, 22.4962]),
+                (11000.0, [33.1101, 33.0577, 33.0060, 28.1938, 24.5246, 26.2450, 26.0553, 25.8606, 25.6743, 25.4834]),
+            ],
+        ),
+        (
+            "lad_B01_wide_opening",
+            100.0,
+            234.0,
+            &[
+                (150.0, [14.2326, 13.9927, 13.7530, 13.6331, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (600.0, [17.1917, 16.9520, 16.7122, 16.5928, 16.5430, 16.3926, 16.2006, 16.0085, 15.8224, 15.6303]),
+                (1800.0, [19.7655, 19.5581, 19.3548, 19.0207, 18.9382, 18.8248, 18.6339, 18.4408, 18.2547, 18.0632]),
+                (4500.0, [22.9592, 22.7791, 22.6013, 21.8114, 21.6337, 21.6527, 21.4626, 21.2685, 21.0824, 20.8913]),
+                (10000.0, [27.5743, 27.4106, 27.2472, 25.7489, 25.3517, 25.6340, 25.4445, 25.2499, 25.0639, 24.8730]),
+                (18000.0, [32.8365, 32.6842, 32.5311, 30.2043, 29.4084, 30.0424, 29.8530, 29.6582, 29.4721, 29.2814]),
+            ],
+        ),
+        (
+            "lad_B01_tight_throat",
+            144.0,
+            180.0,
+            &[
+                (150.0, [14.2326, 13.9927, 13.7530, 13.6331, 13.5841, 13.4341, 13.2421, 13.0501, 12.8641, 12.6721]),
+                (450.0, [16.4973, 16.2564, 16.0154, 15.8872, 15.8388, 15.7030, 15.5109, 15.3188, 15.1326, 14.9405]),
+                (1000.0, [18.4744, 18.2703, 18.0737, 17.7273, 17.6415, 17.5376, 17.3459, 17.1536, 16.9675, 16.7756]),
+                (2200.0, [20.8827, 20.7512, 20.6276, 19.4475, 19.1905, 19.3339, 19.1431, 18.9496, 18.7633, 18.5717]),
+                (4500.0, [24.9038, 24.8274, 24.7541, 21.8256, 20.6598, 21.6527, 21.4626, 21.2685, 21.0824, 20.8913]),
+                (7500.0, [30.1605, 30.1151, 30.0707, 25.8934, 22.4612, 23.9795, 23.7897, 23.5952, 23.4090, 23.2179]),
+            ],
+        ),
+    ];
+
+    for &(name, open_l, open_r, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let inputs = stage_b_a05_bridge_inputs(q, open_l, open_r, 3);
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}
