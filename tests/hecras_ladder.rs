@@ -204,6 +204,7 @@ fn ladder_a00_exact_section_properties() {
     }
 }
 
+
 /// Step A16: HEC-RAS trial-level sequence (Trial 0, 70% step, then secant) and stopping rule
 /// (accept within `std_step_tol`, keep best of `max_std_step_trials`) on:
 /// (1) the A00 compound channel (`lad_A16_compound_default` / `lad_A16_compound_tight`), and
@@ -1602,6 +1603,7 @@ fn ladder_a07_friction_slope_methods() {
     }
 }
 
+
 /// Step A08: ineffective flow areas (normal and multiple-block form, permanent and non-permanent,
 /// flow levels below, between, and above triggers, interior blocks, stepped blocks, negative and
 /// shifted stations, and normal-depth downstream boundary across a trigger discontinuity).
@@ -1915,6 +1917,7 @@ fn ladder_a08_ineffective_areas() {
         }
     }
 }
+
 
 /// Step A09: levees and blocked obstructions (`lad_A09_levees_both`, `lad_A09_levees_low_ground`,
 /// `lad_A09_blocked_single`, `lad_A09_blocked_multi`, 11 sections, normal-depth BC Sf = 0.0005,
@@ -2403,6 +2406,7 @@ fn ladder_a09_levees_and_blocked_obstructions() {
         }
     }
 }
+
 
 /// Ladder Step A10: Natural irregular sections (uneven ground with pools/riffles and vertical steps,
 /// high spots dividing flow in channel and overbanks including subdivided channel and overbank
@@ -3000,6 +3004,250 @@ fn ladder_a10_natural_irregular_sections() {
                 );
             }
             println!("{case_name} P{} (Q={flow}): max diff {max_diff:.5} ft", p_idx + 1);
+        }
+    }
+}
+
+/// Step A11: Two flow changes along the reach on A05 compound overbanks and coefficients.
+/// Covers two inflows (`lad_A11_increasing`), two diversions with asymmetric backwater
+/// (`lad_A11_decreasing`), inflow then diversion with elevated C&E on drawdown (`lad_A11_mixed_ce`),
+/// and large flow jumps with program-selected friction slope (`lad_A11_auto_sf`).
+#[test]
+fn ladder_a11_flow_change_along_reach() {
+    struct A11Case<'a> {
+        name: &'a str,
+        reach_lengths: &'a [(f64, f64, f64)],
+        s0: f64,
+        dn_slope: f64,
+        n_lob: f64,
+        n_ch: f64,
+        n_rob: f64,
+        bottom_width: f64,
+        ch_side_slope: f64,
+        left_bank_height: f64,
+        right_bank_height: f64,
+        lob_widths: &'a [f64],
+        rob_widths: &'a [f64],
+        lob_rise: f64,
+        rob_rise: f64,
+        exp_contr: &'a [(f64, f64)],
+        friction_slope_method: u8,
+        profiles: &'a [((f64, f64, f64), [f64; 11])],
+    }
+
+    let std_ec = [(0.3, 0.1); 11];
+    let mixed_ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3), (0.3, 0.1), (0.3, 0.1),
+    ];
+    let meander_lens = [
+        (300.0, 500.0, 700.0), (250.0, 500.0, 750.0), (350.0, 500.0, 400.0),
+        (650.0, 500.0, 280.0), (720.0, 500.0, 240.0), (420.0, 500.0, 320.0),
+        (280.0, 500.0, 680.0), (320.0, 500.0, 620.0), (600.0, 500.0, 300.0),
+        (350.0, 500.0, 450.0),
+    ];
+
+    let cases: &[A11Case] = &[
+        A11Case {
+            name: "lad_A11_increasing",
+            reach_lengths: &meander_lens,
+            s0: 0.0006,
+            dn_slope: 0.0006,
+            n_lob: 0.080,
+            n_ch: 0.032,
+            n_rob: 0.060,
+            bottom_width: 24.0,
+            ch_side_slope: 2.0,
+            left_bank_height: 5.0,
+            right_bank_height: 5.0,
+            lob_widths: &[120.0; 11],
+            rob_widths: &[180.0; 11],
+            lob_rise: 1.5,
+            rob_rise: 2.0,
+            exp_contr: &std_ec,
+            friction_slope_method: 0,
+            profiles: &[
+                ((100.0, 220.0, 400.0), [106.3575, 106.3068, 106.2675, 106.1448, 106.0099, 105.8941, 105.7956, 105.5331, 105.2331, 104.9331, 104.6330]),
+                ((300.0, 650.0, 1200.0), [108.9236, 108.8745, 108.8358, 108.6833, 108.5533, 108.4447, 108.3597, 108.0479, 107.7433, 107.4490, 107.1592]),
+                ((800.0, 1800.0, 3200.0), [111.3945, 111.3549, 111.3217, 111.1795, 111.0642, 110.9632, 110.8805, 110.5432, 110.2304, 109.9513, 109.6741]),
+                ((2000.0, 4500.0, 8000.0), [115.2856, 115.2556, 115.2282, 115.0879, 114.9903, 114.9006, 114.8239, 114.4309, 114.1174, 113.8492, 113.5794]),
+                ((5000.0, 11000.0, 18000.0), [121.1974, 121.1670, 121.1378, 120.9419, 120.8385, 120.7403, 120.6538, 120.1680, 119.8549, 119.5927, 119.3262]),
+                ((12000.0, 24000.0, 38000.0), [129.9821, 129.9469, 129.9123, 129.6374, 129.5339, 129.4338, 129.3442, 128.7028, 128.3902, 128.1318, 127.8673]),
+            ],
+        },
+        A11Case {
+            name: "lad_A11_decreasing",
+            reach_lengths: &[
+                (150.0, 500.0, 800.0), (200.0, 500.0, 750.0), (750.0, 500.0, 180.0),
+                (800.0, 500.0, 160.0), (300.0, 600.0, 450.0), (650.0, 450.0, 220.0),
+                (180.0, 550.0, 780.0), (700.0, 500.0, 200.0), (250.0, 450.0, 650.0),
+                (160.0, 500.0, 720.0),
+            ],
+            s0: 0.0005,
+            dn_slope: 0.00018,
+            n_lob: 0.100,
+            n_ch: 0.028,
+            n_rob: 0.055,
+            bottom_width: 20.0,
+            ch_side_slope: 2.0,
+            left_bank_height: 4.0,
+            right_bank_height: 7.0,
+            lob_widths: &[300.0; 11],
+            rob_widths: &[200.0; 11],
+            lob_rise: 1.0,
+            rob_rise: 2.0,
+            exp_contr: &std_ec,
+            friction_slope_method: 0,
+            profiles: &[
+                ((400.0, 220.0, 100.0), [106.7822, 106.2831, 105.5278, 105.0786, 104.7292, 104.2232, 103.6856, 103.3710, 103.2372, 103.1342, 103.0379]),
+                ((1000.0, 550.0, 250.0), [108.4867, 108.0734, 107.3147, 106.8968, 106.5132, 105.9799, 105.3793, 105.1483, 105.0221, 104.9246, 104.8337]),
+                ((2500.0, 1350.0, 600.0), [110.2773, 109.8188, 109.1016, 108.6049, 108.1364, 107.6681, 106.8909, 106.7560, 106.6183, 106.5333, 106.4606]),
+                ((6000.0, 3300.0, 1500.0), [112.7003, 112.1610, 111.3255, 110.8333, 110.2945, 109.8376, 109.0886, 109.0504, 108.9157, 108.8405, 108.7768]),
+                ((14000.0, 7500.0, 3500.0), [115.7716, 115.0269, 113.8577, 113.4574, 112.9308, 112.4921, 111.8710, 111.8554, 111.7395, 111.6622, 111.5931]),
+                ((30000.0, 16000.0, 7500.0), [119.8009, 118.8076, 117.2877, 117.1127, 116.6087, 116.1857, 115.6654, 115.6947, 115.5936, 115.5143, 115.4401]),
+            ],
+        },
+        A11Case {
+            name: "lad_A11_mixed_ce",
+            reach_lengths: &[
+                (700.0, 400.0, 180.0), (650.0, 400.0, 200.0), (200.0, 450.0, 700.0),
+                (180.0, 400.0, 650.0), (550.0, 350.0, 250.0), (300.0, 450.0, 600.0),
+                (680.0, 400.0, 170.0), (220.0, 400.0, 580.0), (500.0, 350.0, 220.0),
+                (600.0, 400.0, 190.0),
+            ],
+            s0: 0.0005,
+            dn_slope: 0.0025,
+            n_lob: 0.045,
+            n_ch: 0.030,
+            n_rob: 0.095,
+            bottom_width: 20.0,
+            ch_side_slope: 1.5,
+            left_bank_height: 5.0,
+            right_bank_height: 4.5,
+            lob_widths: &[220.0, 220.0, 120.0, 60.0, 60.0, 140.0, 260.0, 260.0, 100.0, 50.0, 180.0],
+            rob_widths: &[140.0, 140.0, 240.0, 80.0, 80.0, 200.0, 120.0, 120.0, 260.0, 90.0, 220.0],
+            lob_rise: 1.5,
+            rob_rise: 1.2,
+            exp_contr: &mixed_ec,
+            friction_slope_method: 0,
+            profiles: &[
+                ((200.0, 550.0, 180.0), [107.1358, 107.0887, 107.0499, 106.6293, 106.1813, 105.6641, 104.2751, 103.5911, 103.2499, 102.8734, 102.1292]),
+                ((600.0, 1650.0, 550.0), [109.7660, 109.7392, 109.7165, 109.1634, 108.5629, 108.2755, 106.8675, 105.8512, 105.4275, 104.9343, 104.0486]),
+                ((1500.0, 4200.0, 1400.0), [112.6510, 112.6270, 112.6028, 111.6168, 110.2536, 109.8295, 108.4230, 107.9616, 107.7120, 106.9334, 106.0160]),
+                ((3500.0, 9500.0, 3200.0), [116.8763, 116.8525, 116.8250, 115.1811, 112.2007, 111.7619, 110.5039, 110.1181, 109.8689, 108.1745, 107.4313]),
+                ((8000.0, 20000.0, 7000.0), [123.0826, 123.0560, 123.0203, 120.2545, 115.5440, 114.6738, 113.6254, 113.4165, 113.1631, 109.8773, 109.2823]),
+                ((16000.0, 36000.0, 14000.0), [130.4628, 130.4309, 130.3814, 126.0201, 119.8821, 118.5882, 117.9045, 117.8851, 117.5985, 112.6803, 111.7452]),
+            ],
+        },
+        A11Case {
+            name: "lad_A11_auto_sf",
+            reach_lengths: &meander_lens,
+            s0: 0.0006,
+            dn_slope: 0.0006,
+            n_lob: 0.080,
+            n_ch: 0.032,
+            n_rob: 0.060,
+            bottom_width: 24.0,
+            ch_side_slope: 2.0,
+            left_bank_height: 5.0,
+            right_bank_height: 5.0,
+            lob_widths: &[120.0; 11],
+            rob_widths: &[180.0; 11],
+            lob_rise: 1.5,
+            rob_rise: 2.0,
+            exp_contr: &std_ec,
+            friction_slope_method: 4,
+            profiles: &[
+                ((150.0, 600.0, 180.0), [107.5367, 107.4968, 107.4643, 107.2204, 106.6923, 106.0024, 104.6728, 103.8645, 103.5644, 103.2642, 102.9639]),
+                ((500.0, 2000.0, 600.0), [110.3991, 110.3647, 110.3371, 110.0543, 109.6144, 109.0565, 107.1668, 106.5291, 106.2285, 105.9286, 105.6288]),
+                ((1400.0, 5600.0, 1600.0), [113.2556, 113.2174, 113.1837, 112.7637, 112.2050, 111.4948, 109.5259, 108.6675, 108.3596, 108.0700, 107.7848]),
+                ((3500.0, 14000.0, 4000.0), [117.2704, 117.2257, 117.1837, 116.4504, 115.6858, 114.6864, 111.8501, 111.3118, 110.9989, 110.7231, 110.4485]),
+                ((9000.0, 30000.0, 10000.0), [122.4944, 122.4200, 122.3477, 121.0567, 120.0308, 118.6563, 115.7175, 115.7393, 115.4258, 115.1595, 114.8907]),
+                ((20000.0, 45000.0, 22000.0), [127.1043, 126.9479, 126.7920, 125.2492, 124.3068, 123.1930, 121.8924, 122.0871, 121.7743, 121.5133, 121.2476]),
+            ],
+        },
+    ];
+
+    for case in cases {
+        let n_sec = case.reach_lengths.len() + 1;
+        let mut ch_dists = vec![0.0; n_sec];
+        let mut inverts = vec![0.0; n_sec];
+        inverts[n_sec - 1] = 100.0;
+        for k in (0..n_sec - 1).rev() {
+            let l_ch = case.reach_lengths[k].1;
+            ch_dists[k] = ch_dists[k + 1] + l_ch;
+            inverts[k] = inverts[k + 1] + case.s0 * l_ch;
+        }
+        let wall_run = 20.0;
+        let total_depth = 100.0;
+        let sections: Vec<CrossSection> = (0..n_sec)
+            .map(|k| {
+                let z0 = (inverts[k] * 10000.0).round() / 10000.0;
+                let x_lb = wall_run + case.lob_widths[k];
+                let x_cl = x_lb + case.ch_side_slope * case.left_bank_height;
+                let x_cr = x_cl + case.bottom_width;
+                let x_rb = x_cr + case.ch_side_slope * case.right_bank_height;
+                let x_ro = x_rb + case.rob_widths[k];
+                let x_end = x_ro + wall_run;
+                let (exp, contr) = case.exp_contr[k];
+                CrossSection {
+                    station: ch_dists[k],
+                    x: vec![0.0, wall_run, x_lb, x_cl, x_cr, x_rb, x_ro, x_end],
+                    y: vec![
+                        z0 + total_depth,
+                        z0 + case.left_bank_height + case.lob_rise,
+                        z0 + case.left_bank_height,
+                        z0,
+                        z0,
+                        z0 + case.right_bank_height,
+                        z0 + case.right_bank_height + case.rob_rise,
+                        z0 + total_depth,
+                    ],
+                    n_stations: vec![0.0, x_lb, x_rb],
+                    n_values: vec![case.n_lob, case.n_ch, case.n_rob],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                    coeff_contraction: Some(contr),
+                    coeff_expansion: Some(exp),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut left_lens: Vec<f64> = case.reach_lengths.iter().map(|r| r.0).collect();
+        let mut right_lens: Vec<f64> = case.reach_lengths.iter().map(|r| r.2).collect();
+        left_lens.push(0.0);
+        right_lens.push(0.0);
+
+        for (p_idx, &((q0, q1, q2), expected)) in case.profiles.iter().enumerate() {
+            let flow_rates = vec![q0, q0, q0, q1, q1, q1, q1, q2, q2, q2, q2];
+            let mut inputs = SteadyInputs::default();
+            inputs.cross_sections = sections.clone();
+            inputs.flow_rate = q0;
+            inputs.flow_rates = Some(flow_rates);
+            inputs.regime = 0;
+            inputs.downstream_bc_type = Some(2);
+            inputs.downstream_bc_slope = Some(case.dn_slope);
+            inputs.reach_lengths_left = Some(left_lens.clone());
+            inputs.reach_lengths_right = Some(right_lens.clone());
+            inputs.friction_slope_method = Some(case.friction_slope_method);
+            inputs.std_step_tol = Some(0.0001);
+            inputs.critical_tol = Some(0.0001);
+            inputs.max_std_step_trials = Some(40);
+            inputs.calc_critical_always = Some(true);
+            let result = solve_steady(&inputs);
+            assert_eq!(result.wsel.len(), expected.len(), "{} P{}", case.name, p_idx + 1);
+            let mut max_diff = 0.0_f64;
+            for (i, (&got, &exp)) in result.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                max_diff = max_diff.max(diff);
+                assert!(
+                    diff <= 0.01,
+                    "{} P{} (Q={q0}/{q1}/{q2}) sec {i}: got {got:.4} ft, HEC-RAS {exp:.4} ft (diff {diff:.4} ft > 0.01 ft)",
+                    case.name,
+                    p_idx + 1
+                );
+            }
+            println!("{} P{} (Q={q0}/{q1}/{q2}): max diff {max_diff:.5} ft", case.name, p_idx + 1);
         }
     }
 }

@@ -3587,6 +3587,269 @@ def build_a10(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_a11_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    reach_lengths: Sequence[tuple[float, float, float]],
+    s0: float,
+    dn_slope: float,
+    n_lob: float,
+    n_ch: float,
+    n_rob: float,
+    bottom_width: float,
+    ch_side_slope: float,
+    left_bank_height: float,
+    right_bank_height: float,
+    lob_widths: Sequence[float],
+    rob_widths: Sequence[float],
+    lob_rise: float,
+    rob_rise: float,
+    flow_changes_by_idx: Sequence[tuple[int, Sequence[float]]],
+    exp_contr_list: Sequence[tuple[float, float]] | None = None,
+    friction_method: int = 1,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build one A11 case: A05 compound overbanks and coefficients with flow changes along the reach."""
+    n_sections = len(reach_lengths) + 1
+    if len(lob_widths) != n_sections or len(rob_widths) != n_sections:
+        raise ValueError("lob_widths and rob_widths must have length len(reach_lengths) + 1")
+    if exp_contr_list is not None and len(exp_contr_list) != n_sections:
+        raise ValueError("exp_contr_list must match number of sections")
+
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A11"
+    river = "FlowChg"
+    reach = "Main"
+    z_down = 100.0
+
+    ch_dists = [0.0] * n_sections
+    inverts = [0.0] * n_sections
+    inverts[-1] = z_down
+    for k in range(n_sections - 2, -1, -1):
+        l_ch = reach_lengths[k][1]
+        ch_dists[k] = ch_dists[k + 1] + l_ch
+        inverts[k] = inverts[k + 1] + s0 * l_ch
+
+    sections: list[CrossSection] = []
+    for k in range(n_sections):
+        rm = f"{int(round(ch_dists[k]))}"
+        z0 = round(inverts[k], 4)
+        lengths = reach_lengths[k] if k < n_sections - 1 else (0.0, 0.0, 0.0)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=bottom_width,
+            ch_side_slope=ch_side_slope,
+            left_bank_height=left_bank_height,
+            right_bank_height=right_bank_height,
+            lob_width=lob_widths[k],
+            rob_width=rob_widths[k],
+            lob_rise=lob_rise,
+            rob_rise=rob_rise,
+            wall_run=20.0,
+            total_depth=100.0,
+        )
+        ec = exp_contr_list[k] if exp_contr_list is not None else (0.3, 0.1)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_lob), (banks[0], n_ch), (banks[1], n_rob)],
+                banks=banks,
+                exp_contr=ec,
+            )
+        )
+
+    n_profiles = len(flow_changes_by_idx[0][1])
+    profile_names = [f"P{i + 1}" for i in range(n_profiles)]
+    flow_changes = [(sections[idx].rm, qs) for idx, qs in flow_changes_by_idx]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in range(n_profiles)]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        flow_changes,
+        boundaries,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        friction_method=friction_method,
+    )
+
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+
+    return project_dir
+
+
+def build_a11(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A11: Flow change along the reach (two flow changes with A05 coefficients and overbanks)."""
+    meander_lengths = [
+        (300.0, 500.0, 700.0),
+        (250.0, 500.0, 750.0),
+        (350.0, 500.0, 400.0),
+        (650.0, 500.0, 280.0),
+        (720.0, 500.0, 240.0),
+        (420.0, 500.0, 320.0),
+        (280.0, 500.0, 680.0),
+        (320.0, 500.0, 620.0),
+        (600.0, 500.0, 300.0),
+        (350.0, 500.0, 450.0),
+    ]
+    asym_lengths = [
+        (150.0, 500.0, 800.0),
+        (200.0, 500.0, 750.0),
+        (750.0, 500.0, 180.0),
+        (800.0, 500.0, 160.0),
+        (300.0, 600.0, 450.0),
+        (650.0, 450.0, 220.0),
+        (180.0, 550.0, 780.0),
+        (700.0, 500.0, 200.0),
+        (250.0, 450.0, 650.0),
+        (160.0, 500.0, 720.0),
+    ]
+    drawdown_lengths = [
+        (700.0, 400.0, 180.0),
+        (650.0, 400.0, 200.0),
+        (200.0, 450.0, 700.0),
+        (180.0, 400.0, 650.0),
+        (550.0, 350.0, 250.0),
+        (300.0, 450.0, 600.0),
+        (680.0, 400.0, 170.0),
+        (220.0, 400.0, 580.0),
+        (500.0, 350.0, 220.0),
+        (600.0, 400.0, 190.0),
+    ]
+    mixed_ce = [
+        (0.3, 0.1),
+        (0.3, 0.1),
+        (0.5, 0.3),
+        (0.5, 0.3),
+        (0.5, 0.3),
+        (0.3, 0.1),
+        (0.5, 0.3),
+        (0.5, 0.3),
+        (0.5, 0.3),
+        (0.3, 0.1),
+        (0.3, 0.1),
+    ]
+    return [
+        build_a11_case(
+            "lad_A11_increasing",
+            "A11 Flow Change - Two Inflows (A05 Meander)",
+            "A11_Incr",
+            reach_lengths=meander_lengths,
+            s0=0.0006,
+            dn_slope=0.0006,
+            n_lob=0.080,
+            n_ch=0.032,
+            n_rob=0.060,
+            bottom_width=24.0,
+            ch_side_slope=2.0,
+            left_bank_height=5.0,
+            right_bank_height=5.0,
+            lob_widths=[120.0] * 11,
+            rob_widths=[180.0] * 11,
+            lob_rise=1.5,
+            rob_rise=2.0,
+            flow_changes_by_idx=[
+                (0, [100.0, 300.0, 800.0, 2000.0, 5000.0, 12000.0]),
+                (3, [220.0, 650.0, 1800.0, 4500.0, 11000.0, 24000.0]),
+                (7, [400.0, 1200.0, 3200.0, 8000.0, 18000.0, 38000.0]),
+            ],
+            work_root=work_root,
+        ),
+        build_a11_case(
+            "lad_A11_decreasing",
+            "A11 Flow Change - Two Diversions (A05 Asymmetric Backwater)",
+            "A11_Decr",
+            reach_lengths=asym_lengths,
+            s0=0.0005,
+            dn_slope=0.00018,
+            n_lob=0.100,
+            n_ch=0.028,
+            n_rob=0.055,
+            bottom_width=20.0,
+            ch_side_slope=2.0,
+            left_bank_height=4.0,
+            right_bank_height=7.0,
+            lob_widths=[300.0] * 11,
+            rob_widths=[200.0] * 11,
+            lob_rise=1.0,
+            rob_rise=2.0,
+            flow_changes_by_idx=[
+                (0, [400.0, 1000.0, 2500.0, 6000.0, 14000.0, 30000.0]),
+                (3, [220.0, 550.0, 1350.0, 3300.0, 7500.0, 16000.0]),
+                (7, [100.0, 250.0, 600.0, 1500.0, 3500.0, 7500.0]),
+            ],
+            work_root=work_root,
+        ),
+        build_a11_case(
+            "lad_A11_mixed_ce",
+            "A11 Flow Change - Inflow then Diversion with Strong C&E (A05 Drawdown)",
+            "A11_MixCE",
+            reach_lengths=drawdown_lengths,
+            s0=0.0005,
+            dn_slope=0.0025,
+            n_lob=0.045,
+            n_ch=0.030,
+            n_rob=0.095,
+            bottom_width=20.0,
+            ch_side_slope=1.5,
+            left_bank_height=5.0,
+            right_bank_height=4.5,
+            lob_widths=[220.0, 220.0, 120.0, 60.0, 60.0, 140.0, 260.0, 260.0, 100.0, 50.0, 180.0],
+            rob_widths=[140.0, 140.0, 240.0, 80.0, 80.0, 200.0, 120.0, 120.0, 260.0, 90.0, 220.0],
+            lob_rise=1.5,
+            rob_rise=1.2,
+            flow_changes_by_idx=[
+                (0, [200.0, 600.0, 1500.0, 3500.0, 8000.0, 16000.0]),
+                (3, [550.0, 1650.0, 4200.0, 9500.0, 20000.0, 36000.0]),
+                (7, [180.0, 550.0, 1400.0, 3200.0, 7000.0, 14000.0]),
+            ],
+            exp_contr_list=mixed_ce,
+            work_root=work_root,
+        ),
+        build_a11_case(
+            "lad_A11_auto_sf",
+            "A11 Flow Change - Large Jumps with Program-Selected Sf (A05 Meander)",
+            "A11_AutoSf",
+            reach_lengths=meander_lengths,
+            s0=0.0006,
+            dn_slope=0.0006,
+            n_lob=0.080,
+            n_ch=0.032,
+            n_rob=0.060,
+            bottom_width=24.0,
+            ch_side_slope=2.0,
+            left_bank_height=5.0,
+            right_bank_height=5.0,
+            lob_widths=[120.0] * 11,
+            rob_widths=[180.0] * 11,
+            lob_rise=1.5,
+            rob_rise=2.0,
+            flow_changes_by_idx=[
+                (0, [150.0, 500.0, 1400.0, 3500.0, 9000.0, 20000.0]),
+                (3, [600.0, 2000.0, 5600.0, 14000.0, 30000.0, 45000.0]),
+                (7, [180.0, 600.0, 1600.0, 4000.0, 10000.0, 22000.0]),
+            ],
+            friction_method=0,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -3599,6 +3862,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A08": build_a08,
     "A09": build_a09,
     "A10": build_a10,
+    "A11": build_a11,
     "A16": build_a16,
 }
 
