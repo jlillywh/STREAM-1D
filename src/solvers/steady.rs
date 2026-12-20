@@ -1300,11 +1300,13 @@ fn solve_critical_depth_with_options(
             .filter(|&b| b > y_min + 1e-6)
             .unwrap_or(y_max);
         let bank_height = (bank_min - y_min).max(0.0);
-        // Level-6 logs (Critical Creek, A12 rectangular/trapezoidal/compound) use
-        // 0.2 * bank_height at the downstream boundary XS (STRWSE) and clamp the carried depth
-        // to [0.2 * bank_height, 0.9 * max(bank_height, floor(Q))] at interior sections (BCKWTR).
+        // Level-6 logs (Critical Creek, A00..A12) use 0.2 * bank_height at the downstream boundary
+        // XS (STRWSE) and clamp the carried depth to [0.2 * bank_height, 0.9 * max(bank_height,
+        // floor(Q))] at interior sections (BCKWTR). Whenever the resulting starting depth is
+        // <= 1.0 ft (e.g. bank_height <= 5.0 ft with no deeper carried depth), HEC-RAS seeds
+        // CRIT_PAR at the section midpoint 0.5 * (y_min + 0.01 ft + y_max).
         let floor_d = 0.2 * bank_height;
-        let start_depth = if is_downstream_boundary {
+        let raw_start_depth = if is_downstream_boundary {
             floor_d
         } else {
             let cap = 0.9 * bank_height.max(crit_par_bank_floor_m(q));
@@ -1312,6 +1314,12 @@ fn solve_critical_depth_with_options(
                 Some(prev) if prev > 1e-6 => prev.max(floor_d).min(cap),
                 _ => cap,
             }
+        };
+        let midpoint_depth = 0.5 * (y_max - y_min - 0.01 * FT_TO_M);
+        let start_depth = if raw_start_depth <= 1.0 * FT_TO_M + 1e-9 && midpoint_depth > raw_start_depth {
+            midpoint_depth
+        } else {
+            raw_start_depth
         };
         let energy = |elev: f64| {
             let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
@@ -11189,5 +11197,37 @@ mod tests {
         };
         assert!(parabolic_critical_depth(rect_e(21.8, 20_000.0), 0.0, 16.0 * FT_TO_M, 0.0001 * FT_TO_M).is_some());
         assert!(parabolic_critical_depth(rect_e(20.0, 20_000.0), 0.0, 16.0 * FT_TO_M, 0.0001 * FT_TO_M).is_none());
+
+        // Compound section with bank_height = 5.0 ft (0.2 * 5.0 = 1.0 ft <= 1.0 ft): HEC-RAS
+        // seeds CRIT_PAR at the section midpoint 0.5 * (y_min + 0.01 + y_max) = 130.005 ft.
+        let comp = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 20.0, 160.0, 167.5, 187.5, 198.0, 378.0, 398.0],
+            y: vec![160.0, 107.5, 105.0, 100.0, 100.0, 107.0, 110.0, 160.0],
+            n_stations: vec![0.0, 160.0, 198.0],
+            n_values: vec![0.060, 0.024, 0.050],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let comp_m = comp.to_metric();
+        let comp_table = comp_m.generate_lookup_table(100);
+        for (q_cfs, hecras_wc_ft) in [(100.0, 100.8974), (10_000.0, 111.3443), (25_000.0, 114.6404)] {
+            let (yc_m, _) = solve_critical_depth_with_options(
+                Some(&comp_m),
+                &comp_table,
+                q_cfs * CFS_TO_CMS,
+                CriticalDepthMethod::Parabolic,
+                true,
+                None,
+                0.0001 * FT_TO_M,
+                true,
+            );
+            let wc_ft = 100.0 + yc_m / FT_TO_M;
+            assert!(
+                (wc_ft - hecras_wc_ft).abs() <= 0.006,
+                "CRIT_PAR midpoint seed Q={q_cfs} got {wc_ft:.4} ft vs HEC-RAS {hecras_wc_ft:.4} ft"
+            );
+        }
     }
 }
