@@ -807,7 +807,12 @@ impl FourSectionBridge<'_> {
         let three = self.props(Section::Three, tailwater)?;
         let ratio = opening.pier_area / (opening.area + opening.pier_area);
         let velocity_head = (q_open / three.area).powi(2) / (2.0 * G_METRIC);
-        let omega = velocity_head / (tailwater - self.bed(Section::Three));
+        let hyd_depth = if three.top_width > 1e-6 {
+            three.area / three.top_width
+        } else {
+            (tailwater - self.bed(Section::Three)).max(1e-6)
+        };
+        let omega = three.velocity_head(q_open) / hyd_depth;
         let k = self.yarnell_k;
         Some(
             tailwater
@@ -853,7 +858,14 @@ impl FourSectionBridge<'_> {
         let three = self.props(Section::Three, tailwater)?;
         let ratio = opening.pier_area / (opening.area + opening.pier_area);
         let velocity_head = (q / three.area).powi(2) / (2.0 * G_METRIC);
-        let omega = velocity_head / (tailwater - self.bed(Section::Three));
+        // HEC-RAS Ch. 5 Eq. 5-8: omega is the ratio of velocity head (alpha_2 * V_2^2 / 2g) to
+        // hydraulic depth (A_2 / T_2) at Section 2 (Section::Three).
+        let hyd_depth = if three.top_width > 1e-6 {
+            three.area / three.top_width
+        } else {
+            (tailwater - self.bed(Section::Three)).max(1e-6)
+        };
+        let omega = three.velocity_head(q) / hyd_depth;
         let k = self.yarnell_k;
         Some(
             tailwater
@@ -1427,6 +1439,21 @@ impl FourSectionBridge<'_> {
                 }
             }
             LowFlowChoice::Yarnell => {
+                // Per HEC-RAS Ch. 5, Yarnell applies only to Class A low flow; when B_D_M detects
+                // Class B low flow (critical depth inside the bridge below the low chord and weir
+                // crest), HEC-RAS adopts the Momentum Class B solution.
+                if !self.piers.is_empty() {
+                    let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
+                    let eg_m = self.energy_grade(Section::Two, two_m, q);
+                    let valid_m = eg_m >= self.energy_grade(Section::Three, tailwater, q) - 1e-6;
+                    if valid_m
+                        && bu_m < deck_low
+                        && eg_m < self.min_weir_elevation()
+                        && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
+                    {
+                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                    }
+                }
                 if let Some(y) = self.yarnell_answer(tailwater, q) {
                     (tailwater, tailwater, y, false, false, None, None, None)
                 } else {

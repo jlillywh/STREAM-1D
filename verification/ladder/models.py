@@ -5016,6 +5016,62 @@ def build_b03(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b04(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B04: One pier, Yarnell method with different pier shape coefficients K."""
+    pier4 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(5.0, 45.0)),)
+    pier6 = (PierSpec(up_sta=156.0, dn_sta=156.0, widths=(6.0, 6.0), elevs=(5.0, 45.0)),)
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B04_yarnell_k090",
+            "B04 Bridge One Pier Yarnell - Semicircular Pier K=0.90",
+            "B04_K090",
+            stem="B04",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier4,
+            flows=[150.0, 500.0, 1200.0, 2500.0, 4000.0],
+            use_energy=False,
+            use_momentum=False,
+            use_yarnell=True,
+            low_select=0,
+            yarnell_k=0.90,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B04_yarnell_k125",
+            "B04 Bridge One Pier Yarnell - Square Pier K=1.25",
+            "B04_K125",
+            stem="B04",
+            open_left=140.0,
+            open_right=184.0,
+            piers=pier4,
+            flows=[150.0, 500.0, 1200.0, 2500.0, 4000.0],
+            use_energy=False,
+            use_momentum=False,
+            use_yarnell=True,
+            low_select=0,
+            yarnell_k=1.25,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B04_yarnell_wide_k105",
+            "B04 Bridge One Pier Yarnell - Wide Opening K=1.05",
+            "B04_K105",
+            stem="B04",
+            open_left=100.0,
+            open_right=234.0,
+            piers=pier6,
+            flows=[150.0, 600.0, 1800.0, 4500.0, 9000.0],
+            use_energy=False,
+            use_momentum=False,
+            use_yarnell=True,
+            low_select=0,
+            yarnell_k=1.05,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5036,6 +5092,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B01": build_b01,
     "B02": build_b02,
     "B03": build_b03,
+    "B04": build_b04,
 }
 
 

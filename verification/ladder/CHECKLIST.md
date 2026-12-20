@@ -26,7 +26,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B01 | Opening without piers, low flow, energy method | Deck high above the water.
 - [x] B02 | One pier, energy method | The same bridge with a single pier of constant width.
 - [x] B03 | One pier, momentum method | With and without added friction and weight; drag coefficients 1.2 and 2.0.
-- [ ] B04 | One pier, Yarnell method | Two pier shape coefficients.
+- [x] B04 | One pier, Yarnell method | Two pier shape coefficients.
 - [ ] B05 | Highest energy of the methods | Energy, momentum and Yarnell selected together.
 - [ ] B06 | Several piers | Width changing with height, piers in the overbank, different stations up and downstream.
 - [ ] B07 | Sloping abutments | Left and right, with piers.
