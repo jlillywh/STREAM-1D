@@ -1112,14 +1112,19 @@ fn smooth_minimum_energy_depth(
     let cliff_h = 0.01 * FT_TO_M;
     let cliff_tol = 4.0 * crit_tol_m;
     let multi_min_energy_margin = 1.0 * FT_TO_M;
-    let mut valid_minima: Vec<(f64, f64)> = Vec::new();
+    // Verified against HEC-RAS 7.0.2 CRIT_SEC on depressed-overbank levee sweeps: a dry-overbank
+    // levee-crest cliff minimum is considered against an earlier confined minimum only when the
+    // energy rise from the confined minimum up to the levee crest is under 0.50 ft (0.457 ft
+    // switches to the levee crest; 0.498 ft stays on the confined minimum).
+    let levee_cliff_barrier_max = 0.50 * FT_TO_M;
+    let mut valid_minima: Vec<(f64, f64, Option<f64>)> = Vec::new();
     let mut cliff_fallback: Option<(f64, f64)> = None;
 
     for (grid, break_after) in regions {
         if grid.len() >= 3 {
             let samples: Vec<(f64, f64)> = grid.into_iter().map(|w| (w, energy(w))).collect();
             let refine_interval = |mut low: f64, mut high: f64| {
-                for _ in 0..50 {
+                for _ in 0..60 {
                     let third = (high - low) / 3.0;
                     if energy(low + third) < energy(high - third) {
                         high -= third;
@@ -1138,7 +1143,7 @@ fn smooth_minimum_energy_depth(
                 let w_min = refine_interval(samples[0].0, samples[1].0);
                 let e_min = energy(w_min);
                 if w_min > samples[0].0 + 1e-4 && e_min < samples[0].1 {
-                    valid_minima.push((w_min, e_min));
+                    valid_minima.push((w_min, e_min, None));
                 }
             }
             for k in 1..samples.len() - 1 {
@@ -1154,7 +1159,7 @@ fn smooth_minimum_energy_depth(
                     let w_min = refine_interval(samples[k - 1].0, samples[k + 1].0);
                     let e_min = energy(w_min);
                     if e_min.is_finite() {
-                        valid_minima.push((w_min, e_min));
+                        valid_minima.push((w_min, e_min, None));
                     }
                 }
             }
@@ -1178,15 +1183,17 @@ fn smooth_minimum_energy_depth(
                     let dw = cliff_h * s2 / (s2 - s1);
                     let w_cand = zl + dw;
                     let e_cand = energy(w_cand);
-                    let activates_dry_overbank = crit_tol_m < 0.003 * FT_TO_M && {
+                    let activates_dry_overbank = {
                         let row_lo = geometry_row_at_elevation(table, xs_metric, zl - 1e-7, None, None);
                         let row_hi = geometry_row_at_elevation(table, xs_metric, zl + 1e-7, None, None);
                         (row_lo.conveyance_left <= 1e-9 && row_hi.conveyance_left > 1e-9)
                             || (row_lo.conveyance_right <= 1e-9 && row_hi.conveyance_right > 1e-9)
                     };
                     if e_cand.is_finite() {
-                        if dw > cliff_tol || activates_dry_overbank {
-                            valid_minima.push((w_cand, e_cand));
+                        if dw > cliff_tol {
+                            valid_minima.push((w_cand, e_cand, None));
+                        } else if activates_dry_overbank {
+                            valid_minima.push((w_cand, e_cand, Some(e0)));
                         } else if cliff_fallback.is_none_or(|(_, best_e)| e_cand < best_e) {
                             cliff_fallback = Some((w_cand, e_cand));
                         }
@@ -1195,11 +1202,13 @@ fn smooth_minimum_energy_depth(
             }
         }
     }
-    if let Some(&(mut best_w, mut best_e)) = valid_minima.first() {
+    if let Some(&(mut best_w, mut best_e, _)) = valid_minima.first() {
         // HEC-RAS CRIT_SEC retains the lowest-elevation valid minimum unless a higher valid
-        // minimum reduces total energy by more than 1.0 ft.
-        for &(w, e) in &valid_minima[1..] {
-            if e < best_e - multi_min_energy_margin {
+        // minimum reduces total energy by more than 1.0 ft (and for dry-overbank levee cliffs,
+        // the energy barrier up to the crest does not exceed 0.50 ft).
+        for &(w, e, barrier_e0) in &valid_minima[1..] {
+            let barrier_ok = barrier_e0.is_none_or(|e0| e0 - best_e < levee_cliff_barrier_max);
+            if barrier_ok && e < best_e - multi_min_energy_margin {
                 best_w = w;
                 best_e = e;
             }
@@ -1285,6 +1294,7 @@ fn solve_critical_depth_with_options(
             .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area);
 
     let mut next_carry = prev_carry_depth;
+    let mut crit_par_failed = false;
     if method == CriticalDepthMethod::Secant {
         if let Some(depth) = smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m, true) {
             let yc_ch = ((y_min + depth) - ch_min).max(0.0);
@@ -1333,15 +1343,18 @@ fn solve_critical_depth_with_options(
             let yc_ch = ((y_min + depth) - ch_min).max(0.0);
             return (depth, Some(yc_ch));
         }
-        // Parabolic search did not converge: automatically fall back to global minimum energy
-        // scan (matching HEC-RAS's CRIT_PAR -> CRIT_SEC fallback) and keep start_depth as the
-        // carried depth for the next section.
+        // Parabolic search did not converge: automatically fall back to HEC-RAS CRIT_SEC
+        // (with 1.0 ft multi-minimum energy margin) and keep start_depth as the carried depth
+        // for the next section.
+        crit_par_failed = true;
         next_carry = Some(start_depth);
     }
 
     if needs_energy_min {
         let fallback_depth = if force_secant {
             smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m, false)
+        } else if crit_par_failed {
+            smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m, true)
         } else {
             minimum_energy_depth(table, xs_metric, q)
         };
@@ -1522,8 +1535,16 @@ fn solve_normal_depth(
     }
 
     // Regula falsi phase: linear interpolation in K until within 0.1% of target_k.
+    // On strongly convex compound sections (where hi sits on a wide overbank with K(hi) >> target_k),
+    // plain regula falsi can update only one endpoint repeatedly without shrinking the bracket;
+    // break stagnation with a bisection step whenever the same side repeats 4 times in a row.
+    let mut last_side: i8 = 0;
+    let mut same_side_streak: usize = 0;
     for _ in 0..100 {
-        let w = if (khi - klo).abs() > 1e-12 {
+        let w = if same_side_streak >= 4 {
+            same_side_streak = 0;
+            0.5 * (lo + hi)
+        } else if (khi - klo).abs() > 1e-12 {
             let cand = lo + (target_k - klo) / (khi - klo) * (hi - lo);
             if cand > lo && cand < hi {
                 cand
@@ -1540,12 +1561,20 @@ fn solve_normal_depth(
         if (hi - lo).abs() < 1e-9 {
             break;
         }
-        if kw < target_k {
+        let side: i8 = if kw < target_k {
             lo = w;
             klo = kw;
+            -1
         } else {
             hi = w;
             khi = kw;
+            1
+        };
+        if side == last_side {
+            same_side_streak += 1;
+        } else {
+            last_side = side;
+            same_side_streak = 1;
         }
     }
     let mid = 0.5 * (lo + hi);
@@ -1915,6 +1944,7 @@ impl StepTolerances {
             max_trials: inputs
                 .max_std_step_trials
                 .filter(|&n| n >= 1)
+                .map(|n| n.min(500))
                 .unwrap_or(HEC_DEFAULT_MAX_TRIALS),
             max_error_tol,
             super_min_error_tol: HEC_SUPER_MIN_ERROR_TOL.min(max_error_tol),
@@ -2110,7 +2140,14 @@ fn solve_step_varying_flow_outcome_with_options(
 
     // HEC-RAS WSCHECK fallback for a minimum-error trial `(y_trial, err_trial)` where
     // `err_trial = WS_computed - y_trial`, so `ws_comp = y_trial + err_trial`.
-    let minimum_error_fallback = |y_trial: f64, err_trial: f64, comp_eval: Option<(f64, f64)>, fallback_sf: Option<f64>| -> StepOutcome {
+    let minimum_error_fallback = |y_trial: f64,
+                                  err_trial: f64,
+                                  comp_eval: Option<(f64, f64)>,
+                                  crit_eval: Option<(f64, f64)>,
+                                  fallback_sf: Option<f64>,
+                                  ws_crit_local: f64,
+                                  lower_bound_local: f64|
+     -> StepOutcome {
         let ws_comp = y_trial + err_trial;
         let abs_err = err_trial.abs();
         let sf_out = comp_eval.map(|(_, sf)| sf).or(fallback_sf);
@@ -2118,9 +2155,9 @@ fn solve_step_varying_flow_outcome_with_options(
             && comp_eval.is_some_and(|(ec, _)| ec.abs() <= tols.std_step_tol)
         {
             let on_valid_side = if is_subcritical {
-                ws_comp >= subcritical_floor - 1e-6
+                ws_comp >= lower_bound_local - 1e-6
             } else {
-                ws_comp <= ws_crit + 1e-6 && ws_comp > z2_min + 1e-5
+                ws_comp <= ws_crit_local + 1e-6 && ws_comp > z2_min + 1e-5
             };
             if on_valid_side {
                 return StepOutcome {
@@ -2132,9 +2169,9 @@ fn solve_step_varying_flow_outcome_with_options(
             }
         }
         let accepted_min_err = if is_subcritical {
-            abs_err <= tols.max_error_tol && ws_comp > ws_crit + tols.max_error_tol
+            abs_err <= tols.max_error_tol && ws_comp > ws_crit_local + tols.max_error_tol
         } else {
-            abs_err <= tols.super_min_error_tol && ws_comp <= ws_crit && ws_comp > z2_min + 1e-5
+            abs_err <= tols.super_min_error_tol && ws_comp <= ws_crit_local && ws_comp > z2_min + 1e-5
         };
         if accepted_min_err {
             StepOutcome {
@@ -2145,12 +2182,12 @@ fn solve_step_varying_flow_outcome_with_options(
             }
         } else {
             let crit_sf = if is_subcritical {
-                eval_step(ws_crit).map(|(_, sf)| sf).or(fallback_sf)
+                crit_eval.map(|(_, sf)| sf).or(fallback_sf)
             } else {
-                fallback_sf.or_else(|| eval_step(ws_crit).map(|(_, sf)| sf))
+                fallback_sf.or_else(|| crit_eval.map(|(_, sf)| sf))
             };
             StepOutcome {
-                wsel: ws_crit,
+                wsel: ws_crit_local,
                 case: StandardStepCase::CriticalDepth,
                 sf: crit_sf,
                 err: abs_err,
@@ -2583,7 +2620,10 @@ fn solve_step_varying_flow_outcome_with_options(
             best_w,
             best_err,
             eval_branch(ws_comp),
+            eval_branch(ws_crit_b),
             last_sf.or(Some(best_sf)),
+            ws_crit_b,
+            lower_bound,
         ))
     };
     let run_std_real = |w_start: f64, lower_bound: f64, upper_bound: Option<f64>| -> Option<StepOutcome> {
@@ -4727,6 +4767,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 super_wsel[dm - 1] = sup_critical_wsels[dm - 1];
             }
 
+            let mut rev_sup_prev_sf: Option<f64> = None;
             for i in (0..dm - 1).rev() {
                 let q_local = densified_q[i];
                 let q_local_user = if raw_units == UnitSystem::USCustomary { q_local / CFS_TO_CMS } else { q_local };
@@ -4737,19 +4778,23 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     let result = solve_four_sections(i, b_idx, super_wsel[i + 1], None, false);
                     super_wsel[i] = result.wsel;
                     super_bridge_results[b_idx] = Some(result);
+                    rev_sup_prev_sf = None;
                 } else if let Some(b_idx) = bridge_idx {
                     let tw_wsel_user = solve_legacy_bridge_tailwater(i, b_idx, q_local_user, length, super_wsel[i + 1]);
                     super_wsel[i] = below_bridge(i + 1, i, super_wsel[i + 1], tw_wsel_user);
+                    rev_sup_prev_sf = None;
                 } else if let Some(c_indices) = culvert_at_interval.get(&i) {
                     let (level, results) = culverts(i, c_indices).solve_outlet(super_wsel[i + 1]);
                     super_wsel[i] = level;
                     for (&c_idx, result) in c_indices.iter().zip(results) {
                         super_culverts[c_idx] = Some(result);
                     }
+                    rev_sup_prev_sf = None;
                 } else if let Some(&is_idx) = inline_structure_at_interval.get(&i) {
                     let (level, result) = weir(i, is_idx).solve_outlet(super_wsel[i + 1], raw_units);
                     super_wsel[i] = level;
                     super_weirs[is_idx] = Some(result);
+                    rev_sup_prev_sf = None;
                 } else {
                     super_wsel[i] = solve_step_varying_flow_outcome_with_options(
                         &densified_tables[i + 1],
@@ -4767,17 +4812,19 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         false,
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
-                        None,
+                        rev_sup_prev_sf,
                         step_tols,
                     )
                     .map(|outcome| {
                         if outcome.case == StandardStepCase::MinimumError {
                             min_error_nodes.insert(i);
                         }
+                        rev_sup_prev_sf = outcome.sf;
                         outcome.wsel
                     })
                     .unwrap_or_else(|| {
                         unbalanced_nodes.insert(i);
+                        rev_sup_prev_sf = None;
                         sup_critical_wsels[i]
                     });
                 }
@@ -7994,7 +8041,8 @@ mod tests {
 
         // End-to-end fallback: a blocked obstruction filling the channel up to the bank elevation
         // makes the initial CRIT_PAR trial dry (E = inf -> None), so solve_critical_depth_with_options
-        // must automatically fall back to minimum_energy_depth and match GlobalMin.
+        // must automatically fall back to CRIT_SEC (matching Secant exactly, and matching GlobalMin
+        // on this single-minimum section within f64 sqrt(eps) minimization precision).
         let mut blocked_xs = compound_section(0.0);
         blocked_xs.blocked_obstructions = Some(vec![crate::geometry::BlockedObstruction {
             stations: vec![50.0, 60.0],
@@ -8006,6 +8054,17 @@ mod tests {
             &table,
             120.0,
             CriticalDepthMethod::Parabolic,
+            false,
+            None,
+            HEC_STD_STEP_TOL,
+            true,
+        )
+        .0;
+        let secant_yc = solve_critical_depth_with_options(
+            Some(&blocked_xs),
+            &table,
+            120.0,
+            CriticalDepthMethod::Secant,
             false,
             None,
             HEC_STD_STEP_TOL,
@@ -8024,8 +8083,12 @@ mod tests {
         )
         .0;
         assert!(
-            fallback_yc > 2.0 && (fallback_yc - global_yc).abs() < 1e-9,
-            "fallback ({fallback_yc}) should match GlobalMin ({global_yc})"
+            fallback_yc > 2.0 && (fallback_yc - secant_yc).abs() < 1e-12,
+            "fallback ({fallback_yc}) should match Secant ({secant_yc})"
+        );
+        assert!(
+            (fallback_yc - global_yc).abs() < 1e-7,
+            "fallback ({fallback_yc}) should agree with GlobalMin ({global_yc}) on single-minimum section"
         );
     }
 
@@ -11229,5 +11292,133 @@ mod tests {
                 "CRIT_PAR midpoint seed Q={q_cfs} got {wc_ft:.4} ft vs HEC-RAS {hecras_wc_ft:.4} ft"
             );
         }
+    }
+
+    #[test]
+    fn review_fixes_normal_depth_convex_levee_crit_tol_and_crit_par_fallback() {
+        // 1. Convex compound section (4 m x 10 m channel + 1000 m overbanks, S = 0.0002,
+        //    Q = 20..26 m^3/s): solve_normal_depth must not stall in regula falsi or fall back
+        //    to critical depth (~1.4 m); it must converge to exact normal depth (~7.8..9.8 m).
+        let convex_xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 0.0, 1000.0, 1000.0, 1004.0, 1004.0, 2004.0, 2004.0],
+            y: vec![20.0, 10.0, 10.0, 0.0, 0.0, 10.0, 10.0, 20.0],
+            n_stations: vec![0.0, 1000.0, 1004.0],
+            n_values: vec![0.04, 0.03, 0.04],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let convex_tbl = convex_xs.generate_lookup_table(100);
+        let slope = 0.0002_f64;
+        for q in [20.0_f64, 23.0, 26.0] {
+            let wc = solve_critical_depth(&convex_xs, &convex_tbl, q);
+            let yn = solve_normal_depth(Some(&convex_xs), &convex_tbl, q, slope, Some(wc));
+            let k_got = geometry_row_at_elevation(&convex_tbl, Some(&convex_xs), yn, None, None).conveyance;
+            let k_target = q / slope.sqrt();
+            assert!(
+                yn > 7.0 && (k_got - k_target).abs() <= 0.001 * k_target,
+                "convex normal depth Q={q}: got yn={yn:.4} m (wc={wc:.4} m), K={k_got:.1} vs target {k_target:.1}"
+            );
+        }
+
+        // 2. Depressed behind-levee compound section (Q = 4000 cfs, levees 108.0/109.5 ft, low
+        //    overbanks 103.0 ft, matching lad_A09_levees_low_ground RS 0): dry-overbank levee
+        //    cliff minimum must stay consistent across critical_tol values (no arbitrary jump at
+        //    0.003 ft).
+        let lev_xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 20.0, 120.0, 210.0, 220.0, 230.0, 260.0, 270.0, 280.0, 370.0, 470.0, 490.0],
+            y: vec![150.0, 103.5, 103.0, 103.0, 105.0, 100.0, 100.0, 105.0, 103.0, 103.0, 103.5, 150.0],
+            n_stations: vec![0.0, 220.0, 270.0],
+            n_values: vec![0.055, 0.030, 0.065],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, true, true, false, false, false, false, true, true, true, true]),
+            ..Default::default()
+        };
+        let lev_m = lev_xs.to_metric();
+        let lev_tbl = lev_m.generate_lookup_table_with_levees(
+            100,
+            Some((220.0 * FT_TO_M, Some(108.0 * FT_TO_M))),
+            Some((270.0 * FT_TO_M, Some(109.5 * FT_TO_M))),
+        );
+        let wc_0029 = 100.0
+            + solve_critical_depth_with_options(
+                Some(&lev_m),
+                &lev_tbl,
+                4000.0 * CFS_TO_CMS,
+                CriticalDepthMethod::Parabolic,
+                true,
+                None,
+                0.0029 * FT_TO_M,
+                true,
+            )
+            .0
+                / FT_TO_M;
+        let wc_0031 = 100.0
+            + solve_critical_depth_with_options(
+                Some(&lev_m),
+                &lev_tbl,
+                4000.0 * CFS_TO_CMS,
+                CriticalDepthMethod::Parabolic,
+                true,
+                None,
+                0.0031 * FT_TO_M,
+                true,
+            )
+            .0
+                / FT_TO_M;
+        assert!(
+            (wc_0029 - wc_0031).abs() < 1e-4 && (wc_0029 - 108.0).abs() < 0.01,
+            "leveed critical_wsel must stay consistent across critical_tol: 0.0029->{wc_0029:.5}, 0.0031->{wc_0031:.5}"
+        );
+
+        // 3. Compound section where CRIT_PAR returns None due to HV > 15 ft (b = 14 ft, hb = 45 ft,
+        //    overbanks at 145 ft, Q = 15,500 cfs): Parabolic fallback must use CRIT_SEC (1.0 ft
+        //    multi-minimum margin, matching method 2 at ~133.65 ft) instead of minimum_energy_depth
+        //    (which jumps +14.58 ft to ~148.23 ft when dE < 1.0 ft).
+        let deep_comp = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 20.0, 520.0, 520.0, 534.0, 534.0, 1034.0, 1054.0],
+            y: vec![200.0, 145.1, 145.0, 100.0, 100.0, 145.0, 145.1, 200.0],
+            n_stations: vec![0.0, 520.0, 534.0],
+            n_values: vec![0.080, 0.022, 0.080],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let deep_m = deep_comp.to_metric();
+        let deep_tbl = deep_m.generate_lookup_table(100);
+        let q_deep = 15_500.0 * CFS_TO_CMS;
+        let wc_par = 100.0
+            + solve_critical_depth_with_options(
+                Some(&deep_m),
+                &deep_tbl,
+                q_deep,
+                CriticalDepthMethod::Parabolic,
+                true,
+                None,
+                0.0001 * FT_TO_M,
+                true,
+            )
+            .0
+                / FT_TO_M;
+        let wc_sec = 100.0
+            + solve_critical_depth_with_options(
+                Some(&deep_m),
+                &deep_tbl,
+                q_deep,
+                CriticalDepthMethod::Secant,
+                true,
+                None,
+                0.0001 * FT_TO_M,
+                true,
+            )
+            .0
+                / FT_TO_M;
+        assert!(
+            (wc_par - wc_sec).abs() < 0.01 && wc_par < 140.0,
+            "CRIT_PAR HV>15 fallback must match CRIT_SEC: par={wc_par:.4} ft vs sec={wc_sec:.4} ft"
+        );
     }
 }

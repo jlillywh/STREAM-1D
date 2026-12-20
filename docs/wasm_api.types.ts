@@ -594,6 +594,18 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   reach_lengths_right?: number[];
   /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean, 4 = program selected (HEC-RAS automatic). */
   friction_slope_method?: number;
+  /** Critical depth search method: 0 = HEC-RAS parabolic search with secant fallback (default), 1 = global minimum energy table scan, 2 = HEC-RAS Multiple Critical Depth Search (Secant Critical Depth). */
+  critical_depth_method?: number;
+  /** Water surface calculation tolerance (`Std Step Tol`, in user units; default 0.01 ft). */
+  std_step_tol?: number;
+  /** Critical depth calculation tolerance (`Critical Tol`, in user units; default 0.01 ft). */
+  critical_tol?: number;
+  /** Maximum number of standard-step trial levels per section (`Num of Std Step Trials`; default 20, max 500). */
+  max_std_step_trials?: number;
+  /** Maximum water surface error tolerance for minimum-error acceptance (`Max Error Tol`, in user units; default 0.30 ft). */
+  max_error_tol?: number;
+  /** Always calculate critical depth at every cross section (`Calc Critical at every XS`; default false). */
+  calc_critical_always?: boolean;
 }
 
 /** Non-fatal issues from `validateSteadyInputs` (parse errors still throw). */

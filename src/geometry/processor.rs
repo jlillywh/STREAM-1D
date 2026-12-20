@@ -1840,6 +1840,7 @@ impl GeometryTable {
 
     /// Returns `Some((z_lo, z_hi))` when `elev` falls inside a jump-delimiter row pair inserted by
     /// `generate_lookup_table_with_levees` (`z_hi - z_lo <= 2 * JUMP_WIDTH`), or `None` otherwise.
+    #[cfg(test)]
     pub(crate) fn jump_interval_at(&self, elev: f64) -> Option<(f64, f64)> {
         let n_rows = self.rows.len();
         if n_rows < 2 {

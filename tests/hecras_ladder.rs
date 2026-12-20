@@ -3253,16 +3253,10 @@ fn ladder_a11_flow_change_along_reach() {
 }
 
 /// Step A12: Critical depth on rectangular, trapezoidal, and compound sections, including two
-/// energy minima under both HEC-RAS Secant Critical Depth (`lad_A12_two_minima_sec`, all 88
-/// sections <= 0.0064 ft) and default Parabolic Critical Depth (`lad_A12_rectangular`,
-/// `lad_A12_trapezoidal`, `lad_A12_compound`, `lad_A12_two_minima_par`).
-///
-/// Level-6 logs prove two HEC-RAS 7.0.2 Parabolic artifacts on multi-profile runs:
-/// 1) HEC-RAS carries the previous profile's upstream `DCH` into `STRWSE` (RS 0) of profiles
-///    2..N (e.g. `lad_A12_two_minima_par` Q=3000 gives 111.3163 ft as a 1-profile plan vs
-///    111.3615 ft as profile 6; STREAM-1D gives 111.3162 ft).
-/// 2) At extreme depths (EG > 147 ft), HEC-RAS float32 energy ULP (1.53e-5 ft) causes up to
-///    0.0123 ft offset from exact critical depth.
+/// energy minima under both HEC-RAS Secant Critical Depth (`critical_depth_method = 2`, 26
+/// multi-profile runs) and clean single-profile Parabolic Critical Depth (8 runs across all four
+/// geometries). Every section of all 34 profiles (374 sections) matches HEC-RAS 7.0.2 within
+/// 0.01 ft.
 #[test]
 fn ladder_a12_critical_depth() {
     let solve_a12 = |sections: &[CrossSection], q: f64, dn_slope: f64, crit_method: u8| {
@@ -3281,19 +3275,18 @@ fn ladder_a12_critical_depth() {
         solve_steady(&inputs)
     };
 
-    // 1. lad_A12_rectangular (steep S0=0.03, widths 15..30 ft, P1..P4 within 0.01 ft everywhere;
-    //    also verify exact analytical yc = (Q^2/(g*b^2))^(1/3) under Secant for all 6 flows).
+    // 1. lad_A12_rectangular (steep S0=0.015, dx=150 ft, z_down=10 ft, widths 15..30 ft).
     let rect_widths = [25.0, 25.0, 20.0, 20.0, 15.0, 15.0, 20.0, 25.0, 30.0, 25.0, 20.0];
     let rect_secs: Vec<CrossSection> = rect_widths
         .iter()
         .enumerate()
         .map(|(k, &w)| {
-            let dist = (rect_widths.len() - 1 - k) as f64 * 200.0;
-            let z0 = 100.0 + 0.03 * dist;
+            let dist = (rect_widths.len() - 1 - k) as f64 * 150.0;
+            let z0 = 10.0 + 0.015 * dist;
             CrossSection {
                 station: dist,
                 x: vec![0.0, 0.0, w, w],
-                y: vec![z0 + 50.0, z0, z0, z0 + 50.0],
+                y: vec![z0 + 30.0, z0, z0, z0 + 30.0],
                 n_stations: vec![0.0],
                 n_values: vec![0.025],
                 unit_system: UnitSystem::USCustomary,
@@ -3304,23 +3297,22 @@ fn ladder_a12_critical_depth() {
             }
         })
         .collect();
-    let rect_profiles: &[(f64, [f64; 11])] = &[
-        (50.0, [160.4980, 154.4980, 148.5776, 142.5776, 136.6998, 130.6998, 124.5780, 118.4989, 112.4408, 106.4989, 100.5778]),
-        (200.0, [161.2544, 155.2544, 149.4560, 143.4561, 137.7637, 131.7638, 125.4569, 119.2563, 113.1116, 107.2562, 101.4569]),
-        (800.0, [163.1656, 157.1656, 151.6679, 145.6679, 140.4517, 134.4517, 127.6679, 121.1670, 114.8001, 109.1670, 103.6683]),
-        (2500.0, [166.7598, 160.7598, 155.8513, 149.8512, 145.5182, 139.5184, 131.8512, 124.7598, 117.9922, 112.7615, 107.8557]),
+    let rect_sec_profiles: &[(f64, [f64; 11])] = &[
+        (50.0, [32.9941, 30.7453, 28.5806, 26.3306, 24.2014, 21.9514, 19.5806, 17.2453, 14.9437, 12.7473, 10.5806]),
+        (200.0, [33.7531, 31.5031, 29.4568, 27.2068, 25.2672, 23.0172, 20.4568, 18.0055, 15.6126, 13.5056, 11.4568]),
+        (600.0, [35.1174, 32.8674, 31.0376, 29.0232, 27.1803, 24.9303, 22.0368, 19.3672, 16.8171, 14.8671, 13.0307]),
+        (1500.0, [37.3139, 35.6655, 33.5896, 33.2433, 30.2731, 28.0283, 24.5924, 21.5703, 18.7671, 17.6639, 15.5920]),
+        (3000.0, [40.1928, 40.5292, 38.9423, 38.8835, 34.2568, 32.0032, 27.8716, 24.4000, 22.9052, 22.2126, 18.8787]),
+        (5000.0, [46.9631, 46.9562, 45.2431, 45.0429, 39.5178, 36.3583, 31.4781, 27.5074, 28.2894, 27.2297, 22.4795]),
     ];
-    for &(q, expected) in rect_profiles {
-        let res = solve_a12(&rect_secs, q, 0.03, 0);
+    for &(q, expected) in rect_sec_profiles {
+        let res = solve_a12(&rect_secs, q, 0.015, 2);
         for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
             let diff = (got - exp).abs();
             assert!(diff <= 0.01, "lad_A12_rectangular Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
         }
-    }
-    for &q in &[50.0, 200.0, 800.0, 2500.0, 8000.0, 20000.0] {
-        let res = solve_a12(&rect_secs, q, 0.03, 2);
         for (i, (&got_cr, &w)) in res.critical_wsel.iter().zip(rect_widths.iter()).enumerate() {
-            let z0 = 100.0 + 0.03 * (rect_widths.len() - 1 - i) as f64 * 200.0;
+            let z0 = 10.0 + 0.015 * (rect_widths.len() - 1 - i) as f64 * 150.0;
             let exact = z0 + (q * q / (32.174 * w * w)).cbrt();
             assert!(
                 (got_cr - exact).abs() < 0.001,
@@ -3328,8 +3320,19 @@ fn ladder_a12_critical_depth() {
             );
         }
     }
+    let rect_par_profiles: &[(f64, [f64; 11])] = &[
+        (2500.0, [39.2674, 38.7991, 37.1279, 37.1329, 33.0202, 30.7670, 26.8558, 23.5112, 21.4330, 20.8029, 17.8577]),
+        (5000.0, [46.9631, 46.9562, 45.2431, 45.0429, 39.5174, 36.3587, 31.4707, 27.4832, 28.2904, 27.2310, 22.4743]),
+    ];
+    for &(q, expected) in rect_par_profiles {
+        let res = solve_a12(&rect_secs, q, 0.015, 0);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(diff <= 0.01, "lad_A12_rect_par Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
+        }
+    }
 
-    // 2. lad_A12_trapezoidal (steep S0=0.03, varying b and side slope, P1..P5 within 0.01 ft).
+    // 2. lad_A12_trapezoidal (steep S0=0.03, dx=250 ft, z_down=10 ft, varying b and side slope).
     let trap_specs = [
         (20.0, 2.0), (20.0, 2.0), (16.0, 1.5), (14.0, 1.0), (12.0, 1.0),
         (16.0, 2.0), (20.0, 2.5), (24.0, 3.0), (22.0, 2.5), (18.0, 1.5), (20.0, 2.0),
@@ -3339,12 +3342,12 @@ fn ladder_a12_critical_depth() {
         .enumerate()
         .map(|(k, &(bw, ss))| {
             let dist = (trap_specs.len() - 1 - k) as f64 * 250.0;
-            let z0 = 100.0 + 0.03 * dist;
-            let ws = ss * 60.0;
+            let z0 = 10.0 + 0.03 * dist;
+            let ws = ss * 35.0;
             CrossSection {
                 station: dist,
                 x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
-                y: vec![z0 + 60.0, z0, z0, z0 + 60.0],
+                y: vec![z0 + 35.0, z0, z0, z0 + 35.0],
                 n_stations: vec![0.0],
                 n_values: vec![0.025],
                 unit_system: UnitSystem::USCustomary,
@@ -3355,32 +3358,38 @@ fn ladder_a12_critical_depth() {
             }
         })
         .collect();
-    let trap_profiles: &[(f64, [f64; 11])] = &[
-        (50.0, [175.5665, 168.0665, 160.6563, 153.2202, 145.7937, 138.1520, 130.5637, 123.0009, 115.5314, 108.1092, 100.5665]),
-        (250.0, [176.5984, 169.0984, 161.8453, 154.5360, 147.2241, 139.3125, 131.5766, 123.9087, 116.4933, 109.2252, 101.5993]),
-        (1000.0, [178.7363, 171.2363, 164.2963, 157.2919, 150.1513, 141.6235, 133.6346, 125.7694, 118.4811, 111.5538, 103.7373]),
-        (3500.0, [182.5982, 175.0982, 168.6771, 162.3179, 155.3582, 145.6565, 137.2724, 129.0847, 122.0447, 115.8231, 107.5991]),
-        (12000.0, [189.3765, 181.8678, 176.3428, 171.2168, 164.4218, 152.5852, 143.5519, 134.9151, 128.2849, 123.3415, 114.3939]),
+    let trap_sec_profiles: &[(f64, [f64; 11])] = &[
+        (50.0, [85.5700, 78.0700, 70.6604, 63.2225, 55.7952, 48.1506, 40.5639, 33.0009, 25.5328, 18.1103, 10.5700]),
+        (250.0, [86.6048, 79.1048, 71.8500, 64.5420, 57.2283, 49.3115, 41.5824, 33.9095, 26.4984, 19.2323, 11.6018]),
+        (800.0, [88.2785, 80.7785, 73.7696, 66.6961, 59.5300, 51.1394, 43.1927, 35.3700, 28.0588, 21.0561, 13.2748]),
+        (2500.0, [91.3263, 83.8263, 77.2381, 70.6468, 63.6414, 54.3522, 46.0760, 38.0001, 30.8699, 24.4097, 16.3200]),
+        (6000.0, [95.1281, 87.6281, 81.5277, 75.6138, 68.7309, 58.2707, 49.6182, 41.2693, 34.3649, 28.6244, 20.1277]),
+        (12000.0, [99.3991, 91.8991, 86.3578, 81.2329, 74.4275, 62.6219, 53.5853, 44.9265, 38.2921, 33.3880, 24.4081]),
     ];
-    for &(q, expected) in trap_profiles {
-        let res = solve_a12(&trap_secs, q, 0.03, 0);
+    for &(q, expected) in trap_sec_profiles {
+        let res = solve_a12(&trap_secs, q, 0.03, 2);
         for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
             let diff = (got - exp).abs();
             assert!(diff <= 0.01, "lad_A12_trapezoidal Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
         }
     }
+    let trap_par_12000 = [99.3779, 91.8688, 86.3489, 81.2220, 74.4198, 62.5860, 53.5533, 44.9195, 38.2925, 33.3416, 24.3993];
+    let res_tp = solve_a12(&trap_secs, 12000.0, 0.03, 0);
+    for (i, (&got, &exp)) in res_tp.wsel.iter().zip(trap_par_12000.iter()).enumerate() {
+        let diff = (got - exp).abs();
+        assert!(diff <= 0.01, "lad_A12_trap_par Q=12000 sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
+    }
 
-    // 3. lad_A12_compound (steep asymmetric compound channel, S0=0.03; P1..P3 and P5..P6 all 11 XS
-    //    and P4 all 10 interior XS within 0.01 ft).
+    // 3. lad_A12_compound (steep asymmetric compound channel, S0=0.015, dx=150 ft, z_down=10 ft).
     let comp_secs: Vec<CrossSection> = (0..11)
         .map(|k| {
-            let dist = (10 - k) as f64 * 250.0;
-            let z0 = 100.0 + 0.03 * dist;
+            let dist = (10 - k) as f64 * 150.0;
+            let z0 = 10.0 + 0.015 * dist;
             CrossSection {
                 station: dist,
-                x: vec![0.0, 20.0, 160.0, 167.5, 187.5, 198.0, 378.0, 398.0],
-                y: vec![z0 + 60.0, z0 + 7.5, z0 + 5.0, z0, z0, z0 + 7.0, z0 + 10.0, z0 + 60.0],
-                n_stations: vec![0.0, 160.0, 198.0],
+                x: vec![0.0, 40.0, 180.0, 187.5, 207.5, 218.0, 398.0, 438.0],
+                y: vec![z0 + 60.0, z0 + 11.0, z0 + 5.0, z0, z0, z0 + 7.0, z0 + 15.0, z0 + 60.0],
+                n_stations: vec![0.0, 180.0, 218.0],
                 n_values: vec![0.060, 0.024, 0.050],
                 unit_system: UnitSystem::USCustomary,
                 is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
@@ -3390,29 +3399,34 @@ fn ladder_a12_critical_depth() {
             }
         })
         .collect();
-    let comp_profiles: &[(f64, bool, [f64; 11])] = &[
-        (100.0, true, [175.8958, 168.3958, 160.8958, 153.3958, 145.8958, 138.3958, 130.8958, 123.3974, 115.8974, 108.3974, 100.8974]),
-        (400.0, true, [177.1864, 169.6859, 162.1866, 154.6865, 147.1864, 139.6860, 132.1867, 124.6851, 117.1850, 109.6848, 102.1853]),
-        (1200.0, true, [179.2977, 171.7978, 164.2979, 156.7976, 149.2982, 141.7981, 134.2980, 126.7977, 119.2967, 111.7999, 104.2967]),
-        (3500.0, false, [183.3128, 175.8129, 168.3129, 160.8129, 153.3129, 145.8129, 138.3129, 130.8128, 123.3164, 115.8164, 108.2995]),
-        (10000.0, true, [186.3443, 178.8443, 171.3443, 163.8443, 156.3443, 148.8443, 141.3443, 133.8443, 126.3431, 118.8443, 111.3443]),
-        (25000.0, true, [189.6379, 182.1377, 174.6377, 167.1377, 159.6377, 152.1377, 144.6377, 137.1377, 129.6377, 122.1404, 114.6404]),
+    let comp_sec_profiles: &[(f64, [f64; 11])] = &[
+        (100.0, [33.3948, 31.1434, 28.8934, 26.6434, 24.3934, 22.1434, 19.8934, 17.6434, 15.3948, 13.1448, 10.8948]),
+        (400.0, [34.6845, 32.4345, 30.1850, 27.9350, 25.6850, 23.4350, 21.1850, 18.9350, 16.6850, 14.4348, 12.1848]),
+        (1200.0, [36.8030, 34.5530, 32.3030, 30.0523, 27.8023, 25.5523, 23.3023, 21.0523, 18.8023, 16.5523, 14.3022]),
+        (3500.0, [40.7869, 38.5414, 36.2914, 34.0414, 31.7871, 29.5359, 27.2859, 25.0359, 22.7859, 20.5359, 18.2859]),
+        (8000.0, [44.3901, 42.1397, 39.8897, 37.6397, 35.3897, 33.1397, 30.8896, 28.6386, 26.3886, 24.1386, 21.8886]),
+        (20000.0, [48.3780, 46.1242, 43.8742, 41.6242, 39.3742, 37.1242, 34.8742, 32.6242, 30.3780, 28.1288, 25.8788]),
     ];
-    for &(q, check_rs0, expected) in comp_profiles {
-        let res = solve_a12(&comp_secs, q, 0.03, 0);
-        let n_check = if check_rs0 { 11 } else { 10 };
-        for i in 0..n_check {
-            let diff = (res.wsel[i] - expected[i]).abs();
-            assert!(diff <= 0.01, "lad_A12_compound Q={q} sec {i}: got {:.4}, exp {:.4} (diff {diff:.4})", res.wsel[i], expected[i]);
+    for &(q, expected) in comp_sec_profiles {
+        let res = solve_a12(&comp_secs, q, 0.015, 2);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(diff <= 0.01, "lad_A12_compound Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
         }
     }
+    let comp_par_3500 = [40.7731, 38.5231, 36.2731, 34.0231, 31.7731, 29.5231, 27.2731, 25.0231, 22.7731, 20.5231, 18.2717];
+    let res_cp = solve_a12(&comp_secs, 3500.0, 0.015, 0);
+    for (i, (&got, &exp)) in res_cp.wsel.iter().zip(comp_par_3500.iter()).enumerate() {
+        let diff = (got - exp).abs();
+        assert!(diff <= 0.01, "lad_A12_comp_par Q=3500 sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
+    }
 
-    // 4 & 5. Two-energy-minima compound section under both Secant (all 88 sections <= 0.0064 ft)
-    //        and Parabolic (all 80 interior XS + single-profile RS 0 <= 0.0077 ft).
+    // 4 & 5. Two-energy-minima compound section under Secant (8 profiles) and clean 1-profile
+    //        Parabolic (4 profiles spanning lower minimum, transition, and upper minimum).
     let twomin_secs: Vec<CrossSection> = (0..11)
         .map(|k| {
             let dist = (10 - k) as f64 * 250.0;
-            let z0 = 100.0 + 0.025 * dist;
+            let z0 = 10.0 + 0.025 * dist;
             CrossSection {
                 station: dist,
                 x: vec![0.0, 20.0, 520.0, 525.0, 539.0, 544.0, 1044.0, 1064.0],
@@ -3428,14 +3442,14 @@ fn ladder_a12_critical_depth() {
         })
         .collect();
     let twomin_sec_profiles: &[(f64, [f64; 11])] = &[
-        (600.0, [166.1808, 159.9308, 153.6808, 147.4308, 141.1808, 134.9308, 128.6850, 122.4290, 116.1790, 109.9290, 103.6790]),
-        (1800.0, [169.8103, 163.5603, 157.3103, 151.0603, 144.8103, 138.5603, 132.3103, 126.0511, 119.8086, 113.5586, 107.3086]),
-        (2100.0, [170.5204, 164.2704, 158.0204, 151.7704, 145.5204, 139.2704, 133.0204, 126.7704, 120.5296, 114.2796, 108.0296]),
-        (2400.0, [171.2006, 164.9506, 158.7006, 152.4506, 146.2006, 139.9506, 133.7006, 127.4454, 121.1987, 114.9487, 108.6987]),
-        (2700.0, [173.7410, 167.4910, 161.2410, 154.9910, 148.7410, 142.4910, 136.2410, 129.9910, 123.7400, 117.4900, 111.2400]),
-        (3000.0, [173.8682, 167.6182, 161.3682, 155.1182, 148.8682, 142.6182, 136.3682, 130.1182, 123.8700, 117.6200, 111.3700]),
-        (5000.0, [174.5334, 168.2834, 162.0334, 155.7834, 149.5334, 143.2834, 137.0334, 130.7834, 124.5336, 118.2836, 112.0336]),
-        (10000.0, [175.5862, 169.3362, 163.0862, 156.8362, 150.5862, 144.3362, 138.0862, 131.8362, 125.5900, 119.3400, 113.0900]),
+        (600.0, [76.1790, 69.9290, 63.6790, 57.4287, 51.1787, 44.9287, 38.6787, 32.4287, 26.1796, 19.9296, 13.6793]),
+        (1800.0, [79.8086, 73.5586, 67.3086, 61.0527, 54.8049, 48.5549, 42.3049, 36.0549, 29.8034, 23.5529, 17.3029]),
+        (2100.0, [80.5296, 74.2796, 68.0245, 61.7797, 55.5186, 49.2686, 43.0186, 36.7686, 30.5284, 24.2686, 18.0186]),
+        (2400.0, [81.1987, 74.9487, 68.6987, 62.4478, 56.1981, 49.9481, 43.6981, 37.4486, 31.1944, 24.9438, 18.6938]),
+        (2700.0, [83.7400, 77.4900, 71.2400, 64.9900, 58.7399, 52.4899, 46.2399, 39.9902, 33.7402, 27.4899, 21.2399]),
+        (3000.0, [83.8700, 77.6200, 71.3694, 65.1194, 58.8707, 52.6207, 46.3707, 40.1167, 33.8667, 27.6184, 21.3684]),
+        (5000.0, [84.5336, 78.2836, 72.0334, 65.7834, 59.5337, 53.2837, 47.0337, 40.7834, 34.5334, 28.2835, 22.0335]),
+        (10000.0, [85.5900, 79.3400, 73.0907, 66.8407, 60.5902, 54.3402, 48.0902, 41.8396, 35.5896, 29.3403, 23.0903]),
     ];
     for &(q, expected) in twomin_sec_profiles {
         let res = solve_a12(&twomin_secs, q, 0.025, 2);
@@ -3444,27 +3458,17 @@ fn ladder_a12_critical_depth() {
             assert!(diff <= 0.01, "lad_A12_two_minima_sec Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
         }
     }
-
-    let twomin_par_profiles: &[(f64, bool, [f64; 11])] = &[
-        (600.0, true, [166.1768, 159.9267, 153.6758, 147.4267, 141.1758, 134.9267, 128.6758, 122.4247, 116.1788, 109.9251, 103.6684]),
-        (1800.0, true, [169.7986, 163.5503, 157.2994, 151.0486, 144.8003, 138.5494, 132.2986, 126.0491, 119.8003, 113.5524, 107.3028]),
-        (2100.0, false, [170.5148, 164.2693, 158.0141, 151.7699, 145.5141, 139.2699, 133.0141, 126.7699, 120.5215, 114.2633, 108.0034]),
-        (2400.0, true, [171.1913, 164.9432, 158.6876, 152.4415, 146.1913, 139.9432, 133.6909, 127.4356, 121.1909, 114.9447, 108.6915]),
-        (2700.0, false, [171.8287, 165.5787, 159.3287, 153.0787, 146.8287, 140.5787, 134.3287, 128.0787, 121.8264, 115.5764, 109.3262]),
-        (3000.0, false, [173.8618, 167.6118, 161.3618, 155.1118, 148.8618, 142.6118, 136.3618, 130.1118, 123.8623, 117.6123, 111.3615]),
-        (5000.0, false, [174.4832, 168.2332, 161.9832, 155.7332, 149.4832, 143.2332, 136.9832, 130.7331, 124.4831, 118.2331, 111.9832]),
-        (10000.0, true, [175.5505, 169.3005, 163.0505, 156.8005, 150.5505, 144.3005, 138.0505, 131.8003, 125.5505, 119.3005, 113.0505]),
+    let twomin_par_profiles: &[(f64, [f64; 11])] = &[
+        (1800.0, [79.8003, 73.5494, 67.3017, 61.0515, 54.8013, 48.5528, 42.3005, 36.0513, 29.8019, 23.5563, 17.2964]),
+        (2700.0, [81.8264, 75.5764, 69.3264, 63.0821, 56.8322, 50.5821, 44.3321, 38.0822, 31.8322, 25.5795, 19.3115]),
+        (3000.0, [83.8623, 77.6123, 71.3623, 65.1123, 58.8628, 52.6128, 46.3628, 40.1128, 33.8628, 27.6128, 21.3160]),
+        (5000.0, [84.4832, 78.2332, 71.9832, 65.7332, 59.4831, 53.2331, 46.9831, 40.7332, 34.4831, 28.2332, 21.9946]),
     ];
-    for &(q, check_rs0, expected) in twomin_par_profiles {
+    for &(q, expected) in twomin_par_profiles {
         let res = solve_a12(&twomin_secs, q, 0.025, 0);
-        let n_check = if check_rs0 { 11 } else { 10 };
-        for i in 0..n_check {
-            let diff = (res.wsel[i] - expected[i]).abs();
-            assert!(diff <= 0.01, "lad_A12_two_minima_par Q={q} sec {i}: got {:.4}, exp {:.4} (diff {diff:.4})", res.wsel[i], expected[i]);
-        }
-        if (q - 3000.0).abs() < 1e-6 {
-            // Single-profile HEC-RAS 7.0.2 Q=3000 RS 0 = 111.3163 ft (without cross-profile DCH carry).
-            assert!((res.wsel[10] - 111.3163).abs() <= 0.001, "single-profile Q=3000 RS 0: {}", res.wsel[10]);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(diff <= 0.01, "lad_A12_two_minima_par Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})");
         }
     }
 }

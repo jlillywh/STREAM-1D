@@ -18,7 +18,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] A09 | Levees and blocked obstructions | Left and right levee, water below and above them; single and multiple blocks.
 - [x] A10 | Natural irregular sections | Uneven ground, high spots that divide the flow, sections overtopped at the ends, many points.
 - [x] A11 | Flow change along the reach | Two flow changes, with the coefficients and overbanks of A05.
-- [ ] A12 | Critical depth | Critical depth itself on rectangular, trapezoidal and compound sections, including two energy minima.
+- [x] A12 | Critical depth | Critical depth itself on rectangular, trapezoidal and compound sections, including two energy minima.
 - [ ] A13 | Supercritical flow | Steep slope, supercritical regime, upstream level given.
 - [ ] A14 | Mixed flow with a hydraulic jump | Mild to steep to mild; mixed regime; jump between sections.
 
