@@ -698,10 +698,77 @@ impl FourSectionBridge<'_> {
                 }
             }
         }
-        match residual(critical) {
-            // More energy is needed than there is: the flow passes through critical depth.
-            Some(r) if r >= 0.0 => critical,
-            _ => self.root_from(critical, end, residual).unwrap_or(critical),
+        if subcritical {
+            match residual(critical) {
+                // More energy is needed than there is: the flow passes through critical depth.
+                Some(r) if r >= 0.0 => critical,
+                _ => self.root_from(critical, end, residual).unwrap_or(critical),
+            }
+        } else {
+            // In supercritical flow, moving below critical increases velocity head h2, which can
+            // reduce expansion loss c_exp * (h1 - h2) faster than EG(w2) rises near critical depth.
+            // Scanning upward from bed toward critical selects the physical supercritical branch
+            // (d(residual)/dw < 0) rather than an expansion-induced upper root near critical depth.
+            if let Some(root) = self.root_from(end, critical, &residual) {
+                return root;
+            }
+            // When no exact supercritical root exists, HEC-RAS WSCHECK accepts the minimum-error
+            // computed water surface (`w_min - residual(w_min)`) if its error is within the
+            // 0.10 ft supercritical minimum-error tolerance and it stays below critical depth.
+            const SUPER_MIN_ERROR_TOL_M: f64 = 0.10 * 0.3048;
+            let n = self.search_steps();
+            let step = (critical - end) / n as f64;
+            let mut best: Option<(f64, f64)> = None;
+            for i in 1..n {
+                let w = end + i as f64 * step;
+                if let Some(r) = residual(w) {
+                    if best.is_none_or(|(_, br)| r.abs() < br.abs()) {
+                        best = Some((w, r));
+                    }
+                }
+            }
+            if let Some((w_coarse, _)) = best {
+                let mut lo = (w_coarse - step).max(end);
+                let mut hi = (w_coarse + step).min(critical);
+                let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+                let mut x1 = hi - phi * (hi - lo);
+                let mut x2 = lo + phi * (hi - lo);
+                let mut f1 = residual(x1).map_or(f64::INFINITY, f64::abs);
+                let mut f2 = residual(x2).map_or(f64::INFINITY, f64::abs);
+                for _ in 0..40 {
+                    if (hi - lo).abs() < 1e-7 {
+                        break;
+                    }
+                    if f1 < f2 {
+                        hi = x2;
+                        x2 = x1;
+                        f2 = f1;
+                        x1 = hi - phi * (hi - lo);
+                        f1 = residual(x1).map_or(f64::INFINITY, f64::abs);
+                    } else {
+                        lo = x1;
+                        x1 = x2;
+                        f1 = f2;
+                        x2 = lo + phi * (hi - lo);
+                        f2 = residual(x2).map_or(f64::INFINITY, f64::abs);
+                    }
+                }
+                let w_min = 0.5 * (lo + hi);
+                let r_crit = residual(critical);
+                if let Some(r_min) = residual(w_min) {
+                    let interior_min = w_min < critical - 1e-3
+                        && r_crit.is_none_or(|rc| r_min.abs() < rc.abs() - 1e-4);
+                    let ws_comp = w_min - r_min;
+                    if interior_min
+                        && r_min.abs() <= SUPER_MIN_ERROR_TOL_M
+                        && ws_comp <= critical
+                        && ws_comp > end
+                    {
+                        return ws_comp;
+                    }
+                }
+            }
+            critical
         }
     }
 
@@ -918,8 +985,9 @@ impl FourSectionBridge<'_> {
 
     /// Supercritical downstream momentum step (`Two -> Bu -> Bd -> Three`) for Class C momentum
     /// flow and HEC-RAS `B_D_S_MX` when Class B momentum passes through critical depth inside the
-    /// bridge.
-    fn momentum_step_down(&self, from: Section, w1: f64, to: Section, q: f64) -> f64 {
+    /// bridge. Returns `None` when there is no supercritical momentum balance below critical depth
+    /// (HEC-RAS `NOT ENOUGH MOMENTUM FOR VALID ANSWER FOR THE GIVEN FLOW REGIME`).
+    fn momentum_step_down_opt(&self, from: Section, w1: f64, to: Section, q: f64) -> Option<f64> {
         let critical = self.critical(to, q);
         let length = self.length_between(from, to);
         // Bed weight acts inside the bridge (Bu -> Bd) when enabled by "Add Weight"; HEC-RAS sets
@@ -929,9 +997,7 @@ impl FourSectionBridge<'_> {
         } else {
             0.0
         };
-        let Some(p1) = self.force_props(from, w1) else {
-            return critical;
-        };
+        let p1 = self.force_props(from, w1)?;
         let residual = |w2: f64| {
             let p2 = self.force_props(to, w2)?;
             let friction = if self.momentum_add_friction {
@@ -944,10 +1010,13 @@ impl FourSectionBridge<'_> {
             let structure_net = match (from, to) {
                 (Section::Two, Section::Bu) => {
                     // Upstream pier and deck/abutment hydrostatic forces plus pier drag oppose
-                    // downstream flow (HEC-RAS Ch. 5, Eq. 5-6).
+                    // downstream flow (HEC-RAS Ch. 5, Eq. 5-6 / 5-7): pier drag evaluates the
+                    // obstructed pier area A_p at the upstream section WSEL (w1).
+                    let pier_area_up =
+                        self.props(Section::Bu, w1).map_or(p2.pier_area, |p| p.pier_area);
                     p2.pier_moment
                         + p2.deck_moment
-                        + 0.5 * self.drag_coeff * p2.pier_area * q * q
+                        + 0.5 * self.drag_coeff * pier_area_up * q * q
                             / (G_METRIC * p1.area * p1.area)
                 }
                 (Section::Bd, Section::Three) => -p1.pier_moment - p1.deck_moment,
@@ -960,7 +1029,11 @@ impl FourSectionBridge<'_> {
         // physical supercritical branch (d(residual)/dy < 0) rather than a drag-induced upper
         // root where faster approach flow would deepen the opening.
         self.root_from(self.bed(to) + 1e-4, critical, residual)
-            .unwrap_or(critical)
+    }
+
+    fn momentum_step_down(&self, from: Section, w1: f64, to: Section, q: f64) -> f64 {
+        let critical = self.critical(to, q);
+        self.momentum_step_down_opt(from, w1, to, q).unwrap_or(critical)
     }
 
     fn mixed_specific_force(&self, section: Section, wsel: f64, q: f64) -> Option<f64> {
@@ -1057,9 +1130,22 @@ impl FourSectionBridge<'_> {
     }
 
     fn momentum_profile(&self, tailwater: f64, q: f64) -> (f64, f64, f64) {
+        self.momentum_profile_for_regime(tailwater, q, false)
+    }
+
+    fn momentum_profile_for_regime(&self, tailwater: f64, q: f64, mixed: bool) -> (f64, f64, f64) {
+        let crit_bd = self.critical(Section::Bd, q);
+        let crit_bu = self.critical(Section::Bu, q);
         let pass = |add_weight: bool| {
             let bd = self.momentum_step_weighted(Section::Three, tailwater, Section::Bd, q, add_weight);
-            let bu = self.momentum_step_weighted(Section::Bd, bd, Section::Bu, q, add_weight);
+            // In HEC-RAS mixed-flow B_D_M, when Three -> Bd runs out of momentum and defaults
+            // BD to critical depth (Class B), HEC-RAS skips the subcritical Bd -> Bu step, sets
+            // BU directly to critical depth, and steps subcritically upstream from BU to Two.
+            let bu = if mixed && bd <= crit_bd + 1e-4 {
+                crit_bu
+            } else {
+                self.momentum_step_weighted(Section::Bd, bd, Section::Bu, q, add_weight)
+            };
             let two = self.momentum_step_weighted(Section::Bu, bu, Section::Two, q, add_weight);
             (bd, bu, two)
         };
@@ -1128,20 +1214,42 @@ impl FourSectionBridge<'_> {
             return None;
         }
         let bd_sup = if bu_crit {
-            if use_momentum {
+            let b = if use_momentum {
                 self.momentum_step_down(Section::Bu, crit_bu, Section::Bd, q)
             } else {
                 self.energy_step(Section::Bu, crit_bu, Section::Bd, q, false)
+            };
+            if !bd_crit {
+                if b >= crit_bd - 1e-5 {
+                    return None;
+                }
+                // HEC-RAS B_D_S_MX runs MIX_CHCK at BD before stepping to section 3: if subcritical
+                // specific force at BD already exceeds supercritical specific force, the hydraulic
+                // jump occurs inside the bridge and subcritical controls downstream.
+                let sf_bd_sup = self.mixed_specific_force(Section::Bd, b, q)?;
+                let sf_bd_sub = self.mixed_specific_force(Section::Bd, bd, q)?;
+                if sf_bd_sup <= sf_bd_sub {
+                    return None;
+                }
             }
+            b
         } else {
             crit_bd
         };
+        let crit_three = self.critical(Section::Three, q);
         let three_sup = if use_momentum {
-            self.momentum_step_down(Section::Bd, bd_sup, Section::Three, q)
+            let m = self.momentum_step_down(Section::Bd, bd_sup, Section::Three, q);
+            if m < crit_three - 1e-5
+                && self.energy_grade(Section::Three, m, q)
+                    > self.energy_grade(Section::Bd, bd_sup, q) + 1e-6
+            {
+                self.energy_step(Section::Bd, bd_sup, Section::Three, q, false)
+            } else {
+                m
+            }
         } else {
             self.energy_step(Section::Bd, bd_sup, Section::Three, q, false)
         };
-        let crit_three = self.critical(Section::Three, q);
         if three_sup >= crit_three - 1e-5 {
             return None;
         }
@@ -1651,6 +1759,7 @@ impl FourSectionBridge<'_> {
         &self,
         tailwater: f64,
         q: f64,
+        mixed: bool,
     ) -> (f64, f64, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
@@ -1663,7 +1772,7 @@ impl FourSectionBridge<'_> {
                 // the low chord and weir crest) and adopts momentum when Class B occurs.
                 let eg_e = self.energy_grade(Section::Two, two, q);
                 if !self.piers.is_empty() && eg_e < deck_low && eg_e < self.min_weir_elevation() {
-                    let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
+                    let (bd_m, bu_m, two_m) = self.momentum_profile_for_regime(tailwater, q, mixed);
                     let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     if valid_m
                         && bu_m < deck_low
@@ -1678,7 +1787,7 @@ impl FourSectionBridge<'_> {
                 // Per HEC-RAS Ch. 5 (B_D_END), if the momentum balance still produces an energy
                 // decrease going upstream on any bridge step after disabling weight, HEC-RAS
                 // defaults to the Energy (Standard Step) solution.
-                let (bd, bu, two) = self.momentum_profile(tailwater, q);
+                let (bd, bu, two) = self.momentum_profile_for_regime(tailwater, q, mixed);
                 if !self.momentum_energy_valid(tailwater, bd, bu, two, q) {
                     let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
                     (bd_e, bu_e, two_e, false, false, None, None, Some(("momentum", "energy")))
@@ -1691,7 +1800,7 @@ impl FourSectionBridge<'_> {
                 // Class B low flow (critical depth inside the bridge below the low chord and weir
                 // crest), HEC-RAS adopts the Momentum Class B solution.
                 if !self.piers.is_empty() {
-                    let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
+                    let (bd_m, bu_m, two_m) = self.momentum_profile_for_regime(tailwater, q, mixed);
                     let eg_m = self.energy_grade(Section::Two, two_m, q);
                     let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     if valid_m
@@ -1721,7 +1830,7 @@ impl FourSectionBridge<'_> {
                 let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
                 let mut best = (bd_e, bu_e, two_e, false, false, None, None, None);
                 if momentum {
-                    let (bd_m, bu_m, two_m) = self.momentum_profile(tailwater, q);
+                    let (bd_m, bu_m, two_m) = self.momentum_profile_for_regime(tailwater, q, mixed);
                     let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
                     // Per HEC-RAS Ch. 5 (Class B low flow), when momentum is enabled and the
                     // water passes through critical depth inside the bridge below the low chord,
@@ -1758,7 +1867,7 @@ impl FourSectionBridge<'_> {
     }
 
     fn low_flow_answer(&self, tailwater: f64, q: f64) -> f64 {
-        self.low_flow_choice_detail(tailwater, q).2
+        self.low_flow_choice_detail(tailwater, q, false).2
     }
 
     /// Properties of the opening under the deck, full to the highest low chord. Water over the
@@ -2121,7 +2230,7 @@ impl FourSectionBridge<'_> {
         mixed_flow: bool,
     ) -> FourSectionResult {
         let (bd_low, bu_low, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
-            self.low_flow_choice_detail(tailwater, q);
+            self.low_flow_choice_detail(tailwater, q, mixed_flow);
         let low_energy = self.energy_grade(Section::Two, low, q);
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
@@ -2255,33 +2364,42 @@ impl FourSectionBridge<'_> {
             let bd = self.energy_step(Section::Bu, bu, Section::Bd, q, false);
             self.energy_step(Section::Bd, bd, Section::Three, q, false)
         };
-        let use_momentum = matches!(
-            self.low_flow,
-            LowFlowChoice::Momentum | LowFlowChoice::Highest { momentum: true, .. }
-        );
-        let mut replaced_method = match self.low_flow {
-            LowFlowChoice::Yarnell => Some(("Yarnell", "energy")),
-            LowFlowChoice::Wspro => Some(("WSPRO", "energy")),
-            _ => None,
-        };
-        let wsel = if use_momentum {
-            let bu = self.momentum_step_down(Section::Two, headwater, Section::Bu, q);
+        let mom_down = || {
+            let bu = self.momentum_step_down_opt(Section::Two, headwater, Section::Bu, q)?;
             let bd = self.momentum_step_down(Section::Bu, bu, Section::Bd, q);
             let three = self.momentum_step_down(Section::Bd, bd, Section::Three, q);
             let under_deck =
                 bu < self.low_chord_max(Section::Bu) && bd < self.low_chord_max(Section::Bd);
             let valid_energy = self.energy_grade(Section::Three, three, q)
                 <= self.energy_grade(Section::Two, headwater, q) + 1e-6;
-            if under_deck && valid_energy {
-                three
-            } else {
-                if matches!(self.low_flow, LowFlowChoice::Momentum) {
+            (under_deck && valid_energy).then_some(three)
+        };
+        let mut replaced_method = match self.low_flow {
+            LowFlowChoice::Yarnell => Some(("Yarnell", "energy")),
+            LowFlowChoice::Wspro => Some(("WSPRO", "energy")),
+            _ => None,
+        };
+        let wsel = match self.low_flow {
+            LowFlowChoice::Momentum => {
+                if let Some(three) = mom_down() {
+                    three
+                } else {
                     replaced_method = Some(("momentum", "energy"));
+                    energy_down()
                 }
-                energy_down()
             }
-        } else {
-            energy_down()
+            LowFlowChoice::Highest { momentum: true, .. } => {
+                let eng = energy_down();
+                if let Some(mom) = mom_down() {
+                    // Per HEC-RAS Ch. 5 (B_D_SUP / B_D_END), under Highest Energy selection in
+                    // Class C supercritical flow, the method with greater head loss (lower
+                    // downstream energy grade / higher downstream water surface) controls.
+                    mom.max(eng)
+                } else {
+                    eng
+                }
+            }
+            _ => energy_down(),
         };
         FourSectionResult {
             wsel,
@@ -3440,7 +3558,7 @@ mod tests {
         };
 
         // Step 1 (Two -> Bu, L = 5 m, bed_drop = 0):
-        //   SF_Bu + P_pier_Bu + 0.5 * Cd * A_p_Bu * Q^2 / (g * A_Two^2) + F_fric = SF_Two.
+        //   SF_Bu + P_pier_Bu + 0.5 * Cd * A_p(Two) * Q^2 / (g * A_Two^2) + F_fric = SF_Two.
         let y_two = 1.2;
         let a_two = b_full * y_two;
         let k_two = k_rect(b_full, b_full + 2.0 * y_two, y_two);
@@ -3452,7 +3570,7 @@ mod tests {
             let s_f = (2.0 * q / (k_two + k)).powi(2);
             let f_fric = 0.5 * (a_two + a) * s_f * 5.0;
             let p_pier = 0.5 * wp * y * y;
-            let f_drag = 0.5 * cd * (wp * y) * q * q / (G_METRIC * a_two * a_two);
+            let f_drag = 0.5 * cd * (wp * y_two) * q * q / (G_METRIC * a_two * a_two);
             sf_rect(b_open, y) + p_pier + f_drag + f_fric - sf_two
         });
 
@@ -3516,7 +3634,7 @@ mod tests {
         let res_eng_yarn = build(LowFlowChoice::Highest { momentum: false, yarnell: true, wspro: false }, true)
             .solve_downstream(1.0 + y_two, q);
 
-        assert!((res_both.wsel - res_mom.wsel).abs() < 1e-9);
+        assert!((res_both.wsel - res_mom.wsel.max(res_eng.wsel)).abs() < 1e-9);
         assert!((res_yarn.wsel - res_eng.wsel).abs() < 1e-9);
         assert!((res_eng_yarn.wsel - res_eng.wsel).abs() < 1e-9);
         assert!(

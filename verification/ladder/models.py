@@ -4765,8 +4765,15 @@ def _build_b_a05_bridge_case(
     yarnell_k: float | None = None,
     add_friction: bool = True,
     add_weight: bool = True,
+    pressure_use_energy: bool = True,
     s0: float = 0.0006,
     dn_slope: float = 0.0006,
+    up_slope: float | None = None,
+    regime: str = "Subcritical",
+    z_down: float = 10.0,
+    reach_scale: float = 1.0,
+    n_ch: float = 0.032,
+    bridge_span_len: float = 80.0,
     work_root: Path = WORK_ROOT,
 ) -> Path:
     """Build a Stage B bridge model on the A05 meandering compound channel."""
@@ -4774,20 +4781,23 @@ def _build_b_a05_bridge_case(
     project_dir.mkdir(parents=True, exist_ok=True)
     river = "BridgeCh"
     reach = "Main"
-    z_down = 10.0
 
-    # 10 sections with bridge between k=3 (RS 1600, Sec 3) and k=4 (RS 1520, Sec 2)
+    # 10 sections with bridge between k=3 (Sec 3) and k=4 (Sec 2)
+    base_lengths = [
+        (420.0, 400.0, 380.0),  # k=0
+        (380.0, 400.0, 420.0),  # k=1
+        (220.0, 200.0, 180.0),  # k=2 (Sec 4 approach)
+        (bridge_span_len, bridge_span_len, bridge_span_len),  # k=3 (Sec 3 upstream bounding -> Bridge -> Sec 2)
+        (260.0, 250.0, 240.0),  # k=4 (Sec 2 downstream bounding)
+        (340.0, 320.0, 300.0),  # k=5 (Sec 1 exit)
+        (300.0, 320.0, 340.0),  # k=6
+        (310.0, 310.0, 310.0),  # k=7
+        (330.0, 320.0, 310.0),  # k=8
+        (0.0, 0.0, 0.0),        # k=9
+    ]
     reach_lengths = [
-        (420.0, 400.0, 380.0),  # k=0 RS 2600
-        (380.0, 400.0, 420.0),  # k=1 RS 2200
-        (220.0, 200.0, 180.0),  # k=2 RS 1800 (Sec 4 approach)
-        (80.0, 80.0, 80.0),     # k=3 RS 1600 (Sec 3 upstream bounding -> Bridge -> Sec 2)
-        (260.0, 250.0, 240.0),  # k=4 RS 1520 (Sec 2 downstream bounding)
-        (340.0, 320.0, 300.0),  # k=5 RS 1270 (Sec 1 exit)
-        (300.0, 320.0, 340.0),  # k=6 RS 950
-        (310.0, 310.0, 310.0),  # k=7 RS 630
-        (330.0, 320.0, 310.0),  # k=8 RS 320
-        (0.0, 0.0, 0.0),        # k=9 RS 0
+        (l * reach_scale, c * reach_scale, r * reach_scale) if k != 3 else (l, c, r)
+        for k, (l, c, r) in enumerate(base_lengths)
     ]
     n_sec = len(reach_lengths)
     ch_dists = [0.0] * n_sec
@@ -4836,7 +4846,7 @@ def _build_b_a05_bridge_case(
                 rm=f"{int(round(ch_dists[k]))}",
                 lengths=reach_lengths[k],
                 sta_elev=pts,
-                mann=[(0.0, 0.080), (banks[0], 0.032), (banks[1], 0.060)],
+                mann=[(0.0, 0.080), (banks[0], n_ch), (banks[1], 0.060)],
                 banks=banks,
                 exp_contr=ec,
                 ineff=ineff,
@@ -4844,7 +4854,7 @@ def _build_b_a05_bridge_case(
         )
 
     bridge = BridgeSpec(
-        rm="1560",
+        rm=f"{int(round(0.5 * (ch_dists[3] + ch_dists[4])))}",
         distance=deck_dist,
         width=deck_width,
         deck_x=deck_x,
@@ -4862,10 +4872,18 @@ def _build_b_a05_bridge_case(
         yarnell_k=yarnell_k,
         add_friction=add_friction,
         add_weight=add_weight,
+        pressure_use_energy=pressure_use_energy,
     )
 
     profile_names = [f"P{i + 1}" for i in range(len(flows))]
-    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+    if regime == "Supercritical":
+        boundaries = [BoundarySpec(up_type=3, up_val=up_slope or s0, dn_type=0) for _ in flows]
+    elif regime == "Mixed":
+        boundaries = [
+            BoundarySpec(up_type=3, up_val=up_slope or s0, dn_type=3, dn_val=dn_slope) for _ in flows
+        ]
+    else:
+        boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
     write_prj(project_dir / f"{stem}.prj", title)
     write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections, bridges={3: bridge})
     write_flow(
@@ -4877,7 +4895,7 @@ def _build_b_a05_bridge_case(
         [(sections[0].rm, flows)],
         boundaries,
     )
-    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    write_plan(project_dir / f"{stem}.p01", title, short_id, regime=regime)
     for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
         if stale.exists():
             stale.unlink()
@@ -5304,6 +5322,91 @@ def build_b07(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b08(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B08: Class B and C bridge low flow (narrow opening through critical depth; steep channel)."""
+    pier4 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(0.0, 60.0)),)
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B08_class_b_subcrit",
+            "B08 Class B Low Flow - Tight Throat Through Critical Depth (Subcritical)",
+            "B08_BSub",
+            stem="B08",
+            open_left=150.0,
+            open_right=174.0,
+            flows=[200.0, 600.0, 1400.0, 2800.0, 5000.0],
+            use_energy=True,
+            low_select=1,
+            s0=0.0006,
+            dn_slope=0.0006,
+            z_down=5.0,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B08_class_b_mixed",
+            "B08 Class B Low Flow - Narrow Opening With Pier (Mixed Flow)",
+            "B08_BMix",
+            stem="B08",
+            open_left=148.0,
+            open_right=176.0,
+            piers=pier4,
+            flows=[300.0, 900.0, 1800.0, 3500.0, 6000.0],
+            use_energy=True,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            s0=0.0008,
+            dn_slope=0.0008,
+            up_slope=0.0008,
+            regime="Mixed",
+            z_down=5.0,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B08_class_c_energy",
+            "B08 Class C Low Flow - Steep Supercritical Channel (Energy)",
+            "B08_CEn",
+            stem="B08",
+            open_left=140.0,
+            open_right=184.0,
+            flows=[500.0, 1000.0, 2000.0, 4000.0, 7000.0],
+            use_energy=True,
+            low_select=1,
+            s0=0.020,
+            up_slope=0.020,
+            regime="Supercritical",
+            z_down=0.0,
+            reach_scale=0.35,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B08_class_c_momentum",
+            "B08 Class C Low Flow - Steep Supercritical Channel With Pier (Momentum)",
+            "B08_CMom",
+            stem="B08",
+            open_left=140.0,
+            open_right=184.0,
+            deck_dist=10.0,
+            deck_width=20.0,
+            bridge_span_len=40.0,
+            piers=(
+                PierSpec(up_sta=162.0, dn_sta=162.0, widths=(2.0, 2.0), elevs=(0.0, 80.0)),
+            ),
+            flows=[500.0, 1000.0, 2000.0, 4000.0, 7000.0],
+            use_energy=True,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=1.5,
+            s0=0.025,
+            up_slope=0.025,
+            n_ch=0.018,
+            regime="Supercritical",
+            z_down=0.0,
+            reach_scale=0.35,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5328,6 +5431,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B05": build_b05,
     "B06": build_b06,
     "B07": build_b07,
+    "B08": build_b08,
 }
 
 

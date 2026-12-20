@@ -3958,19 +3958,27 @@ fn ladder_a14_mixed_flow_hydraulic_jump() {
 }
 
 /// Shared A05 meandering compound channel + four-section bridge builder for Stage B tests.
-fn stage_b_a05_bridge_inputs_with_slope(
+fn stage_b_a05_bridge_inputs_ex(
     q: f64,
     open_left: f64,
     open_right: f64,
     low_flow_method: i32,
     s0: f64,
+    z_down: f64,
+    reach_scale: f64,
+    n_ch: f64,
+    bridge_span_len: f64,
+    deck_dist: f64,
+    deck_width: f64,
+    low_chord_offset: f64,
+    high_chord_offset: f64,
+    regime: u8,
 ) -> SteadyInputs {
-    let z_down = 10.0;
-    let reach_lengths: [(f64, f64, f64); 10] = [
+    let base_lengths: [(f64, f64, f64); 10] = [
         (420.0, 400.0, 380.0),
         (380.0, 400.0, 420.0),
         (220.0, 200.0, 180.0),
-        (80.0, 80.0, 80.0),
+        (bridge_span_len, bridge_span_len, bridge_span_len),
         (260.0, 250.0, 240.0),
         (340.0, 320.0, 300.0),
         (300.0, 320.0, 340.0),
@@ -3978,6 +3986,14 @@ fn stage_b_a05_bridge_inputs_with_slope(
         (330.0, 320.0, 310.0),
         (0.0, 0.0, 0.0),
     ];
+    let mut reach_lengths = [(0.0_f64, 0.0_f64, 0.0_f64); 10];
+    for (k, &(l, c, r)) in base_lengths.iter().enumerate() {
+        reach_lengths[k] = if k == 3 {
+            (l, c, r)
+        } else {
+            (l * reach_scale, c * reach_scale, r * reach_scale)
+        };
+    }
     let mut dists = [0.0_f64; 10];
     let mut invs = [z_down; 10];
     for k in (0..9).rev() {
@@ -3985,8 +4001,8 @@ fn stage_b_a05_bridge_inputs_with_slope(
         invs[k] = invs[k + 1] + s0 * reach_lengths[k].1;
     }
     let z_br = ((0.5 * (invs[3] + invs[4])) * 10000.0).round() / 10000.0;
-    let z_lo = ((z_br + 30.0) * 10000.0).round() / 10000.0;
-    let z_hi = ((z_br + 33.0) * 10000.0).round() / 10000.0;
+    let z_lo = ((z_br + low_chord_offset) * 10000.0).round() / 10000.0;
+    let z_hi = ((z_br + high_chord_offset) * 10000.0).round() / 10000.0;
     let z_emb = ((z_br - 5.0) * 10000.0).round() / 10000.0;
     let ineff_trig = ((z_hi - 0.5) * 10000.0).round() / 10000.0;
 
@@ -4020,7 +4036,7 @@ fn stage_b_a05_bridge_inputs_with_slope(
                 x: vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0],
                 y: vec![z0 + 60.0, z0 + 6.5, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 7.0, z0 + 60.0],
                 n_stations: vec![0.0, 140.0, 184.0],
-                n_values: vec![0.080, 0.032, 0.060],
+                n_values: vec![0.080, n_ch, 0.060],
                 unit_system: UnitSystem::USCustomary,
                 is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
                 coeff_contraction: Some(contr),
@@ -4039,9 +4055,15 @@ fn stage_b_a05_bridge_inputs_with_slope(
     inputs.cross_sections = sections;
     inputs.flow_rate = q;
     inputs.flow_rates = Some(vec![q; 10]);
-    inputs.regime = 0;
-    inputs.downstream_bc_type = Some(2);
-    inputs.downstream_bc_slope = Some(s0);
+    inputs.regime = regime;
+    if regime == 0 || regime == 2 {
+        inputs.downstream_bc_type = Some(2);
+        inputs.downstream_bc_slope = Some(s0);
+    }
+    if regime == 1 || regime == 2 {
+        inputs.upstream_bc_type = Some(2);
+        inputs.upstream_bc_slope = Some(s0);
+    }
     inputs.reach_lengths_left = Some(reach_lengths.iter().map(|r| r.0).collect());
     inputs.reach_lengths_right = Some(reach_lengths.iter().map(|r| r.2).collect());
     inputs.std_step_tol = Some(0.0001);
@@ -4052,8 +4074,8 @@ fn stage_b_a05_bridge_inputs_with_slope(
     inputs.bridge_computation_methods = Some(vec![1]);
     inputs.bridge_low_flow_methods = Some(vec![low_flow_method]);
     inputs.bridge_high_flow_methods = Some(vec![0]);
-    inputs.bridge_upstream_distances = Some(vec![20.0]);
-    inputs.bridge_lengths = Some(vec![40.0]);
+    inputs.bridge_upstream_distances = Some(vec![deck_dist]);
+    inputs.bridge_lengths = Some(vec![deck_width]);
     inputs.bridge_weir_coeffs = Some(vec![2.6]);
     inputs.bridge_max_weir_submergence = Some(vec![0.95]);
     inputs.bridge_pressure_flow_coeffs_inlet = Some(vec![0.5]);
@@ -4067,6 +4089,19 @@ fn stage_b_a05_bridge_inputs_with_slope(
     inputs.bridge_deck_high_elevations_downstream = Some(vec![deck_hi]);
     inputs.bridge_deck_low_elevations_downstream = Some(vec![deck_lo]);
     inputs
+}
+
+fn stage_b_a05_bridge_inputs_with_slope(
+    q: f64,
+    open_left: f64,
+    open_right: f64,
+    low_flow_method: i32,
+    s0: f64,
+) -> SteadyInputs {
+    stage_b_a05_bridge_inputs_ex(
+        q, open_left, open_right, low_flow_method, s0, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 30.0,
+        33.0, 0,
+    )
 }
 
 fn stage_b_a05_bridge_inputs(
@@ -4670,6 +4705,157 @@ fn ladder_b07_sloping_abutments() {
                 assert!(
                     diff <= 0.01,
                     "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}
+
+/// Step B08: Class B (subcritical/mixed narrow opening passing through critical depth) and
+/// Class C (steep supercritical Energy and Momentum with pier) bridge low flow.
+/// Every section of all 20 profiles (200 sections) matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b08_class_b_and_c() {
+    struct B08Case {
+        name: &'static str,
+        open_l: f64,
+        open_r: f64,
+        low_method: i32,
+        s0: f64,
+        z_down: f64,
+        reach_scale: f64,
+        n_ch: f64,
+        span_len: f64,
+        deck_dist: f64,
+        deck_width: f64,
+        regime: u8,
+        pier: Option<(f64, f64, f64, f64)>,
+        profiles: &'static [(f64, [f64; 10])],
+    }
+    let cases = [
+        B08Case {
+            name: "lad_B08_class_b_subcrit",
+            open_l: 150.0,
+            open_r: 174.0,
+            low_method: 3,
+            s0: 0.0006,
+            z_down: 5.0,
+            reach_scale: 1.0,
+            n_ch: 0.032,
+            span_len: 80.0,
+            deck_dist: 20.0,
+            deck_width: 40.0,
+            regime: 0,
+            pier: None,
+            profiles: &[
+                (200.0, [9.7525, 9.5265, 9.3046, 9.1253, 9.0517, 8.9092, 8.7172, 8.5251, 8.3391, 8.1470]),
+                (600.0, [12.3734, 12.1740, 11.9825, 11.6090, 11.4906, 11.3926, 11.2006, 11.0085, 10.8224, 10.6303]),
+                (1400.0, [14.8940, 14.7893, 14.6946, 13.4596, 13.0770, 13.2483, 13.0571, 12.8643, 12.6782, 12.4865]),
+                (2800.0, [18.8434, 18.7992, 18.7577, 16.0562, 13.7366, 15.0182, 14.8277, 14.6339, 14.4477, 14.2563]),
+                (5000.0, [24.7452, 24.7231, 24.7016, 20.6496, 16.9667, 17.0765, 16.8864, 16.6920, 16.5057, 16.3144]),
+            ],
+        },
+        B08Case {
+            name: "lad_B08_class_b_mixed",
+            open_l: 148.0,
+            open_r: 176.0,
+            low_method: 5,
+            s0: 0.0008,
+            z_down: 5.0,
+            reach_scale: 1.0,
+            n_ch: 0.032,
+            span_len: 80.0,
+            deck_dist: 20.0,
+            deck_width: 40.0,
+            regime: 2,
+            pier: Some((162.0, 4.0, 60.0, 2.0)),
+            profiles: &[
+                (300.0, [10.7900, 10.4935, 10.2051, 10.0187, 9.8448, 9.6626, 9.4064, 9.1502, 8.9019, 8.6456]),
+                (900.0, [13.6651, 13.4544, 13.2681, 12.8004, 12.3755, 12.2479, 11.9920, 11.7356, 11.4874, 11.2312]),
+                (1800.0, [16.2561, 16.1669, 16.0894, 14.9580, 13.5810, 13.7408, 13.4859, 13.2284, 12.9799, 12.7241]),
+                (3500.0, [20.4388, 20.3949, 20.3544, 18.0545, 12.1316, 15.5165, 15.2627, 15.0042, 14.7558, 14.5006]),
+                (6000.0, [26.4094, 26.3855, 26.3626, 23.0571, 15.4441, 17.4942, 17.2410, 16.9820, 16.7338, 16.4791]),
+            ],
+        },
+        B08Case {
+            name: "lad_B08_class_c_energy",
+            open_l: 140.0,
+            open_r: 184.0,
+            low_method: 3,
+            s0: 0.020,
+            z_down: 0.0,
+            reach_scale: 0.35,
+            n_ch: 0.032,
+            span_len: 80.0,
+            deck_dist: 20.0,
+            deck_width: 40.0,
+            regime: 1,
+            pier: None,
+            profiles: &[
+                (500.0, [21.1860, 18.3875, 15.5864, 14.1872, 12.8707, 10.6988, 8.7144, 6.2949, 4.2419, 1.9190]),
+                (1000.0, [22.1391, 19.3419, 16.5405, 15.1410, 14.0604, 11.6530, 9.6451, 7.2876, 5.1575, 2.8970]),
+                (2000.0, [23.5195, 20.7207, 17.9203, 16.5203, 15.7826, 13.1140, 10.9569, 8.6918, 6.5204, 4.2803]),
+                (4000.0, [25.2035, 22.4046, 19.6058, 19.1212, 18.1350, 14.7687, 12.6000, 10.3730, 8.2047, 5.9648]),
+                (7000.0, [26.4201, 23.6197, 20.8228, 22.6125, 21.0095, 15.6021, 13.6032, 11.4869, 9.3732, 7.1598]),
+            ],
+        },
+        B08Case {
+            name: "lad_B08_class_c_momentum",
+            open_l: 140.0,
+            open_r: 184.0,
+            low_method: 5,
+            s0: 0.025,
+            z_down: 0.0,
+            reach_scale: 0.35,
+            n_ch: 0.018,
+            span_len: 40.0,
+            deck_dist: 10.0,
+            deck_width: 20.0,
+            regime: 1,
+            pier: Some((162.0, 2.0, 80.0, 1.5)),
+            profiles: &[
+                (500.0, [24.3524, 20.8527, 17.3527, 15.6027, 14.7872, 12.4532, 9.6205, 6.8160, 4.1028, 1.3027]),
+                (1000.0, [25.0032, 21.5038, 18.0038, 16.2538, 15.4190, 13.1418, 10.2948, 7.4774, 4.7583, 1.9556]),
+                (2000.0, [25.9595, 22.4605, 18.9609, 17.2109, 16.3659, 14.1226, 11.2800, 8.4561, 5.7302, 2.9222]),
+                (4000.0, [27.3432, 23.8441, 20.3447, 18.5948, 17.7874, 15.5538, 12.7110, 9.8810, 7.1480, 4.3329]),
+                (7000.0, [28.7359, 25.2364, 21.7369, 20.0656, 19.3113, 16.9468, 14.1171, 11.2935, 8.5627, 5.7475]),
+            ],
+        },
+    ];
+
+    for c in &cases {
+        for (p_idx, &(q, expected)) in c.profiles.iter().enumerate() {
+            let mut inputs = stage_b_a05_bridge_inputs_ex(
+                q,
+                c.open_l,
+                c.open_r,
+                c.low_method,
+                c.s0,
+                c.z_down,
+                c.reach_scale,
+                c.n_ch,
+                c.span_len,
+                c.deck_dist,
+                c.deck_width,
+                30.0,
+                33.0,
+                c.regime,
+            );
+            if let Some((sta, width, top, cd)) = c.pier {
+                inputs.bridge_pier_stations = Some(vec![vec![sta]]);
+                inputs.bridge_pier_stations_downstream = Some(vec![vec![sta]]);
+                inputs.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, top]]]);
+                inputs.bridge_pier_width_values = Some(vec![vec![vec![width, width]]]);
+                inputs.bridge_pier_drag_coeffs = Some(vec![cd]);
+            }
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    c.name,
                     p_idx + 1
                 );
             }
