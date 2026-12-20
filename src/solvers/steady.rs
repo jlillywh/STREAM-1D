@@ -603,7 +603,8 @@ pub struct SteadyInputs {
     #[serde(default)]
     pub friction_slope_method: Option<u8>,
     /// Critical depth search method: 0 = HEC-RAS parabolic search (`CRIT_PAR`) with automatic
-    /// fallback to global minimum energy scan (default), 1 = global minimum energy table scan.
+    /// fallback to global minimum energy scan (default), 1 = global minimum energy table scan,
+    /// 2 = HEC-RAS Multiple Critical Depth Search (`CRIT_SEC`, `Secant Critical Depth`).
     #[serde(default)]
     pub critical_depth_method: Option<u8>,
     /// Water surface calculation tolerance (`Std Step Tol`, in user units; default 0.01 ft).
@@ -789,12 +790,15 @@ enum CriticalDepthMethod {
     Parabolic,
     /// Global minimum specific energy scan over the geometry lookup table.
     GlobalMin,
+    /// HEC-RAS Multiple Critical Depth Search (`CRIT_SEC`, `Secant Critical Depth` plan option).
+    Secant,
 }
 
 impl CriticalDepthMethod {
     fn from_option(value: Option<u8>) -> Self {
         match value.unwrap_or(0) {
             1 => Self::GlobalMin,
+            2 => Self::Secant,
             _ => Self::Parabolic,
         }
     }
@@ -883,7 +887,13 @@ fn parabolic_critical_depth(
 
             // Converged when |W_new - W1| < 2*crit_tol (Y) and |E_new - E1| < energy_tol (X),
             // verified on Critical Creek (0.01 ft) and A00/A16 tight (0.0001 ft) logs.
+            // Level-6 logs (lad_A12_rectangular P6 and velocity-head probe) also show HEC-RAS
+            // rejects CRIT_PAR and falls back to CRIT_SEC when velocity head exceeds 15.0 ft
+            // (14.916 ft converges; 15.052 ft falls back to CRIT_SEC).
             if (w_new - w1).abs() < wsel_tol_m && (e_new - e1).abs() < energy_tol_m {
+                if e_new - w_new > 15.0 * FT_TO_M {
+                    return None;
+                }
                 return Some((w_new - z_min).max(0.0));
             }
 
@@ -972,6 +982,7 @@ fn smooth_minimum_energy_depth(
     xs_metric: Option<&CrossSection>,
     q: f64,
     crit_tol_m: f64,
+    unobstructed_40: bool,
 ) -> Option<f64> {
     let energy = |elev: f64| {
         let row = geometry_row_at_elevation(table, xs_metric, elev, None, None);
@@ -1039,6 +1050,7 @@ fn smooth_minimum_energy_depth(
         }
     };
 
+    let has_breaks = !breaks.is_empty();
     let mut regions: Vec<(Vec<f64>, Option<f64>)> = Vec::new();
     let mut lo = z_min + eps;
     for (idx, zl) in breaks.into_iter().enumerate() {
@@ -1069,12 +1081,24 @@ fn smooth_minimum_energy_depth(
     }
     if z_survey_max > lo + 2.0 * eps {
         let mut grid = Vec::new();
-        let bank_top = bank_min_elev.filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
-        if let Some(bt) = bank_top {
-            push_uniform(&mut grid, lo, bt, 20);
-            push_uniform(&mut grid, bt, z_survey_max, 25);
+        if unobstructed_40 && !has_breaks {
+            // Level-6 Secant Critical Depth (CRIT_SEC) logs without levee/ineff breaks slice
+            // [z_min, z_t] into 40 intervals and [z_t, z_survey_max] into 40 intervals (or 40
+            // across the full section when no interior bank zone exists).
+            if let Some(zt) = chan_zone_top.filter(|&z| z > lo + 2.0 * eps && z < z_survey_max - 2.0 * eps) {
+                push_uniform(&mut grid, lo, zt, 40);
+                push_uniform(&mut grid, zt, z_survey_max, 40);
+            } else {
+                push_uniform(&mut grid, lo, z_survey_max, 40);
+            }
         } else {
-            push_uniform(&mut grid, lo, z_survey_max, 25);
+            let bank_top = bank_min_elev.filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
+            if let Some(bt) = bank_top {
+                push_uniform(&mut grid, lo, bt, 20);
+                push_uniform(&mut grid, bt, z_survey_max, 25);
+            } else {
+                push_uniform(&mut grid, lo, z_survey_max, 25);
+            }
         }
         regions.push((grid, None));
         lo = z_survey_max;
@@ -1261,6 +1285,12 @@ fn solve_critical_depth_with_options(
             .any(|row| row.alpha > 1.0 + 1e-9 || row.active_area + 1e-6 < row.area);
 
     let mut next_carry = prev_carry_depth;
+    if method == CriticalDepthMethod::Secant {
+        if let Some(depth) = smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m, true) {
+            let yc_ch = ((y_min + depth) - ch_min).max(0.0);
+            return (depth, Some(yc_ch));
+        }
+    }
     if method == CriticalDepthMethod::Parabolic && !force_secant && (parabolic_all_sections || needs_energy_min) {
         // HEC-RAS seeds CRIT_PAR from min(z_LB, z_RB); fall back to table top when no
         // overbank subdivision is defined or banks sit at/below bed.
@@ -1270,14 +1300,16 @@ fn solve_critical_depth_with_options(
             .filter(|&b| b > y_min + 1e-6)
             .unwrap_or(y_max);
         let bank_height = (bank_min - y_min).max(0.0);
-        // Level-6 CRITCREK.LOG uses 0.2 * bank_height at the downstream boundary XS (STRWSE),
-        // and min(prev_yc_channel, 0.9 * max(bank_height, floor(Q))) at interior sections (BCKWTR).
+        // Level-6 logs (Critical Creek, A12 rectangular/trapezoidal/compound) use
+        // 0.2 * bank_height at the downstream boundary XS (STRWSE) and clamp the carried depth
+        // to [0.2 * bank_height, 0.9 * max(bank_height, floor(Q))] at interior sections (BCKWTR).
+        let floor_d = 0.2 * bank_height;
         let start_depth = if is_downstream_boundary {
-            0.2 * bank_height
+            floor_d
         } else {
             let cap = 0.9 * bank_height.max(crit_par_bank_floor_m(q));
             match prev_carry_depth {
-                Some(prev) if prev > 1e-6 => prev.min(cap),
+                Some(prev) if prev > 1e-6 => prev.max(floor_d).min(cap),
                 _ => cap,
             }
         };
@@ -1301,7 +1333,7 @@ fn solve_critical_depth_with_options(
 
     if needs_energy_min {
         let fallback_depth = if force_secant {
-            smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m)
+            smooth_minimum_energy_depth(table, xs_metric, q, crit_tol_m, false)
         } else {
             minimum_energy_depth(table, xs_metric, q)
         };
@@ -10917,7 +10949,7 @@ mod tests {
         };
         let table = xs.generate_lookup_table_with_levees(100, None, Some((20.0, Some(3.0))));
         let q = 400.0;
-        let yc = smooth_minimum_energy_depth(&table, Some(&xs), q, 0.01 * FT_TO_M)
+        let yc = smooth_minimum_energy_depth(&table, Some(&xs), q, 0.01 * FT_TO_M, false)
             .expect("critical depth");
         // First minimum sits near ~3.86 m (below the 3.9 m second floodplain terrace, which creates
         // a second local minimum near ~4.31 m).
@@ -10979,7 +11011,7 @@ mod tests {
         let table = xs_m.generate_lookup_table(100);
         let q_m = 4500.0 * CFS_TO_CMS;
 
-        let yc_tight = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00019 * FT_TO_M)
+        let yc_tight = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00019 * FT_TO_M, false)
             .expect("critical depth at 0.00019 ft");
         let ws_tight_ft = (table.rows[0].elevation + yc_tight) / FT_TO_M;
         assert!(
@@ -10987,7 +11019,7 @@ mod tests {
             "expected 110.200768 ft at crit_tol=0.00019, got {ws_tight_ft:.6} ft"
         );
 
-        let yc_filtered = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00020 * FT_TO_M)
+        let yc_filtered = smooth_minimum_energy_depth(&table, Some(&xs_m), q_m, 0.00020 * FT_TO_M, false)
             .expect("critical depth at 0.00020 ft");
         let ws_filtered_ft = (table.rows[0].elevation + yc_filtered) / FT_TO_M;
         assert!(
@@ -11002,6 +11034,7 @@ mod tests {
             Some(&xs_m),
             3200.0 * CFS_TO_CMS,
             0.0001 * FT_TO_M,
+            false,
         )
         .expect("critical depth at Q=3200 cfs");
         let ws_3200_ft = (table.rows[0].elevation + yc_3200) / FT_TO_M;
@@ -11101,5 +11134,60 @@ mod tests {
                 "RS 400 Q={q_cfs} CRIT_PAR got {wc_ft:.4} ft vs HEC-RAS {hecras_wc_ft:.3} ft"
             );
         }
+    }
+
+    #[test]
+    fn crit_sec_two_minima_margin_and_crit_par_hv_guard() {
+        // Compound two-minima section (b=14, ss=0.5, hb=10, w_ob=500, rise=0.1, n_ch=0.022, n_ob=0.080).
+        // Under HEC-RAS Secant Critical Depth (critical_depth_method = 2), Q=2640 (dE=0.996 ft < 1 ft)
+        // retains the lower in-channel minimum (109.21 ft), while Q=2660 (dE=1.042 ft > 1 ft)
+        // switches to the upper overbank minimum (111.22 ft).
+        let xs = CrossSection {
+            station: 0.0,
+            x: vec![0.0, 20.0, 520.0, 525.0, 539.0, 544.0, 1044.0, 1064.0],
+            y: vec![160.0, 110.1, 110.0, 100.0, 100.0, 110.0, 110.1, 160.0],
+            n_stations: vec![0.0, 520.0, 544.0],
+            n_values: vec![0.080, 0.022, 0.080],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ..Default::default()
+        };
+        let xs_m = xs.to_metric();
+        let table = xs_m.generate_lookup_table(100);
+        for (q_cfs, hecras_wc_ft) in [(2640.0, 109.2109), (2660.0, 111.2161)] {
+            let (yc_m, _) = solve_critical_depth_with_options(
+                Some(&xs_m),
+                &table,
+                q_cfs * CFS_TO_CMS,
+                CriticalDepthMethod::from_option(Some(2)),
+                true,
+                None,
+                0.0001 * FT_TO_M,
+                true,
+            );
+            let wc_ft = 100.0 + yc_m / FT_TO_M;
+            assert!(
+                (wc_ft - hecras_wc_ft).abs() < 0.01,
+                "CRIT_SEC Q={q_cfs} got {wc_ft:.4} ft vs HEC-RAS {hecras_wc_ft:.4} ft"
+            );
+        }
+
+        // Rectangular channel CRIT_PAR velocity-head guard: at Q=20,000 cfs, b=21.8 ft has
+        // HV=14.92 ft (< 15 ft) so CRIT_PAR converges, whereas b=20.0 ft has HV=15.72 ft (> 15 ft)
+        // so CRIT_PAR returns None and falls back to exact critical depth (31.4411 ft).
+        let rect_e = |b_ft: f64, q_cfs: f64| {
+            let b_m = b_ft * FT_TO_M;
+            let q_m = q_cfs * CFS_TO_CMS;
+            move |w: f64| {
+                if w <= 1e-9 {
+                    f64::INFINITY
+                } else {
+                    let a = b_m * w;
+                    w + (q_m / a).powi(2) / (2.0 * G_METRIC)
+                }
+            }
+        };
+        assert!(parabolic_critical_depth(rect_e(21.8, 20_000.0), 0.0, 16.0 * FT_TO_M, 0.0001 * FT_TO_M).is_some());
+        assert!(parabolic_critical_depth(rect_e(20.0, 20_000.0), 0.0, 16.0 * FT_TO_M, 0.0001 * FT_TO_M).is_none());
     }
 }

@@ -300,6 +300,7 @@ def write_plan(
     *,
     regime: str = "Subcritical",
     friction_method: int = 1,
+    critical_method: str = "Parabolic",
     std_step_tol: float = 0.0001,
     crit_tol: float = 0.0001,
     num_trials: int = 40,
@@ -311,6 +312,10 @@ def write_plan(
         "Supercritical": "Supercritical Flow",
         "Mixed": "Mixed Flow",
     }[regime]
+    crit_line = {
+        "Parabolic": "Parabolic Critical Depth",
+        "Secant": "Secant Critical Depth",
+    }[critical_method]
     lines = [
         f"Plan Title={title}",
         "Program Version=5.00",
@@ -333,7 +338,7 @@ def write_plan(
         "Unsteady Friction Slope Method= 2 ",
         "Unsteady Bridges Friction Slope Method= 1 ",
         "Calc Critical at every XS",
-        "Parabolic Critical Depth",
+        crit_line,
         "Global Vel Dist= 0 , 0 , 0 ",
         f"Global Log Level= {log_level} ",
         "CheckData=True",
@@ -3850,6 +3855,262 @@ def build_a11(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def rectangular_section(
+    z0: float,
+    *,
+    width: float = 20.0,
+    depth: float = 50.0,
+) -> list[tuple[float, float]]:
+    return [
+        (0.0, round(z0 + depth, 4)),
+        (0.0, round(z0, 4)),
+        (round(width, 4), round(z0, 4)),
+        (round(width, 4), round(z0 + depth, 4)),
+    ]
+
+
+def _write_a12_project(
+    project_dir: Path,
+    title: str,
+    short_id: str,
+    sections: Sequence[CrossSection],
+    flows: Sequence[float],
+    dn_slope: float,
+    *,
+    critical_method: str = "Parabolic",
+) -> Path:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    stem = "A12"
+    river = "CritChan"
+    reach = "Main"
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=3, dn_val=dn_slope) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections)
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        critical_method=critical_method,
+    )
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_a12_rectangular(work_root: Path = WORK_ROOT) -> Path:
+    """A12 case 1: Steep rectangular channel (widths 15..30 ft), every section at critical depth."""
+    widths = [25.0, 25.0, 20.0, 20.0, 15.0, 15.0, 20.0, 25.0, 30.0, 25.0, 20.0]
+    dx = 200.0
+    s0 = 0.03
+    z_down = 100.0
+    n_val = 0.025
+    sections: list[CrossSection] = []
+    for k, w in enumerate(widths):
+        dist = (len(widths) - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < len(widths) - 1 else (0.0, 0.0, 0.0)
+        pts = rectangular_section(z0, width=w, depth=50.0)
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a12_project(
+        work_root / "lad_A12_rectangular",
+        "A12 Critical Depth - Rectangular Channel",
+        "A12_Rect",
+        sections,
+        flows=[50.0, 200.0, 800.0, 2500.0, 8000.0, 20000.0],
+        dn_slope=s0,
+    )
+
+
+def build_a12_trapezoidal(work_root: Path = WORK_ROOT) -> Path:
+    """A12 case 2: Steep trapezoidal channel (varying b and side slope), every section at critical depth."""
+    specs = [
+        (20.0, 2.0),
+        (20.0, 2.0),
+        (16.0, 1.5),
+        (14.0, 1.0),
+        (12.0, 1.0),
+        (16.0, 2.0),
+        (20.0, 2.5),
+        (24.0, 3.0),
+        (22.0, 2.5),
+        (18.0, 1.5),
+        (20.0, 2.0),
+    ]
+    dx = 250.0
+    s0 = 0.03
+    z_down = 100.0
+    n_val = 0.025
+    depth = 60.0
+    sections: list[CrossSection] = []
+    for k, (bw, ss) in enumerate(specs):
+        dist = (len(specs) - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < len(specs) - 1 else (0.0, 0.0, 0.0)
+        pts = trapezoid_section(z0, bottom_width=bw, side_slope=ss, depth=depth)
+        total_w = bw + 2.0 * ss * depth
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, n_val)],
+                banks=(0.0, total_w),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a12_project(
+        work_root / "lad_A12_trapezoidal",
+        "A12 Critical Depth - Trapezoidal Channel",
+        "A12_Trap",
+        sections,
+        flows=[50.0, 250.0, 1000.0, 3500.0, 12000.0, 35000.0],
+        dn_slope=s0,
+    )
+
+
+def build_a12_compound(work_root: Path = WORK_ROOT) -> Path:
+    """A12 case 3: Steep asymmetric compound channel (single minimum transitioning from channel to overbanks)."""
+    n_sec = 11
+    dx = 250.0
+    s0 = 0.03
+    z_down = 100.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=20.0,
+            ch_side_slope=1.5,
+            left_bank_height=5.0,
+            right_bank_height=7.0,
+            lob_width=140.0,
+            rob_width=180.0,
+            lob_rise=2.5,
+            rob_rise=3.0,
+            wall_run=20.0,
+            total_depth=60.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, 0.060), (banks[0], 0.024), (banks[1], 0.050)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return _write_a12_project(
+        work_root / "lad_A12_compound",
+        "A12 Critical Depth - Asymmetric Compound Channel",
+        "A12_Comp",
+        sections,
+        flows=[100.0, 400.0, 1200.0, 3500.0, 10000.0, 25000.0],
+        dn_slope=s0,
+    )
+
+
+def _two_minima_sections(n_sec: int = 11, dx: float = 250.0, s0: float = 0.025) -> list[CrossSection]:
+    z_down = 100.0
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        dist = (n_sec - 1 - k) * dx
+        rm = f"{int(round(dist))}"
+        z0 = round(z_down + s0 * dist, 4)
+        lengths = (dx, dx, dx) if k < n_sec - 1 else (0.0, 0.0, 0.0)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=14.0,
+            ch_side_slope=0.5,
+            left_bank_height=10.0,
+            right_bank_height=10.0,
+            lob_width=500.0,
+            rob_width=500.0,
+            lob_rise=0.1,
+            rob_rise=0.1,
+            wall_run=20.0,
+            total_depth=60.0,
+        )
+        sections.append(
+            CrossSection(
+                rm=rm,
+                lengths=lengths,
+                sta_elev=pts,
+                mann=[(0.0, 0.080), (banks[0], 0.022), (banks[1], 0.080)],
+                banks=banks,
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    return sections
+
+
+def build_a12_two_minima_par(work_root: Path = WORK_ROOT) -> Path:
+    """A12 case 4: Compound section with two energy minima under HEC-RAS default Parabolic method."""
+    s0 = 0.025
+    sections = _two_minima_sections(n_sec=11, dx=250.0, s0=s0)
+    return _write_a12_project(
+        work_root / "lad_A12_two_minima_par",
+        "A12 Critical Depth - Two Energy Minima (Parabolic)",
+        "A12_2MinP",
+        sections,
+        flows=[600.0, 1800.0, 2100.0, 2400.0, 2700.0, 3000.0, 5000.0, 10000.0],
+        dn_slope=s0,
+        critical_method="Parabolic",
+    )
+
+
+def build_a12_two_minima_sec(work_root: Path = WORK_ROOT) -> Path:
+    """A12 case 5: Same two-energy-minima compound section under HEC-RAS Secant Critical Depth."""
+    s0 = 0.025
+    sections = _two_minima_sections(n_sec=11, dx=250.0, s0=s0)
+    return _write_a12_project(
+        work_root / "lad_A12_two_minima_sec",
+        "A12 Critical Depth - Two Energy Minima (Secant)",
+        "A12_2MinS",
+        sections,
+        flows=[600.0, 1800.0, 2100.0, 2400.0, 2700.0, 3000.0, 5000.0, 10000.0],
+        dn_slope=s0,
+        critical_method="Secant",
+    )
+
+
+def build_a12(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step A12: Critical depth on rectangular, trapezoidal, and compound sections including two energy minima."""
+    return [
+        build_a12_rectangular(work_root=work_root),
+        build_a12_trapezoidal(work_root=work_root),
+        build_a12_compound(work_root=work_root),
+        build_a12_two_minima_par(work_root=work_root),
+        build_a12_two_minima_sec(work_root=work_root),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -3863,6 +4124,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A09": build_a09,
     "A10": build_a10,
     "A11": build_a11,
+    "A12": build_a12,
     "A16": build_a16,
 }
 

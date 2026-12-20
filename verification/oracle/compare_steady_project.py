@@ -533,8 +533,12 @@ def plan_tolerances(path):
         "Max Error Tol": ("max_error_tol", float),
     }
     for line in Lines(path).lines:
-        if line.strip() == "Calc Critical at every XS":
+        stripped = line.strip()
+        if stripped == "Calc Critical at every XS":
             out["calc_critical_always"] = True
+            continue
+        if stripped == "Secant Critical Depth":
+            out["critical_depth_method"] = 2
             continue
         key, _, rest = line.partition("=")
         if key not in keys:
