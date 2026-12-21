@@ -9,10 +9,10 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Current State
 
-- **Main Branch (`main`):** PR #73 (`https://github.com/jlillywh/STREAM-1D/pull/73`) **merged into `main`** at **`d694b19`** (**`3/3` post-merge `main` CI green**, run `50898868490`) — landing **Stage G (`G01`–`G07`, `7/7` COMPLETE)** unsteady-flow HEC-RAS 7.0.2 parity (`22/22` base + `66/66` unseen scaled hydrographs `<= 0.01 ft`, `<= 0.5%` peak Q, `0.0000%` volume error, `0` raised limits). Earlier PR #72 (`f1ca580`) landed Stage C (`C01`–`C06`), Stage D (`D01`–`D03`), Stage E (`E01`–`E02`), Stage F (`F01`/`F03`), and CEO Q1–Q4 (`40/40` steady synthetic ladder steps, `866/866` base profiles `<= 0.01 ft`); PR #71 (`bbfd899`) landed Stage A, Stage B, and Audit `H-1`–`H-4` & `M-1`–`M-7`.
-- **Active Engine Branch (`feat/stage-f-edges`, PR #74 open -> `main`):** Stage F example-project edge fixes (`Bogue Chitto 0.3x`–`2.2x` all 10 profiles `<= 0.0071 ft`, `Napa 2.2x` `p01`/`p02` `<= 0.005 ft`, `F01` `83/85 <= 0.01 ft`, Example 10 momentum `19/20 <= 0.010 ft`, Baxter P3 `<= 0.022 ft`, Beaver 2.2x & Pine Creek `<= 0.005 ft`, Critical Creek `0.9x` & Wailupe level-6 audits; `.agy/limits.py` `raised 0`).
+- **Main Branch (`main`):** PR #74 (`https://github.com/jlillywh/STREAM-1D/pull/74`) **merged into `main`** at **`a0cce39`** (CEO approved batch `616b7d25`, `3/3` PR CI green; post-merge `main` CI running) — landing Stage F01 Bogue Chitto `0.3x`–`2.2x` (`<= 0.0071 ft`), Napa `2.2x` (`<= 0.005 ft`), Example 10 `19/20 <= 0.010 ft`, Baxter P3 `<= 0.022 ft`, Beaver 2.2x & Pine Creek `<= 0.005 ft`, and Stage F level-6 audits (`0` raised limits). Earlier PR #73 (`d694b19`) landed Stage G (`G01`–`G07`, `7/7` COMPLETE); PR #72 (`f1ca580`) landed Stages C–E + F01/F03 (`40/40` steady ladder steps); PR #71 (`bbfd899`) landed Stages A–B and Audit `H-1`–`H-4` & `M-1`–`M-7`.
+- **Active Engine Branch (`feat/stage-f-edges-2`):** Continuing remaining Stage F example-project edges locally (`415c88e`: supercritical leveed `STDSTPBR` `MinimumError` branch retention, dropping Wailupe `w0_75_wailupe_lower_p3` `0.1285 -> 0.0920 ft` and tightening bound `0.140 -> 0.095 ft`, `.agy/limits.py` `raised 0`).
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. Release `release/2026-12-21 @ a9455c36` and `feat/stream1d-web-next` (`0e3df958`) remain untouched; active post-1221 work is cleanly committed locally on **`feat/stream1d-web-next-after-1221`** (`c93e9ff5`, branched from `release/2026-12-21 @ a9455c36` with `feat/stream1d-web-next` merged in). **All 8/8 `WEB_APP_STANDARDS.md` Quality Gaps are CLOSED with automated checks**, the WASM bundle (`783a7661`) is rebuilt from the Stage C–G + Stage F engine (`f828cea`, `API_VERSION=43`), and full HEC-RAS `.g01` WSPRO / `Bridge Culvert-` / Deck embankment-slope & ogee import is wired into WASM (`c93e9ff5`; `10/10` Node/WASM + `47/47` Django + `12/12` live Puppeteer UI tests PASS). Next web release reserves version **`1.16`** (`release/2026-12-21` ships `1.15`).
+- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. All 5 active CEO staging feedback items (#1 `59bf93a7`, #2 `08c127cf`, #4 `1b30dfa7`, #5 `ee81c58f`, #6 `df06f609`; #3 withdrawn) are committed and verified on **`fix/stream1d-staging-1221`** (cut from `release/2026-12-21 @ a9455c36`). Post-1221 work (`8/8` Quality Gaps closed, rebuilt WASM `783a7661`, `.g01` WSPRO bridge import `c93e9ff5`) remains clean on **`feat/stream1d-web-next-after-1221`** for version **`1.16`**.
 
 ## Done
 
@@ -104,15 +104,15 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Active
 
-1. **PR #74 (`feat/stage-f-edges` -> `main`, awaiting CI + CEO merge approval):** Lands Stage F01 Bogue Chitto `0.3x`–`2.2x` (`<= 0.0071 ft`), Napa `2.2x` (`<= 0.005 ft`), Example 10 `19/20 <= 0.010 ft`, Baxter P3 `<= 0.022 ft`, Beaver 2.2x & Pine Creek `<= 0.005 ft`, and Stage F level-6 audits (`0` raised limits).
-2. **Remaining Stage F edges (`feat/stage-f-edges-2`, next):** Continuing one-at-a-time against HEC-RAS 7.0.2 level-6 logs (Wailupe `w0_75 P3 RS 0.45` `-0.1285 ft`, `w1_5 P3 RS 1.1425*` `+0.0727 ft`, Critical Creek `p02` `0.017–0.035 ft` cases, Napa/Beaver edges) with zero loosened tolerances.
-3. **Web companion (`feat/stream1d-web-next-after-1221` @ `c93e9ff5` -> release `1.16`, local commits only while CEO tests staging `release/2026-12-21 @ a9455c36`):** All **8/8 Quality Gaps closed**, Stage C–G + Stage F WASM rebuilt (`783a7661`), `.g01` WSPRO bridge import wired (`c93e9ff5`), `12/12` Puppeteer + `10/10` Node + `47/47` Django PASS; standing by for any CEO staging bug reports (priority).
+1. **Post-merge `main` CI (`a0cce39`):** Monitoring GitHub CI run triggered by PR #74 merge (CEO batch `616b7d25`).
+2. **Remaining Stage F edges (`feat/stage-f-edges-2`, local):** Landed `415c88e` (`w0_75_wailupe_lower_p3` `0.1285 -> 0.0920 ft` via supercritical levee `MinimumError` branch retention); continuing remaining Wailupe / Critical Creek / Napa / Beaver edges one at a time against HEC-RAS 7.0.2 level-6 logs with zero loosened tolerances.
+3. **Web companion (`fix/stream1d-staging-1221` @ `df06f609` + `feat/stream1d-web-next-after-1221` @ `c93e9ff5`):** All 5 active staging fixes delivered locally on `fix/stream1d-staging-1221`; post-release `1.16` branch ready once `release/2026-12-21` ships.
 
 ## Next (Priority Order)
 
-1. **Merge PR #74 (`feat/stage-f-edges` -> `main`) once CI is green and CEO approves.**
-2. **Remaining Stage F example-project edges (Wailupe, Critical Creek, Napa):** Solve any genuine engine deltas one at a time against HEC-RAS 7.0.2 level-6 logs, no loosened tolerances.
-3. **Web companion release `1.16` (after CEO approves staging -> prod for `release/2026-12-21`):** Bump `stream1d/__init__.py` + `CHANGELOG.md` + release notes to `1.16` on `feat/stream1d-web-next-after-1221`, run `stream1d_release.py check` + full browser suite, and prepare PR.
+1. **Confirm post-merge `main` CI green (`a0cce39`).**
+2. **Remaining Stage F example-project edges (Wailupe, Critical Creek, Napa, Beaver):** Solve genuine engine deltas one at a time against HEC-RAS 7.0.2 level-6 logs, no loosened tolerances.
+3. **Web companion release `1.16` (after CEO approves staging -> prod for `release/2026-12-21`):** Rebase/merge staging fixes into `feat/stream1d-web-next-after-1221`, rebuild WASM with latest Stage F fixes, bump `stream1d/__init__.py` + `CHANGELOG.md` + release notes to `1.16`, run `stream1d_release.py check` + full browser suite, and prepare PR.
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
@@ -129,5 +129,4 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-1. **Approve merging PR #74 (`feat/stage-f-edges` -> `main`) once all GitHub CI checks turn green?** **Recommendation: Yes** — all local Rust/Python release suites pass with zero loosened tolerances.
-   Details: Lands Stage F01 Bogue Chitto WSPRO `0.3x`–`2.2x` (`0.0001–0.0071 ft` max across all 10 profiles via exact Type 3 embankment-slope Tables `D-10`..`D-15`, `L_eff = L + 2*SS*h_unwet`, and high-flow Energy Section 4 panel conveyance), Napa Creek `2.2x` `B_WEIR` controlling-face rule (`0.0366 -> 0.005 ft`), `F01` at `83/85 <= 0.01 ft`, tightened `hecras_examples.rs` bounds (Example 10 momentum `19/20 <= 0.010 ft`, Baxter P3 `<= 0.022 ft`, Beaver 2.2x & Pine Creek `<= 0.005 ft`), and Stage F level-6 audits. Verified locally: `509/509` lib, `12/12` examples, `50/50` steady ladder, `7/7` unsteady ladder, `12/12` unsteady, `25/25` WASM contract, `26/26` pytest, `.agy/limits.py da65671 HEAD` `77 77 lowered 127 raised 0`.
+*(None — PR #74 merged into `main` at `a0cce39` per batch `616b7d25`.)*
