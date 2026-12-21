@@ -9,8 +9,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Current State
 
-- **Main Branch (`main`):** PR #71 (`https://github.com/jlillywh/STREAM-1D/pull/71`) **merged into `main`** at **`bbfd899`** (`bbfd899edfd33d68e5e8ab735a0dd45f0c452fd2`) after all 4 GitHub CI checks passed — landing Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), Engine Audit HIGH (`H-1`–`H-4`), and Engine Audit MEDIUM (`M-1`–`M-7`).
-- **Active Engine Branch (`night/ladder`):** Local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse, `97e5212` D03, `7835e65` E01/E02, `bc7867a` F03 Class C exit, `bd5b644` F01 WSPRO `L_av < L_opt` + Section 4 panel conveyance, `c305c4f` F03 Wailupe pressure fallback / supercritical escapes / post-levee `CRIT_SEC`, `a83942b` C02/C03/C06 HEC-RAS 7.0.2 culvert parity + Beaver P3 fix, `2185a91` D01/D02 inline weirs & gates HEC-RAS 7.0.2 parity). All `40/40` synthetic ladder steps (`A00`–`E02`, `866/866` base profiles `<= 0.01 ft`) complete and `.agy/limits.py da65671 HEAD` `lowered 127, raised 0`.
+- **Main Branch (`main`):** PR #72 (`https://github.com/jlillywh/STREAM-1D/pull/72`) **merged into `main`** at **`f1ca580`** (`4/4` GitHub CI checks green) — landing Stage C (`C01`–`C06`), Stage D (`D01`–`D03`), Stage E (`E01`–`E02`), Stage F (`F01` WSPRO & `F03` Wailupe improvements), and CEO Q1–Q4 HEC-RAS 7.0.2 parity (`40/40` synthetic ladder steps, `866/866` base profiles `<= 0.01 ft`, `.agy/limits.py da65671 HEAD` `lowered 127, raised 0`). Earlier PR #71 (`bbfd899`) landed Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), and Audit `H-1`–`H-4` & `M-1`–`M-7`.
+- **Active Engine Branch (`night/ladder`):** Synced with `main` (`f1ca580`, PR #72 merged). All `40/40` synthetic ladder steps (`A00`–`E02`, `866/866` base profiles `<= 0.01 ft`) complete and verified (`508/508 --lib`, `49/49 hecras_ladder`, `11/11 hecras_examples`, `3/3 culvert_hecras_verification`, `1/1 baldeagle`, `12/12 unsteady`, `25/25 wasm_json_contract`, `26/26 pytest`, `limits.py raised 0`).
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
 - **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (9 local commits `c7a512e3`..`0e3df958`, clean & frozen for site-wide release; includes `.g01` culvert shape code mapping fix + regression test; WASM rebuilt to `API_VERSION=43`; `axe-core` dark+light 0 serious/critical violations; `run_release_audit.mjs` npm+pip audit; Node + 44/44 Django + live Puppeteer UI tests PASS). Stale worktree `/home/jason/Lillywhite_Consulting-stream1d` archived to `origin/archive/stream1d-import-settings` and removed (Q5). Next web release reserves version **`1.16`** (`fix/site-security` uses `1.15`).
 
@@ -94,8 +94,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Active
 
-1. **Merge Stages C–F (`night/ladder` -> `main` via PR + CI):** Full release verification, PR creation, CI check, and merge to `main` (approved in batch `1c947cb2`).
-2. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during site-wide release; next step after `fix/site-security` (`1.15`) lands is rebase/merge, WASM rebuild with Stages C–F engine commits, and clearing remaining `views.py` error-leak / template inline-script gaps.
+1. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during site-wide release; next step after `fix/site-security` (`1.15`) lands is rebase/merge, WASM rebuild with PR #72 (`f1ca580`) Stages C–F engine commits, and clearing remaining `views.py` error-leak / template inline-script gaps.
+2. **Stage G / Unsteady parity:** Ready to begin systematic unsteady parity gates against HEC-RAS 7.0.2 on `night/ladder`.
 
 ## Next (Priority Order)
 
