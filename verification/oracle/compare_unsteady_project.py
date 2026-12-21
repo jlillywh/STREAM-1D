@@ -56,6 +56,17 @@ def read_junctions(path):
     return out
 
 
+def read_initial_flows(path):
+    out = {}
+    for line in steady.Lines(path).lines:
+        key, _, rest = line.partition("=")
+        if key == "Initial Flow Loc":
+            args = [v.strip() for v in rest.split(",")]
+            if len(args) >= 4:
+                out[(args[0], args[1], args[2])] = float(args[3])
+    return out
+
+
 def read_boundaries(path):
     g, out = steady.Lines(path), []
     for i, line in enumerate(g.lines):
@@ -87,7 +98,9 @@ class Project:
         geometry = sibling(plan, plan_value(self.lines, "Geom File"))
         self.reaches = steady.read_geometry(geometry)
         self.junctions = read_junctions(geometry)
-        self.boundaries = read_boundaries(sibling(plan, plan_value(self.lines, "Flow File")))
+        flow_file = sibling(plan, plan_value(self.lines, "Flow File"))
+        self.boundaries = read_boundaries(flow_file)
+        self.initial_flows = read_initial_flows(flow_file)
         self.name = plan_value(self.lines, "Short Identifier").upper()
         a, b, c, d = [v.strip() for v in plan_value(self.lines, "Simulation Date").split(",")]
 
@@ -157,6 +170,14 @@ class Project:
         while len(self.upstream) <= number:
             self.upstream.append(None)
         self.upstream[number] = self.series(flow or stage, 0 if flow else 1)
+        if not flow and stage:
+            init_q = next(
+                (q for (rv, rc, rm), q in self.initial_flows.items()
+                 if (rv, rc) == parts[0] and same(rm, sections[0]["rm"])),
+                None,
+            )
+            if init_q is not None:
+                p["flow_rate"] = init_q
         for b in self.boundaries:
             key = tuple(b["at"][:2])
             if key in parts and b.get("kind", "").endswith("Lateral Inflow Hydrograph"):
@@ -219,6 +240,36 @@ class Project:
         return out
 
 
+    def hecras_hdf(self, path):
+        """Read unsteady Water Surface and Flow arrays from a HEC-RAS 7.x `.pXX.hdf` file."""
+        import h5py
+        base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Cross Sections"
+        with h5py.File(path, "r") as f:
+            attrs = f[f"{base}/Cross Section Attributes"][:]
+            ws_all = np.array(f[f"{base}/Water Surface"][:], dtype=float)
+            q_all = np.array(f[f"{base}/Flow"][:], dtype=float)
+        index = {}
+        for col, row in enumerate(attrs):
+            rv = row["River"].decode("latin1").strip().upper()
+            rc = row["Reach"].decode("latin1").strip().upper()
+            rm = row["Station"].decode("latin1").strip()
+            index[(rv, rc, rm)] = col
+        levels, flows = [], []
+        for keys in self.order:
+            w_tab = np.full((ws_all.shape[0], len(keys)), np.nan)
+            q_tab = np.full((q_all.shape[0], len(keys)), np.nan)
+            for k, ((river, reach), rm) in enumerate(keys):
+                rv_u, rc_u = river.strip().upper(), reach.strip().upper()
+                col = next((c for (r, c_rc, s), c in index.items()
+                            if r == rv_u and c_rc == rc_u and same(s, rm)), None)
+                if col is not None:
+                    w_tab[:, k] = ws_all[:, col]
+                    q_tab[:, k] = q_all[:, col]
+            levels.append(w_tab)
+            flows.append(q_tab)
+        return levels, flows
+
+
 def solve(payload):
     import stream1d
 
@@ -232,6 +283,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--dss")
+    parser.add_argument("--hdf")
     parser.add_argument("--increment", type=float)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--dt", type=float)
@@ -248,12 +300,17 @@ def main():
         p["time_step"] = a.dt
     p["mixed_flow"] = a.mixed
     result = solve(p)
-    dss = a.dss or sibling(a.plan, "dss")
+    hdf_default = a.plan + ".hdf"
+    use_hdf = a.hdf or (hdf_default if (not a.dss and os.path.isfile(hdf_default)) else None)
     print(f"{os.path.basename(a.plan)}: {sum(map(len, project.order))} sections, {result['seconds']:.1f} s, "
           f"completed {result['completed']}, volume error {result['volume_error_percent']:.4f} %")
     for w in result["warnings"][:6]:
         print("  !", w[:150])
-    levels, flows = project.hecras(dss, "STAGE"), project.hecras(dss, "FLOW")
+    if use_hdf:
+        levels, flows = project.hecras_hdf(use_hdf)
+    else:
+        dss = a.dss or sibling(a.plan, "dss")
+        levels, flows = project.hecras(dss, "STAGE"), project.hecras(dss, "FLOW")
     for reach, keys, z, q in zip(result["reaches"], project.order, levels, flows):
         n = min(len(reach["wsel"]), len(z))
         dz = (np.array(reach["wsel"])[:n] - z[:n])[a.skip:]

@@ -58,3 +58,12 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [ ] F01 | Bridge examples | Every profile of the bridge sweep over 0.01 ft (Beaver Creek, Bogue Chitto, Napa, Pine Creek).
 - [ ] F02 | Critical Creek and the mixed flow examples | Every profile over 0.01 ft.
 - [ ] F03 | Wailupe | Every profile over 0.01 ft, largest first.
+
+## G. Unsteady flow (HEC-RAS 7.0.2, every section & output time <= 0.01 ft, volume error <= 0.01%)
+- [x] G01 | Open-channel flood wave | Prismatic mild trapezoid; theta=1.0 and 0.6, average friction slope & average conveyance, upstream flow & stage hydrographs.
+- [ ] G02 | Compound channel and unequal reach lengths | Compound overbanks, unequal L/Ch/R reach lengths, and ineffective storage areas.
+- [ ] G03 | Downstream boundaries and flow reversal | Rating curve, tidal stage hydrograph (flow reversal), and free-fall critical depth.
+- [ ] G04 | Lateral inflows and unsteady junctions | Point and uniform lateral inflow hydrographs, and two-stream unsteady junction with offset peaks.
+- [ ] G05 | Unsteady structures (bridge and culvert) | Flood wave through a bridge (low flow -> pressure -> weir) and a culvert (outlet -> inlet -> overtopping).
+- [ ] G06 | Unsteady inline and lateral structures with storage area | Inline weir/gates and lateral weir filling and draining a storage area.
+- [ ] G07 | Mixed-flow unsteady (LPI / Froude reduction) | Mild-steep-mild reach with moving hydraulic jump under Froude reduction.
