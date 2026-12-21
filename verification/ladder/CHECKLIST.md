@@ -33,7 +33,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B08 | Class B and C flow | Narrow opening that goes through critical depth; steep channel.
 - [x] B09 | Pressure flow | Sluice and full orifice; started from the energy level and from the water surface.
 - [x] B10 | Pressure and weir flow | Level and sagging road, low and high submergence.
-- [ ] B11 | High flow by the energy method | Deck under water.
+- [x] B11 | High flow by the energy method | Deck under water.
 - [ ] B12 | WSPRO | The abutment types, with and without piers.
 - [ ] B13 | Skewed bridge | Deck and pier skew.
 

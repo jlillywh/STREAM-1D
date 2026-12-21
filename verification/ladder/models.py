@@ -5585,6 +5585,83 @@ def build_b10(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b11(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B11: High flow by the energy method (deck under water)."""
+    pier1 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),)
+    piers2 = (
+        PierSpec(up_sta=152.0, dn_sta=152.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),
+        PierSpec(up_sta=172.0, dn_sta=172.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),
+    )
+    abut = (
+        AbutmentSpec(stations=(100.0, 130.0), elevs=(21.5, 15.0)),
+        AbutmentSpec(stations=(204.0, 234.0), elevs=(15.0, 21.5)),
+    )
+    sag_deck = (
+        (0.0, 40.0, 80.0, 120.0, 140.0, 140.0, 184.0, 184.0, 230.0, 290.0, 350.0, 384.0),
+        (11.5, 9.6, 8.2, 9.4, 10.5, 10.5, 10.5, 10.5, 9.5, 8.8, 10.0, 12.0),
+        (-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0),
+    )
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B11_level_deck_energy",
+            "B11 High Flow Energy Only - Submerged Level Deck",
+            "B11_LvEn",
+            stem="B11",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.0,
+            flows=[500.0, 1500.0, 3500.0, 8000.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=True,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B11_pier_and_abutments_energy",
+            "B11 High Flow Energy Only - Two Piers and Sloping Abutments Under Water",
+            "B11_PrAb",
+            stem="B11",
+            open_left=100.0,
+            open_right=234.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.5,
+            piers=piers2,
+            abutments=abut,
+            flows=[500.0, 1500.0, 3500.0, 7500.0, 14000.0],
+            use_energy=True,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            high_flow_energy=True,
+            s0=0.0006,
+            dn_slope=0.0006,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B11_sagging_deck_energy",
+            "B11 High Flow Energy Only - Deeply Submerged Sagging Deck With Pier",
+            "B11_SgEn",
+            stem="B11",
+            open_left=140.0,
+            open_right=184.0,
+            low_chord_offset=7.5,
+            high_chord_offset=10.5,
+            custom_deck=sag_deck,
+            piers=pier1,
+            flows=[500.0, 1500.0, 3500.0, 7500.0, 14000.0],
+            use_energy=True,
+            low_select=1,
+            high_flow_energy=True,
+            s0=0.0006,
+            dn_slope=0.00015,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5612,6 +5689,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B08": build_b08,
     "B09": build_b09,
     "B10": build_b10,
+    "B11": build_b11,
 }
 
 

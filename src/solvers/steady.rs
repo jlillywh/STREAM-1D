@@ -3367,6 +3367,11 @@ fn four_section_bridge<'a>(
         wspro,
         wspro_exit: None,
         wspro_approach: None,
+        std_step_tol: inputs
+            .std_step_tol
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .map(|v| v * scale)
+            .unwrap_or(HEC_STD_STEP_TOL),
         critical_levels: Default::default(),
     }
 }

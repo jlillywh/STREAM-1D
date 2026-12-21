@@ -5056,3 +5056,113 @@ fn ladder_b10_pressure_and_weir() {
         }
     }
 }
+
+
+/// Step B11: High flow by the energy method (deck under water) across level deck,
+/// two piers with sloping abutments, and deeply submerged sagging deck with pier.
+#[test]
+fn ladder_b11_high_flow_energy() {
+    let sag_x = [0.0, 40.0, 80.0, 120.0, 140.0, 140.0, 184.0, 184.0, 230.0, 290.0, 350.0, 384.0];
+    let sag_hi_off = [11.5, 9.6, 8.2, 9.4, 10.5, 10.5, 10.5, 10.5, 9.5, 8.8, 10.0, 12.0];
+    let sag_lo_off = [-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0];
+    let z_br = 10.936_f64;
+
+    let cases: &[(&str, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B11_level_deck_energy",
+            &[
+                (500.0, [16.7584, 16.5187, 16.2790, 16.1587, 16.1089, 15.9588, 15.7667, 15.5746, 15.3885, 15.1963]),
+                (1500.0, [19.5445, 19.3776, 19.2203, 18.7083, 18.4698, 18.4006, 18.2095, 18.0166, 17.8305, 17.6389]),
+                (3500.0, [23.7593, 23.6869, 23.6181, 23.5861, 20.8834, 20.7342, 20.5440, 20.3501, 20.1640, 19.9728]),
+                (8000.0, [25.6514, 25.4576, 25.2630, 25.1696, 24.4757, 24.3267, 24.1370, 23.9425, 23.7563, 23.5653]),
+                (14000.0, [28.9538, 28.7287, 28.4995, 28.3888, 28.1095, 27.9605, 27.7709, 27.5759, 27.3896, 27.1986]),
+            ],
+        ),
+        (
+            "lad_B11_pier_and_abutments_energy",
+            &[
+                (500.0, [16.8500, 16.6308, 16.4159, 16.3102, 16.1089, 15.9588, 15.7667, 15.5746, 15.3885, 15.1963]),
+                (1500.0, [19.6005, 19.4422, 19.2940, 19.0736, 18.5273, 18.4006, 18.2095, 18.0166, 17.8305, 17.6389]),
+                (3500.0, [24.5554, 24.5032, 24.4538, 24.4307, 20.7650, 20.7342, 20.5440, 20.3501, 20.1640, 19.9728]),
+                (7500.0, [25.7516, 25.5889, 25.4274, 25.3503, 24.1286, 23.9795, 23.7897, 23.5952, 23.4090, 23.2179]),
+                (14000.0, [29.0505, 28.8313, 28.6085, 28.5010, 28.1095, 27.9605, 27.7709, 27.5759, 27.3896, 27.1986]),
+            ],
+        ),
+        (
+            "lad_B11_sagging_deck_energy",
+            &[
+                (500.0, [17.4301, 17.3054, 17.1940, 17.1238, 17.0659, 17.0072, 16.9373, 16.8750, 16.8223, 16.7747]),
+                (1500.0, [20.5489, 20.4756, 20.4095, 20.3793, 19.7378, 19.6841, 19.6220, 19.5644, 19.5139, 19.4666]),
+                (3500.0, [23.5534, 23.4741, 23.3987, 23.3636, 23.1148, 23.0683, 23.0127, 22.9589, 22.9103, 22.8632]),
+                (7500.0, [28.2242, 28.1497, 28.0769, 28.0425, 27.9824, 27.9399, 27.8879, 27.8364, 27.7890, 27.7421]),
+                (14000.0, [34.2474, 34.1784, 34.1100, 34.0774, 34.0373, 33.9968, 33.9468, 33.8966, 33.8499, 33.8031]),
+            ],
+        ),
+    ];
+
+    for &(name, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inputs = match name {
+                "lad_B11_pier_and_abutments_energy" => {
+                    let mut inp = stage_b_a05_bridge_inputs_ex(
+                        q, 100.0, 234.0, 5, 0.0006, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 7.5, 10.5, 0,
+                    );
+                    inp.bridge_pier_drag_coeffs = Some(vec![2.0]);
+                    inp.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0], vec![4.0, 4.0]]]);
+                    inp.bridge_abutment_left_top_profile_stations = Some(vec![vec![100.0, 130.0]]);
+                    inp.bridge_abutment_left_top_profile_elevations = Some(vec![vec![21.5, 15.0]]);
+                    inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![204.0, 234.0]]);
+                    inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![15.0, 21.5]]);
+                    inp
+                }
+                "lad_B11_sagging_deck_energy" => {
+                    let mut inp = stage_b_a05_bridge_inputs_ex(
+                        q, 140.0, 184.0, 3, 0.0006, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 7.5, 10.5, 0,
+                    );
+                    inp.downstream_bc_slope = Some(0.00015);
+                    let d_x = sag_x.to_vec();
+                    let d_hi: Vec<f64> = sag_hi_off.iter().map(|d| ((z_br + d) * 10000.0).round() / 10000.0).collect();
+                    let d_lo: Vec<f64> = sag_lo_off.iter().map(|d| ((z_br + d) * 10000.0).round() / 10000.0).collect();
+                    let trig = ((z_br + 8.2 - 0.5) * 10000.0).round() / 10000.0;
+                    for k in [3, 4] {
+                        if let Some(ref mut ineff) = inp.cross_sections[k].ineffective_flow_areas {
+                            for b in &mut ineff.left_blocks {
+                                b.elevation = trig;
+                            }
+                            for b in &mut ineff.right_blocks {
+                                b.elevation = trig;
+                            }
+                        }
+                    }
+                    inp.bridge_deck_stations = Some(vec![d_x.clone()]);
+                    inp.bridge_deck_high_elevations = Some(vec![d_hi.clone()]);
+                    inp.bridge_deck_low_elevations = Some(vec![d_lo.clone()]);
+                    inp.bridge_deck_stations_downstream = Some(vec![d_x]);
+                    inp.bridge_deck_high_elevations_downstream = Some(vec![d_hi]);
+                    inp.bridge_deck_low_elevations_downstream = Some(vec![d_lo]);
+                    inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+                    inp
+                }
+                _ => stage_b_a05_bridge_inputs_ex(
+                    q, 140.0, 184.0, 3, 0.0006, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 7.5, 10.0, 0,
+                ),
+            };
+            inputs.bridge_high_flow_methods = Some(vec![1]);
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}

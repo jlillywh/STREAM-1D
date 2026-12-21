@@ -260,6 +260,9 @@ pub struct FourSectionBridge<'a> {
     pub wspro_exit: Option<(WsproNeighbor<'a>, f64)>,
     /// Optional upstream approach section (HEC-RAS section 4) for WSPRO.
     pub wspro_approach: Option<WsproNeighbor<'a>>,
+    /// Standard-step water-surface convergence tolerance (m), used to mirror HEC-RAS
+    /// STDSTPBR's f32 residual tiebreak across ineffective-area branches.
+    pub std_step_tol: f64,
     /// Critical levels found so far, as (section, flow, level). Start empty.
     pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, f64, f64)>>,
 }
@@ -667,7 +670,7 @@ impl FourSectionBridge<'_> {
                 non_permanent_ineff_triggers(self.face(to).0.xs.ineffective_flow_areas.as_ref());
             if !triggers.is_empty() {
                 let mut bounds = vec![critical];
-                bounds.extend(triggers.into_iter().filter(|&z| z > critical + 1e-4 && z < end));
+                bounds.extend(triggers.iter().copied().filter(|&z| z > critical + 1e-4 && z < end));
                 bounds.push(end);
                 let mut roots: Vec<f64> = Vec::new();
                 for w in bounds.windows(2) {
@@ -691,7 +694,23 @@ impl FourSectionBridge<'_> {
                     let eg_low = self.energy_grade(to, r_low, q2);
                     let eg_high = self.energy_grade(to, r_high, q2);
                     let roadway_crest = self.min_weir_elevation();
-                    if eg_high <= eg_low + 1e-6 || eg_low >= roadway_crest - 1e-4 {
+                    let trig = triggers
+                        .iter()
+                        .copied()
+                        .find(|&z| r_low < z && z < r_high)
+                        .unwrap_or(roadway_crest);
+                    // Mirror HEC-RAS STDSTPBR's f32 residual tiebreak (see steady.rs TOP_ERR_TIE_M):
+                    // when Std Step Tol is tight (<= ~0.00016 ft), both branches converge to 0.0000
+                    // in f32 and `|err_top| <= |err_best|` selects the upper branch.
+                    let top_err_ties = self.std_step_tol <= 5e-5;
+                    let over_trig_in_high_flow = matches!(from, Section::Bu)
+                        && w1 >= self.low_chord_max(Section::Bu) - 1e-4
+                        && eg_low >= trig - 1e-4;
+                    if eg_high <= eg_low + 1e-6
+                        || eg_low >= roadway_crest - 1e-4
+                        || top_err_ties
+                        || over_trig_in_high_flow
+                    {
                         return r_high;
                     }
                     return r_low;
@@ -699,6 +718,33 @@ impl FourSectionBridge<'_> {
             }
         }
         if subcritical {
+            // For submerged bridge faces (`Bd`/`Bu`), if `find_critical` jumped above the deck
+            // high chord to the over-roadway minimum while an exact subcritical root exists in
+            // the pressurized under-deck band `[low_chord, high_chord]`, adopt that under-deck
+            // root first (matching HEC-RAS B_STDSTP starting from the subcritical tailwater).
+            if matches!(to, Section::Bd | Section::Bu) {
+                let low_chord = self.low_chord_max(to);
+                let high_chord = self.min_weir_elevation();
+                if w1 < high_chord && critical > high_chord && high_chord > low_chord + 2e-4 {
+                    let lo = low_chord + 1e-4;
+                    let hi = high_chord - 1e-4;
+                    let closed_band = match (self.props(to, lo), self.props(to, hi)) {
+                        (Some(p_lo), Some(p_hi)) if p_lo.area > 1e-6 => {
+                            (p_hi.area - p_lo.area).abs() <= 1e-3 * p_lo.area
+                        }
+                        _ => false,
+                    };
+                    if closed_band {
+                        if let (Some(r_lo), Some(r_hi)) = (residual(lo), residual(hi)) {
+                            if r_lo <= 0.0 && r_hi >= 0.0 {
+                                if let Some(root) = self.root_from(lo, hi, &residual) {
+                                    return root;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             match residual(critical) {
                 // More energy is needed than there is: the flow passes through critical depth.
                 Some(r) if r >= 0.0 => critical,
@@ -2573,13 +2619,14 @@ fn ground_between(xs: &CrossSection, x: f64, inset: f64) -> f64 {
 }
 
 /// Length of vertical face between two wet spans that meet at the same station.
-fn exposed_wall(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> f64 {
+fn exposed_wall_sides(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> (f64, f64) {
     match (a, b) {
-        (None, None) => 0.0,
-        (Some(s), None) | (None, Some(s)) => s.1 - s.0,
+        (None, None) => (0.0, 0.0),
+        (Some(s), None) => (s.1 - s.0, 0.0),
+        (None, Some(s)) => (0.0, s.1 - s.0),
         (Some(a), Some(b)) => {
             let shared = (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
-            (a.1 - a.0) + (b.1 - b.0) - 2.0 * shared
+            (((a.1 - a.0) - shared).max(0.0), ((b.1 - b.0) - shared).max(0.0))
         }
     }
 }
@@ -2833,6 +2880,22 @@ fn integrate(
                 spans = [None; 2];
             }
 
+            let lefts = spans.map(|span| span.map(|(b, t)| (at(b, c[0]), at(t, c[0]))));
+            let walls = [
+                exposed_wall_sides(previous[0], lefts[0]),
+                exposed_wall_sides(previous[1], lefts[1]),
+            ];
+            // Vertical faces wetted by the previous piece belong to the previous part (e.g. a
+            // right abutment wall closing an under-deck opening before entering the right overbank).
+            for &(wall_prev, _) in &walls {
+                if wall_prev > 1e-9 {
+                    if let Some(part) = parts.last_mut() {
+                        part.flow.perimeter += wall_prev;
+                        part.flow.pn15 += wall_prev * previous_n15;
+                    }
+                }
+            }
+
             // The channel is one part unless its roughness divides it. An overbank has a new part after every dry
             // gap, every active pier, and every change of roughness.
             if spans.iter().any(|s| s.is_some()) {
@@ -2843,21 +2906,20 @@ fn integrate(
                     && parts.last().is_some_and(|p| {
                         p.zone == zone
                             && (previous_n15 == n15 || (zone == 1 && !channel_divides))
-                            && (zone == 1 || previous[0].or(previous[1]).is_some())
+                            && (zone == 1
+                                || (previous[0].or(previous[1]).is_some()
+                                    && previous[0].is_some() == spans[0].is_some()))
                     });
                 if !continues {
                     parts.push(Part { zone, start: left_edge, end: x_mid, flow: Zone::default() });
                 }
             }
             for (k, span) in spans.iter().enumerate() {
-                let left = span.map(|(b, t)| (at(b, c[0]), at(t, c[0])));
-                // Vertical faces between neighbouring pieces, such as an abutment.
-                let wall = exposed_wall(previous[k], left);
-                if wall > 1e-9 {
-                    let n = if left.is_some() { n15 } else { previous_n15 };
+                let wall_curr = walls[k].1;
+                if wall_curr > 1e-9 {
                     if let Some(part) = parts.last_mut() {
-                        part.flow.perimeter += wall;
-                        part.flow.pn15 += wall * n;
+                        part.flow.perimeter += wall_curr;
+                        part.flow.pn15 += wall_curr * n15;
                     }
                 }
                 previous[k] = span.map(|(b, t)| (at(b, c[1]), at(t, c[1])));
@@ -3073,6 +3135,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         }
     }
@@ -3232,6 +3295,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3303,6 +3367,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3451,6 +3516,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3527,6 +3593,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3717,6 +3784,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3827,6 +3895,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -3893,6 +3962,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
         };
 
@@ -4096,6 +4166,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
 
@@ -4150,6 +4221,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
         let p_with = build_adv(true, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
@@ -4226,6 +4298,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
 
@@ -4363,6 +4436,7 @@ mod tests {
                 lengths: [25.0, 25.0, 25.0],
                 critical: yc_wide,
             }),
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
 
@@ -4496,6 +4570,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
         let yc = br.critical(Section::Bd, 350.0);
@@ -4569,6 +4644,7 @@ mod tests {
             wspro: WsproParams::default(),
             wspro_exit: None,
             wspro_approach: None,
+            std_step_tol: 0.003048,
             critical_levels: Default::default(),
         };
         let q = 140.0;
