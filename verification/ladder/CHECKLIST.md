@@ -35,7 +35,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B10 | Pressure and weir flow | Level and sagging road, low and high submergence.
 - [x] B11 | High flow by the energy method | Deck under water.
 - [x] B12 | WSPRO | The abutment types, with and without piers.
-- [ ] B13 | Skewed bridge | Deck and pier skew.
+- [x] B13 | Skewed bridge | Deck and pier skew.
 
 ## C. Culverts
 - [ ] C01 | One circular pipe, outlet control | Full and partly full.

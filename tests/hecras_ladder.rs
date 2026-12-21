@@ -5310,3 +5310,162 @@ fn ladder_b12_wspro() {
         }
     }
 }
+
+
+/// Step B13: Skewed bridge (deck skew, pier skew, and combined deck + pier skew across low-flow
+/// Energy, Momentum, Yarnell, Highest Energy, and high-flow Pressure + Weir overtopping).
+/// Passes raw, un-projected deck and pier coordinates together with `bridge_skew_angles` and
+/// `bridge_pier_skew_angles` so the four-section solver performs the HEC-RAS Ch. 5 cosine/sine
+/// projections directly. Every section of all 20 profiles (200 sections) matches HEC-RAS 7.0.2
+/// within 0.01 ft.
+#[test]
+fn ladder_b13_skewed_bridge() {
+    let cases: &[(&str, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B13_deck_skew_20_energy",
+            &[
+                (300.0, [15.5126, 15.2727, 15.0329, 14.9130, 14.8639, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (1000.0, [18.4392, 18.2267, 18.0202, 17.7342, 17.6589, 17.5376, 17.3459, 17.1536, 16.9675, 16.7756]),
+                (2500.0, [21.2291, 21.0920, 20.9619, 19.7923, 19.5493, 19.6858, 19.4952, 19.3015, 19.1152, 18.9237]),
+                (5000.0, [25.0861, 24.9974, 24.9118, 22.1115, 21.2088, 22.0765, 21.8864, 21.6920, 21.5057, 21.3144]),
+                (8000.0, [29.6790, 29.6209, 29.5640, 25.5796, 22.3411, 24.3267, 24.1370, 23.9425, 23.7563, 23.5653]),
+            ],
+        ),
+        (
+            "lad_B13_deck_skew_30_highflow",
+            &[
+                (1500.0, [19.5881, 19.4280, 19.2778, 18.7662, 18.4668, 18.4006, 18.2095, 18.0166, 17.8305, 17.6389]),
+                (3000.0, [22.0623, 21.9405, 21.8246, 21.7703, 20.3797, 20.2304, 20.0400, 19.8462, 19.6600, 19.4687]),
+                (5500.0, [23.9952, 23.8259, 23.6585, 23.5787, 22.6335, 22.4844, 22.2943, 22.0999, 21.9135, 21.7223]),
+                (9000.0, [25.9985, 25.7782, 25.5549, 25.4469, 25.1442, 24.9953, 24.8057, 24.6112, 24.4250, 24.2342]),
+                (14000.0, [29.0998, 28.8836, 28.6640, 28.5580, 28.1095, 27.9605, 27.7709, 27.5759, 27.3896, 27.1986]),
+            ],
+        ),
+        (
+            "lad_B13_pier_skew_15_momentum",
+            &[
+                (300.0, [15.5718, 15.3464, 15.1244, 15.0148, 14.8639, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (1000.0, [18.5664, 18.3834, 18.2116, 17.9532, 17.6658, 17.5376, 17.3459, 17.1536, 16.9675, 16.7756]),
+                (2500.0, [21.7178, 21.6169, 21.5224, 20.6398, 19.5798, 19.6858, 19.4952, 19.3015, 19.1152, 18.9237]),
+                (5000.0, [26.1751, 26.1146, 26.0565, 24.3404, 21.3256, 22.0765, 21.8864, 21.6920, 21.5057, 21.3144]),
+                (8000.0, [31.1188, 31.0772, 31.0365, 28.6362, 22.4261, 24.3267, 24.1370, 23.9425, 23.7563, 23.5653]),
+            ],
+        ),
+        (
+            "lad_B13_combined_skew",
+            &[
+                (300.0, [15.6737, 15.4705, 15.2746, 15.1794, 14.8639, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (1000.0, [18.7357, 18.5852, 18.4480, 18.2195, 17.6685, 17.5376, 17.3459, 17.1536, 16.9675, 16.7756]),
+                (2500.0, [21.8218, 21.7269, 21.6381, 20.8899, 19.6116, 19.6858, 19.4952, 19.3015, 19.1152, 18.9237]),
+                (5000.0, [26.6164, 26.5640, 26.5136, 25.2340, 21.4670, 22.0765, 21.8864, 21.6920, 21.5057, 21.3144]),
+                (8500.0, [32.1763, 32.1387, 32.1019, 30.2145, 23.0202, 24.6651, 24.4754, 24.2809, 24.0947, 23.9038]),
+            ],
+        ),
+    ];
+
+    let z_br = 10.936_f64;
+    let cos20 = 20.0_f64.to_radians().cos();
+    let cos30 = 30.0_f64.to_radians().cos();
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let set_ineff_edges = |inp: &mut SteadyInputs, ol: f64, or_: f64, trig: Option<f64>| {
+        for k in [3, 4] {
+            if let Some(ref mut ineff) = inp.cross_sections[k].ineffective_flow_areas {
+                for b in &mut ineff.left_blocks {
+                    if b.start.is_none() {
+                        b.station = ol;
+                    } else {
+                        b.start = Some(or_);
+                    }
+                    if let Some(t) = trig {
+                        b.elevation = t;
+                    }
+                }
+                for b in &mut ineff.right_blocks {
+                    b.station = or_;
+                    if let Some(t) = trig {
+                        b.elevation = t;
+                    }
+                }
+            }
+        }
+    };
+
+    for &(name, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let inputs = match name {
+                "lad_B13_deck_skew_20_energy" => {
+                    // Raw un-projected opening [140, 184] + 20 deg deck skew
+                    let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 3);
+                    set_ineff_edges(&mut inp, 162.0 - 22.0 * cos20, 162.0 + 22.0 * cos20, None);
+                    inp.bridge_skew_angles = Some(vec![20.0]);
+                    inp
+                }
+                "lad_B13_deck_skew_30_highflow" => {
+                    // Raw un-projected sagging road [137, 187] + 30 deg deck skew
+                    let mut inp = stage_b_a05_bridge_inputs_ex(
+                        q, 137.0, 187.0, 3, 0.0006, 10.0, 1.0, 0.032, 80.0, 20.0, 40.0, 7.5, 10.5, 0,
+                    );
+                    let raw_x = vec![0.0, 20.0, 60.0, 100.0, 137.0, 137.0, 187.0, 187.0, 230.0, 290.0, 364.0, 384.0];
+                    let raw_hi: Vec<f64> = [25.0, 12.0, 9.0, 9.8, 10.5, 10.5, 10.5, 10.5, 9.6, 8.8, 12.0, 25.0]
+                        .iter()
+                        .map(|d| r4(z_br + d))
+                        .collect();
+                    let raw_lo: Vec<f64> = [-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0]
+                        .iter()
+                        .map(|d| r4(z_br + d))
+                        .collect();
+                    let trig = r4(z_br + 8.8 - 0.5);
+                    set_ineff_edges(&mut inp, 162.0 - 25.0 * cos30, 162.0 + 25.0 * cos30, Some(trig));
+                    inp.bridge_deck_stations = Some(vec![raw_x.clone()]);
+                    inp.bridge_deck_high_elevations = Some(vec![raw_hi.clone()]);
+                    inp.bridge_deck_low_elevations = Some(vec![raw_lo.clone()]);
+                    inp.bridge_deck_stations_downstream = Some(vec![raw_x]);
+                    inp.bridge_deck_high_elevations_downstream = Some(vec![raw_hi]);
+                    inp.bridge_deck_low_elevations_downstream = Some(vec![raw_lo]);
+                    inp.bridge_pressure_flow_coeffs_inlet = Some(vec![0.0]);
+                    inp.bridge_skew_angles = Some(vec![30.0]);
+                    inp
+                }
+                "lad_B13_pier_skew_15_momentum" => {
+                    // Raw 3.0 ft pier through 20 ft deck + 15 deg pier skew
+                    let mut inp = stage_b_a05_bridge_inputs_ex(
+                        q, 140.0, 184.0, 5, 0.0006, 10.0, 1.0, 0.032, 80.0, 30.0, 20.0, 30.0, 33.0, 0,
+                    );
+                    inp.bridge_pier_drag_coeffs = Some(vec![2.0]);
+                    inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![3.0, 3.0]]]);
+                    inp.bridge_pier_skew_angles = Some(vec![vec![15.0]]);
+                    inp
+                }
+                _ => {
+                    // Raw opening [134, 190] + two 2.5 ft piers at [152, 172] through 24 ft deck
+                    // with combined 20 deg deck skew and 10 deg pier skew
+                    let mut inp = stage_b_a05_bridge_inputs_ex(
+                        q, 134.0, 190.0, 7, 0.0006, 10.0, 1.0, 0.032, 80.0, 28.0, 24.0, 30.0, 33.0, 0,
+                    );
+                    set_ineff_edges(&mut inp, 162.0 - 28.0 * cos20, 162.0 + 28.0 * cos20, None);
+                    inp.bridge_pier_drag_coeffs = Some(vec![2.0]);
+                    inp.bridge_pier_shapes = Some(vec![2]); // Yarnell K = 1.25
+                    inp.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![2.5, 2.5], vec![2.5, 2.5]]]);
+                    inp.bridge_skew_angles = Some(vec![20.0]);
+                    inp.bridge_pier_skew_angles = Some(vec![vec![10.0, 10.0]]);
+                    inp
+                }
+            };
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}

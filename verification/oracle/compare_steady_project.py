@@ -429,9 +429,11 @@ def bridge_fields(bridges, station):
         ):
             if any(w.get(key) is not None for w in ws):
                 out[field] = [w.get(key) for w in ws]
+    # Note: HEC-RAS `.g01` files store deck, abutment, and pier coordinates already projected
+    # perpendicular to flow by the Geometry Editor (`Skew Bridge/Culvert`), and `RasSteady` ignores
+    # `.g01` Skew metadata at solve time; do not pass `.g01` skew to avoid double-projecting.
     for name, key in (("upstream_distances", "distance"), ("lengths", "width"), ("weir_coeffs", "weir"),
-                      ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir"),
-                      ("skew_angles", "skew")):
+                      ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir")):
         out["bridge_" + name] = [x[key] for x in b]
     for side, tail in (("up", ""), ("down", "_downstream")):
         for k, name in enumerate(("stations", "high_elevations", "low_elevations")):

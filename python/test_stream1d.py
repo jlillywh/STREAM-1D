@@ -596,7 +596,9 @@ def test_four_section_wspro_and_warnings():
     r_hi = st.solve_steady(st.SteadyInputs(**{**base, "bridge_low_flow_methods": [11]}))
     assert r_hi["wsel"] == pytest.approx(r_wspro["wsel"], abs=1e-6)
 
-    # Inactive four-section inputs emit warnings naming station 35.00.
+    # Deck skew is active in four-section bridges (constricts opening and raises upstream WSEL
+    # without emitting an inactive warning); ogee weir shape still emits an inactive warning.
     r_warn = st.solve_steady(st.SteadyInputs(**{**base, "bridge_skew_angles": [15.0], "bridge_weir_shapes": [1]}))
-    assert any("35.00" in w and "skew" in w for w in r_warn["warnings"])
+    assert not any("skew" in w for w in r_warn["warnings"])
     assert any("35.00" in w and "ogee" in w for w in r_warn["warnings"])
+    assert r_warn["wsel"][1] > r_wspro["wsel"][1] + 0.01

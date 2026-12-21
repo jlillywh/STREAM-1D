@@ -2791,8 +2791,11 @@ fn integrate(
     let mut out = Props { alpha: 1.0, beta: 1.0, ..Props::default() };
     let mut bed_sum = 0.0;
     let mut bed_width = 0.0;
-    // Wet spans (bottom, top) under and over the deck at the right end of the last piece.
+    // Wet spans (bottom, top) under and over the deck at the right end of the last piece:
+    // `previous` tracks active conveyance water; `previous_wet` tracks geometric water before
+    // ineffective-area masking so water-to-water ineffective boundaries never add solid walls.
     let mut previous = [None::<(f64, f64)>; 2];
+    let mut previous_wet = [None::<(f64, f64)>; 2];
     let mut previous_n15 = 0.0f64;
 
     // Also break where abutments/obstructions meet the ground, and where piers meet abutments/ground.
@@ -2922,19 +2925,22 @@ fn integrate(
             } else if !opening_only && wsel > at(ground, tm) {
                 spans[0] = Some((ground, surface));
             }
+            let raw_lefts = spans.map(|span| span.map(|(b, t)| (at(b, c[0]), at(t, c[0]))));
+            let raw_rights = spans.map(|span| span.map(|(b, t)| (at(b, c[1]), at(t, c[1]))));
             if ineff {
                 spans = [None; 2];
             }
 
-            let lefts = spans.map(|span| span.map(|(b, t)| (at(b, c[0]), at(t, c[0]))));
             let walls = [
-                exposed_wall_sides(previous[0], lefts[0]),
-                exposed_wall_sides(previous[1], lefts[1]),
+                exposed_wall_sides(previous_wet[0], raw_lefts[0]),
+                exposed_wall_sides(previous_wet[1], raw_lefts[1]),
             ];
             // Vertical faces wetted by the previous piece belong to the previous part (e.g. a
             // right abutment wall closing an under-deck opening before entering the right overbank).
-            for &(wall_prev, _) in &walls {
-                if wall_prev > 1e-9 {
+            // Only solid boundaries (deck/abutment/pier/obstruction) add wetted walls — never
+            // water-to-water ineffective flow boundaries.
+            for (k, &(wall_prev, _)) in walls.iter().enumerate() {
+                if wall_prev > 1e-9 && previous[k].is_some() {
                     if let Some(part) = parts.last_mut() {
                         part.flow.perimeter += wall_prev;
                         part.flow.pn15 += wall_prev * previous_n15;
@@ -2962,13 +2968,14 @@ fn integrate(
             }
             for (k, span) in spans.iter().enumerate() {
                 let wall_curr = walls[k].1;
-                if wall_curr > 1e-9 {
+                if wall_curr > 1e-9 && span.is_some() {
                     if let Some(part) = parts.last_mut() {
                         part.flow.perimeter += wall_curr;
                         part.flow.pn15 += wall_curr * n15;
                     }
                 }
                 previous[k] = span.map(|(b, t)| (at(b, c[1]), at(t, c[1])));
+                previous_wet[k] = raw_rights[k];
                 let Some((bottom, top)) = span else { continue };
                 let heights = [c[0], tm, c[1]].map(|t| {
                     let (b, t) = (at(*bottom, t), at(*top, t));

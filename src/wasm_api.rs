@@ -293,6 +293,7 @@ pub fn build_api_metadata() -> WasmApiMetadata {
                 "bridge_ineffective_right_stations_downstream".to_string(),
                 "bridge_ineffective_right_elevations_downstream".to_string(),
                 "bridge_skew_angles".to_string(),
+                "bridge_pier_skew_angles".to_string(),
                 "bridge_pier_stations".to_string(),
                 "bridge_pier_top_widths".to_string(),
                 "bridge_pier_bottom_widths".to_string(),

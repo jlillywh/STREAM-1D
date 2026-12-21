@@ -307,6 +307,8 @@ export interface BridgeArrays {
   bridge_ineffective_right_elevations_downstream?: number[] | number[][];
   /** Skew from normal to flow, degrees per bridge (0–59°). */
   bridge_skew_angles?: number[];
+  /** Per-pier skew angle relative to flow direction, degrees `[bridge][pier]` (0–59°). */
+  bridge_pier_skew_angles?: number[][];
   /** Pier centerline stations across opening per bridge `[bridge][pier]`. */
   bridge_pier_stations?: number[][];
   /** Four-section bridges: the same piers at the downstream face, where their stations differ. */

@@ -461,6 +461,10 @@ pub struct SteadyInputs {
     /// Bridge skew from normal to flow, degrees per bridge (0–59°).
     #[serde(default)]
     pub bridge_skew_angles: Option<Vec<f64>>,
+    /// Per-pier skew angle relative to flow direction, degrees `[bridge][pier]` (0–59°).
+    /// Four-section bridges project pier width as `w * cos(theta) + L_deck * sin(theta)` (HEC-RAS Ch. 5).
+    #[serde(default)]
+    pub bridge_pier_skew_angles: Option<Vec<Vec<f64>>>,
     /// Pier centerline stations across opening per bridge `[bridge][pier]` (deck station frame).
     #[serde(default)]
     pub bridge_pier_stations: Option<Vec<Vec<f64>>>,
@@ -3255,7 +3259,7 @@ fn four_section_bridge<'a>(
         .filter(|s| s.len() == piers.len() && !s.is_empty())
         .map(piers_at);
 
-    let abutments: Vec<_> = [
+    let mut abutments: Vec<_> = [
         (
             &inputs.bridge_abutment_left_top_profile_stations,
             &inputs.bridge_abutment_left_top_profile_elevations,
@@ -3283,6 +3287,122 @@ fn four_section_bridge<'a>(
         .map_or(0.5 * (total - opening), |d| d * scale)
         .clamp(0.0, total - opening);
     let mut lengths = [before, opening, total - opening - before];
+
+    // HEC-RAS Ch. 5 Bridge Skew: project deck, abutment, and pier stations perpendicular to flow
+    // by cos(theta_deck) around the opening center, keeping valley-wall embankment tie-ins intact,
+    // and project skewed pier widths as w_eff = w * cos(theta_pier) + L_deck * sin(theta_pier).
+    let deck_skew_deg = pick(&inputs.bridge_skew_angles, b_idx)
+        .unwrap_or(0.0)
+        .abs()
+        .min(59.0);
+    if deck_skew_deg > 1e-6 && deck_up.stations.len() >= 2 {
+        let cos_d = deck_skew_deg.to_radians().cos();
+        let low_min = deck_up.low.iter().copied().fold(f64::INFINITY, f64::min);
+        let low_max = deck_up.low.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (open_l, open_r) = if low_max > low_min + 1e-6 {
+            let mut ol = f64::INFINITY;
+            let mut or_ = f64::NEG_INFINITY;
+            for (&x, &lo) in deck_up.stations.iter().zip(&deck_up.low) {
+                if lo > low_min + 1e-6 {
+                    ol = ol.min(x);
+                    or_ = or_.max(x);
+                }
+            }
+            (ol, or_)
+        } else {
+            (deck_up.stations[0], deck_up.stations[deck_up.stations.len() - 1])
+        };
+        let x_ref = 0.5 * (open_l + open_r);
+        let scale_x = |x: f64| x_ref + (x - x_ref) * cos_d;
+        let bed_min = upstream
+            .xs
+            .y
+            .iter()
+            .chain(&downstream.xs.y)
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let skew_deck = |d: &mut FaceDeck, xs: &CrossSection| {
+            let orig_first = d.stations[0];
+            let orig_last = d.stations[d.stations.len() - 1];
+            for x in &mut d.stations {
+                *x = scale_x(*x);
+            }
+            let xs_min = xs.x[0];
+            let xs_max = xs.x[xs.x.len() - 1];
+            let z_emb = if bed_min.is_finite() { bed_min - 1.0 } else { -1e6 };
+            if orig_first <= xs_min + 1e-6 && d.stations[0] > xs_min + 1e-6 {
+                let first_s = d.stations[0];
+                let first_hi = d.high[0];
+                let first_lo = d.low[0];
+                if first_lo <= low_min + 1e-6 && low_max > low_min + 1e-6 {
+                    d.stations.insert(0, xs_min);
+                    d.high.insert(0, first_hi);
+                    d.low.insert(0, first_lo);
+                } else {
+                    d.stations.insert(0, first_s);
+                    d.high.insert(0, first_hi);
+                    d.low.insert(0, z_emb);
+                    d.stations.insert(0, xs_min);
+                    d.high.insert(0, first_hi);
+                    d.low.insert(0, z_emb);
+                }
+            }
+            if orig_last >= xs_max - 1e-6 && d.stations[d.stations.len() - 1] < xs_max - 1e-6 {
+                let last_s = d.stations[d.stations.len() - 1];
+                let last_hi = d.high[d.high.len() - 1];
+                let last_lo = d.low[d.low.len() - 1];
+                if last_lo <= low_min + 1e-6 && low_max > low_min + 1e-6 {
+                    d.stations.push(xs_max);
+                    d.high.push(last_hi);
+                    d.low.push(last_lo);
+                } else {
+                    d.stations.push(last_s);
+                    d.high.push(last_hi);
+                    d.low.push(z_emb);
+                    d.stations.push(xs_max);
+                    d.high.push(last_hi);
+                    d.low.push(z_emb);
+                }
+            }
+        };
+        skew_deck(&mut deck_up, upstream.xs);
+        skew_deck(&mut deck_down, downstream.xs);
+        for ab in &mut abutments {
+            for x in &mut ab.stations {
+                *x = scale_x(*x);
+            }
+        }
+        for p in &mut piers {
+            p.station = scale_x(p.station);
+        }
+        if let Some(down) = &mut piers_down {
+            for p in down {
+                p.station = scale_x(p.station);
+            }
+        }
+    }
+
+    if let Some(pier_skews) = pick(&inputs.bridge_pier_skew_angles, b_idx) {
+        let apply_pier_skews = |list: &mut [FacePier]| {
+            for (p, &ang) in list.iter_mut().zip(&pier_skews) {
+                let deg = ang.abs().min(59.0);
+                if deg > 1e-6 {
+                    let rad = deg.to_radians();
+                    let (sin_p, cos_p) = rad.sin_cos();
+                    for w in &mut p.widths {
+                        if *w > 0.0 {
+                            *w = *w * cos_p + opening * sin_p;
+                        }
+                    }
+                }
+            }
+        };
+        apply_pier_skews(&mut piers);
+        if let Some(down) = &mut piers_down {
+            apply_pier_skews(down);
+        }
+    }
+
     if reversed {
         std::mem::swap(&mut deck_up, &mut deck_down);
         if let Some(down) = &mut piers_down {
@@ -5434,18 +5554,6 @@ fn bridge_method_warnings(
             out.push(format!(
                 "Bridge at station {st:.2}: requested {requested} low-flow method could not be used; used {used}."
             ));
-        }
-        if let Some(angle) = inputs
-            .bridge_skew_angles
-            .as_ref()
-            .and_then(|v| v.get(b_idx))
-            .copied()
-        {
-            if angle.abs() > 1e-6 {
-                out.push(format!(
-                    "Bridge at station {st:.2}: skew angle ({angle:.1} deg) has no effect in the four-section method."
-                ));
-            }
         }
         let has_debris = inputs
             .bridge_pier_debris_widths
@@ -11017,8 +11125,9 @@ mod tests {
             "expected WSPRO supercritical replacement warning naming station 50.00, got {w_s:?}"
         );
 
-        // 3. Auto (0) low-flow method and inactive four-section inputs (skew, debris, ice, ogee,
-        //    opening blockage) all emit plain warnings naming station 50.00.
+        // 3. Auto (0) low-flow method and inactive four-section inputs (debris, ice, ogee,
+        //    opening blockage) all emit plain warnings naming station 50.00; skew angle is active
+        //    and raises upstream WSEL without emitting an inactive-input warning.
         let mut inp_inactive = base(0.0);
         inp_inactive.bridge_low_flow_methods = Some(vec![0]);
         inp_inactive.bridge_high_flow_methods = Some(vec![9]);
@@ -11029,12 +11138,26 @@ mod tests {
         inp_inactive.bridge_opening_blockage_factors = Some(vec![0.8]);
         let r_i = solve_steady(&inp_inactive);
         let w_i = &r_i.warnings;
-        for needle in ["auto", "high-flow", "skew", "debris", "ice", "ogee", "blockage"] {
+        for needle in ["auto", "high-flow", "debris", "ice", "ogee", "blockage"] {
             assert!(
                 w_i.iter().any(|w| w.contains("50.00") && w.contains(needle)),
                 "expected warning containing station 50.00 and '{needle}', got {w_i:?}"
             );
         }
+        assert!(
+            !w_i.iter().any(|w| w.contains("skew")),
+            "skew is active in four-section bridges and should not emit an inactive warning: {w_i:?}"
+        );
+        let r_unskew = solve_steady(&base(0.0));
+        let mut inp_skew = base(0.0);
+        inp_skew.bridge_skew_angles = Some(vec![25.0]);
+        let r_skew = solve_steady(&inp_skew);
+        assert!(
+            r_skew.wsel[0] > r_unskew.wsel[0] + 1e-4,
+            "deck skew should constrict opening and raise headwater: unskew={:.4}, skew={:.4}",
+            r_unskew.wsel[0],
+            r_skew.wsel[0]
+        );
     }
 
     #[test]

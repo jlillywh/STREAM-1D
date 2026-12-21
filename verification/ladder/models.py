@@ -5816,6 +5816,113 @@ def build_b12(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b13(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B13: Skewed bridge (deck skew, pier skew, and combined deck + pier skew).
+
+    Matches HEC-RAS Ch. 5 / Skew Bridge-Culvert Geometry Editor projections:
+    - Deck/roadway opening and weir stations scale by cos(theta_deck) around opening center.
+    - Pier stations scale by cos(theta_deck) and pier widths project as
+      w_eff = w * cos(theta_pier) + L_deck * sin(theta_pier).
+    """
+    cos20 = math.cos(math.radians(20.0))
+    cos30 = math.cos(math.radians(30.0))
+
+    # Case 1: 20 deg deck skew, raw opening [140, 184] centered at 162
+    c1 = 162.0
+    ol1 = round(c1 + (140.0 - c1) * cos20, 4)
+    or1 = round(c1 + (184.0 - c1) * cos20, 4)
+
+    # Case 2: 30 deg deck skew, sagging road with valley tie-ins (low flow + pressure + weir)
+    raw_x2 = (0.0, 20.0, 60.0, 100.0, 137.0, 137.0, 187.0, 187.0, 230.0, 290.0, 364.0, 384.0)
+    raw_hi2 = (25.0, 12.0, 9.0, 9.8, 10.5, 10.5, 10.5, 10.5, 9.6, 8.8, 12.0, 25.0)
+    raw_lo2 = (-5.0, -5.0, -5.0, -5.0, -5.0, 7.5, 7.5, -5.0, -5.0, -5.0, -5.0, -5.0)
+    sk_x2 = [0.0] + [round(c1 + (x - c1) * cos30, 4) for x in raw_x2] + [384.0]
+    sk_hi2 = [raw_hi2[0]] + list(raw_hi2) + [raw_hi2[-1]]
+    sk_lo2 = [raw_lo2[0]] + list(raw_lo2) + [raw_lo2[-1]]
+    ol2 = round(c1 + (137.0 - c1) * cos30, 4)
+    or2 = round(c1 + (187.0 - c1) * cos30, 4)
+
+    # Case 3: 15 deg pier skew on a 3 ft pier through a 20 ft deck (w_eff = 3*cos15 + 20*sin15)
+    w_eff3 = round(3.0 * math.cos(math.radians(15.0)) + 20.0 * math.sin(math.radians(15.0)), 4)
+    pier3 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(w_eff3, w_eff3), elevs=(0.0, 45.0), skew=15.0),)
+
+    # Case 4: Combined 20 deg deck skew (raw [134, 190]) + two 10 deg skewed piers (raw w=2.5, L=24)
+    ol4 = round(c1 + (134.0 - c1) * cos20, 4)
+    or4 = round(c1 + (190.0 - c1) * cos20, 4)
+    p4_l = round(c1 + (152.0 - c1) * cos20, 4)
+    p4_r = round(c1 + (172.0 - c1) * cos20, 4)
+    w_eff4 = round(2.5 * math.cos(math.radians(10.0)) + 24.0 * math.sin(math.radians(10.0)), 4)
+    piers4 = (
+        PierSpec(up_sta=p4_l, dn_sta=p4_l, widths=(w_eff4, w_eff4), elevs=(0.0, 45.0), skew=10.0),
+        PierSpec(up_sta=p4_r, dn_sta=p4_r, widths=(w_eff4, w_eff4), elevs=(0.0, 45.0), skew=10.0),
+    )
+
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B13_deck_skew_20_energy",
+            "B13 Skewed Bridge - 20 deg Deck Skew, Low Flow Energy",
+            "B13_Dk20",
+            stem="B13",
+            open_left=ol1,
+            open_right=or1,
+            deck_skew=20.0,
+            flows=[300.0, 1000.0, 2500.0, 5000.0, 8000.0],
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B13_deck_skew_30_highflow",
+            "B13 Skewed Bridge - 30 deg Deck Skew, Pressure and Weir Overtopping",
+            "B13_Dk30",
+            stem="B13",
+            open_left=ol2,
+            open_right=or2,
+            deck_skew=30.0,
+            custom_deck=(tuple(sk_x2), tuple(sk_hi2), tuple(sk_lo2)),
+            flows=[1500.0, 3000.0, 5500.0, 9000.0, 14000.0],
+            high_flow_energy=False,
+            cd_sluice=None,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B13_pier_skew_15_momentum",
+            "B13 Skewed Bridge - 15 deg Pier Skew, Momentum and Energy",
+            "B13_Pr15",
+            stem="B13",
+            open_left=140.0,
+            open_right=184.0,
+            deck_dist=30.0,
+            deck_width=20.0,
+            piers=pier3,
+            flows=[300.0, 1000.0, 2500.0, 5000.0, 8000.0],
+            use_energy=True,
+            use_momentum=True,
+            low_select=0,
+            cd_pier=2.0,
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B13_combined_skew",
+            "B13 Skewed Bridge - Combined 20 deg Deck and 10 deg Pier Skew",
+            "B13_Comb",
+            stem="B13",
+            open_left=ol4,
+            open_right=or4,
+            deck_dist=28.0,
+            deck_width=24.0,
+            deck_skew=20.0,
+            piers=piers4,
+            flows=[300.0, 1000.0, 2500.0, 5000.0, 8500.0],
+            use_energy=True,
+            use_momentum=True,
+            use_yarnell=True,
+            low_select=0,
+            cd_pier=2.0,
+            yarnell_k=1.25,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5845,6 +5952,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B10": build_b10,
     "B11": build_b11,
     "B12": build_b12,
+    "B13": build_b13,
 }
 
 
