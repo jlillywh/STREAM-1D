@@ -221,6 +221,10 @@ def read_lateral(g, i, above):
         key, _, rest = line.partition("=")
         if key == "Lateral Weir Pos":
             s["side"] = {0: 0, 3: 2}.get(int(rest), 1)
+        elif key == "Lateral Weir End":
+            parts = [v.strip() for v in rest.split(",")]
+            if len(parts) >= 4 and parts[3]:
+                s["storage_area"] = parts[3]
         elif key == "Lateral Weir Distance":
             s["distance"] = number(rest, 0.0)
         elif key == "Lateral Weir Coef":
@@ -247,7 +251,7 @@ def gate_group(line):
         "discharge_coeff": float(f[4]), "trunnion_exponent": number(f[5], 0.0),
         "opening_exponent": number(f[6], 1.0), "head_exponent": number(f[7], 0.5),
         "gate_type": int(f[8]), "weir_coeff": number(f[9], 2.6), "weir_shape": 1 if ogee else 0,
-        "design_head": number(f[12], 0.0), "trunnion_height": number(f[14], 0.0),
+        "design_head": number(f[12], 0.0), "num_openings": int(f[13]), "trunnion_height": number(f[14], 0.0),
         "orifice_coeff": number(f[15], 0.8),
     }
 
@@ -259,9 +263,9 @@ def lateral_fields(structures, at, openings, profile, tailwater):
         gates = []
         for g in s["gates"]:
             height, count = openings[s["rm"], g["name"]][profile]
-            gates.append({k: v for k, v in g.items() if k not in ("name", "height")}
+            gates.append({k: v for k, v in g.items() if k not in ("name", "height", "num_openings")}
                          | {"count": int(count), "opening": height})
-        out.append({k: v for k, v in s.items() if k not in ("rm", "above")}
+        out.append({k: v for k, v in s.items() if k not in ("rm", "above", "storage_area")}
                    | {"upstream_station": at[s["above"]], "gates": gates, "tailwater": tailwater.get(s["rm"])})
     return {"lateral_structures": out}
 
@@ -347,7 +351,7 @@ def inline_fields(structures, station, openings, profile):
         group = []
         for g in w["gates"]:
             height, count = openings[w["rm"], g["name"]][profile]
-            group.append({k: v for k, v in g.items() if k not in ("name", "height")}
+            group.append({k: v for k, v in g.items() if k not in ("name", "height", "num_openings")}
                          | {"count": int(count), "opening": height})
         gates.append(group)
     return {

@@ -56,6 +56,78 @@ def read_junctions(path):
     return out
 
 
+def read_initial_flows(path):
+    out = {}
+    for line in steady.Lines(path).lines:
+        key, _, rest = line.partition("=")
+        if key == "Initial Flow Loc":
+            args = [v.strip() for v in rest.split(",")]
+            if len(args) >= 4:
+                out[(args[0], args[1], args[2])] = float(args[3])
+    return out
+
+
+def read_storage_areas(path):
+    """Parse `Storage Area=` blocks from `.g01` into `{name: {elevations, volumes_acft}}`."""
+    g, out = steady.Lines(path), {}
+    cur = None
+    for i, line in enumerate(g.lines):
+        key, _, rest = line.partition("=")
+        if key == "Storage Area":
+            name = rest.split(",", 1)[0].strip()
+            cur = out[name] = {"elevations": [], "volumes": [], "area": None, "min_elev": None}
+        elif cur is None:
+            continue
+        elif key.startswith(("River Reach", "Junct Name", "Type RM")):
+            cur = None
+        elif key == "Storage Area Vol Elev":
+            n = int(rest.strip())
+            v, _ = g.values(i + 1, 2 * n)
+            cur["elevations"] = v[0::2]
+            cur["volumes"] = [vol * 43560.0 for vol in v[1::2]]
+        elif key == "Storage Area Area" and rest.strip():
+            cur["area"] = float(rest.strip()) * 43560.0
+        elif key == "Storage Area Min Elev" and rest.strip():
+            cur["min_elev"] = float(rest.strip())
+    for sa in out.values():
+        if not sa["elevations"] and sa["area"] is not None and sa["min_elev"] is not None:
+            z0 = sa["min_elev"]
+            sa["elevations"] = [z0, z0 + 100.0]
+            sa["volumes"] = [0.0, 100.0 * sa["area"]]
+    return out
+
+
+def read_initial_storage(path):
+    out = {}
+    for line in steady.Lines(path).lines:
+        key, _, rest = line.partition("=")
+        if key == "Initial Storage Elev":
+            args = [v.strip() for v in rest.split(",")]
+            if len(args) >= 2 and args[1]:
+                out[args[0]] = float(args[1])
+    return out
+
+
+def read_unsteady_gate_openings(path):
+    """Parse `Gate Name=` + `Gate Openings=` blocks from `.u01` into `{(river, reach, rm, gate_name): opening}`."""
+    g, out = steady.Lines(path), {}
+    loc = None
+    gate_name = None
+    for i, line in enumerate(g.lines):
+        key, _, rest = line.partition("=")
+        if key == "Boundary Location":
+            loc = [v.strip() for v in rest.split(",")]
+            gate_name = None
+        elif key == "Gate Name":
+            gate_name = rest.strip()
+        elif key == "Gate Openings" and loc is not None and gate_name is not None:
+            n = int(rest.split(",")[0].strip())
+            vals = g.values(i + 1, n)[0]
+            if vals:
+                out[(loc[0], loc[1], loc[2], gate_name)] = float(vals[0])
+    return out
+
+
 def read_boundaries(path):
     g, out = steady.Lines(path), []
     for i, line in enumerate(g.lines):
@@ -87,7 +159,12 @@ class Project:
         geometry = sibling(plan, plan_value(self.lines, "Geom File"))
         self.reaches = steady.read_geometry(geometry)
         self.junctions = read_junctions(geometry)
-        self.boundaries = read_boundaries(sibling(plan, plan_value(self.lines, "Flow File")))
+        self.geom_storage = read_storage_areas(geometry)
+        flow_file = sibling(plan, plan_value(self.lines, "Flow File"))
+        self.boundaries = read_boundaries(flow_file)
+        self.initial_flows = read_initial_flows(flow_file)
+        self.initial_storage = read_initial_storage(flow_file)
+        self.gate_openings = read_unsteady_gate_openings(flow_file)
         self.name = plan_value(self.lines, "Short Identifier").upper()
         a, b, c, d = [v.strip() for v in plan_value(self.lines, "Simulation Date").split(",")]
 
@@ -97,14 +174,28 @@ class Project:
 
         self.start, self.end = read(a, b), read(c, d)
         self.upstream, self.inflows, self.order, self.left_out = [], [], [], []
+        self.storage_order = list(self.geom_storage.keys())
+        self.storage_links = {name: [] for name in self.storage_order}
         outlet = [r for r in self.reaches if not any(r in j["up"] for j in self.junctions)]
         assert len(outlet) == 1, f"{len(outlet)} reaches lead out of the model"
         tree = self.river(outlet[0])
         tree.update(self.outflow(outlet[0]))
+        storage_areas = []
+        for name in self.storage_order:
+            sa = self.geom_storage[name]
+            init_z = self.initial_storage.get(name, sa["elevations"][0])
+            storage_areas.append({
+                "initial_wsel": init_z,
+                "elevations": sa["elevations"],
+                "volumes": sa["volumes"],
+                "lateral_structures": self.storage_links[name],
+                "inflow": None,
+            })
         self.payload = {
             "reach": tree, "time_step": interval_seconds(plan_value(self.lines, "Computation Interval")),
             "duration": (self.end - self.start).total_seconds(), "output_interval": 3600.0,
             "upstream": self.upstream, "lateral_inflows": self.inflows,
+            "storage_areas": storage_areas,
             "friction_slope_method": max(int(plan_value(self.lines, "Unsteady Friction Slope Method") or 2) - 1, 0),
             "theta": float(plan_value(self.lines, "UNET Theta") or 1),
         }
@@ -134,7 +225,8 @@ class Project:
             parts.insert(0, above["up"][0])
             self.gaps = getattr(self, "gaps", {})
             self.gaps[parts[0]] = above["lengths"][0]
-        sections, bridges, culverts = [], [], []
+        sections, bridges, culverts, inlines, laterals = [], [], [], [], []
+        openings = {}
         starts, number = {}, len(self.order)
         self.order.append([])
         for r in parts:
@@ -142,14 +234,38 @@ class Project:
             starts[r] = len(sections)
             bridges += [(k + len(sections), b) for k, b in own["bridges"]]
             culverts += [(k + len(sections), c) for k, c in own["culverts"]]
-            self.left_out += ["inline structure"] * len(own["inline"]) + ["lateral structure"] * len(own["lateral"])
+            for k, w in own["inline"]:
+                inlines.append((k + len(sections), w))
+                for g in w["gates"]:
+                    h = next(
+                        (v for (rv, rc, rm, gn), v in self.gate_openings.items()
+                         if (rv, rc) == r and same(rm, w["rm"]) and gn == g["name"]),
+                        0.0,
+                    )
+                    openings[(w["rm"], g["name"])] = [(h, g.get("num_openings", 1))]
+            for s in own["lateral"]:
+                lat_idx = len(laterals)
+                laterals.append(dict(s, above=s["above"] + len(sections)))
+                sa_name = s.get("storage_area")
+                if sa_name and sa_name in self.storage_links:
+                    self.storage_links[sa_name].append([number, lat_idx])
+                for g in s["gates"]:
+                    h = next(
+                        (v for (rv, rc, rm, gn), v in self.gate_openings.items()
+                         if (rv, rc) == r and same(rm, s["rm"]) and gn == g["name"]),
+                        0.0,
+                    )
+                    openings[(s["rm"], g["name"])] = [(h, g.get("num_openings", 1))]
             self.left_out += [f"kind {k}" for k, _ in own["skipped"]]
             sections += [dict(xs, key=(r, xs["rm"])) for xs in own["sections"]]
             if r != parts[-1]:
                 sections[-1] = dict(sections[-1], lengths=[max(self.gaps[r], 1.0)] * 3)
         self.order[number] = [xs["key"] for xs in sections]
-        reach = {"sections": sections, "bridges": bridges, "culverts": culverts, "inline": [], "lateral": []}
-        p = steady.payload(reach, [0.0] * len(sections), None)
+        reach = {"sections": sections, "bridges": bridges, "culverts": culverts, "inline": inlines, "lateral": laterals}
+        p = steady.payload(reach, [0.0] * len(sections), None, openings=openings if inlines else None, profile=0)
+        if laterals:
+            at_tmp = [xs["station"] for xs in p["cross_sections"]]
+            p.update(steady.lateral_fields(laterals, at_tmp, openings, 0, tailwater={}))
         del p["flow_rates"]
         at = [xs["station"] for xs in p["cross_sections"]]
         flow = self.find("Flow Hydrograph", parts[0], sections[0]["rm"])
@@ -157,6 +273,14 @@ class Project:
         while len(self.upstream) <= number:
             self.upstream.append(None)
         self.upstream[number] = self.series(flow or stage, 0 if flow else 1)
+        if not flow and stage:
+            init_q = next(
+                (q for (rv, rc, rm), q in self.initial_flows.items()
+                 if (rv, rc) == parts[0] and same(rm, sections[0]["rm"])),
+                None,
+            )
+            if init_q is not None:
+                p["flow_rate"] = init_q
         for b in self.boundaries:
             key = tuple(b["at"][:2])
             if key in parts and b.get("kind", "").endswith("Lateral Inflow Hydrograph"):
@@ -219,6 +343,55 @@ class Project:
         return out
 
 
+    def hecras_hdf(self, path):
+        """Read unsteady Water Surface and Flow arrays from a HEC-RAS 7.x `.pXX.hdf` file."""
+        import h5py
+        base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Cross Sections"
+        with h5py.File(path, "r") as f:
+            attrs = f[f"{base}/Cross Section Attributes"][:]
+            ws_all = np.array(f[f"{base}/Water Surface"][:], dtype=float)
+            q_all = np.array(f[f"{base}/Flow"][:], dtype=float)
+        index = {}
+        for col, row in enumerate(attrs):
+            rv = row["River"].decode("latin1").strip().upper()
+            rc = row["Reach"].decode("latin1").strip().upper()
+            rm = row["Station"].decode("latin1").strip()
+            index[(rv, rc, rm)] = col
+        levels, flows = [], []
+        for keys in self.order:
+            w_tab = np.full((ws_all.shape[0], len(keys)), np.nan)
+            q_tab = np.full((q_all.shape[0], len(keys)), np.nan)
+            for k, ((river, reach), rm) in enumerate(keys):
+                rv_u, rc_u = river.strip().upper(), reach.strip().upper()
+                col = next((c for (r, c_rc, s), c in index.items()
+                            if r == rv_u and c_rc == rc_u and same(s, rm)), None)
+                if col is not None:
+                    w_tab[:, k] = ws_all[:, col]
+                    q_tab[:, k] = q_all[:, col]
+            levels.append(w_tab)
+            flows.append(q_tab)
+        return levels, flows
+
+    def hecras_hdf_storage(self, path):
+        """Read unsteady Storage Area Water Surface array matching `self.storage_order`."""
+        if not self.storage_order:
+            return None
+        import h5py
+        base = "Results/Unsteady/Output/Output Blocks/Base Output/Unsteady Time Series/Storage Areas"
+        with h5py.File(path, "r") as f:
+            if f"{base}/Water Surface" not in f:
+                return None
+            ws_all = np.array(f[f"{base}/Water Surface"][:], dtype=float)
+            attrs = f["Geometry/Storage Areas/Attributes"][:]
+        index = {row["Name"].decode("latin1").strip().upper(): col for col, row in enumerate(attrs)}
+        table = np.full((ws_all.shape[0], len(self.storage_order)), np.nan)
+        for k, name in enumerate(self.storage_order):
+            col = index.get(name.strip().upper())
+            if col is not None:
+                table[:, k] = ws_all[:, col]
+        return table
+
+
 def solve(payload):
     import stream1d
 
@@ -232,6 +405,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("plan")
     parser.add_argument("--dss")
+    parser.add_argument("--hdf")
     parser.add_argument("--increment", type=float)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--dt", type=float)
@@ -248,12 +422,17 @@ def main():
         p["time_step"] = a.dt
     p["mixed_flow"] = a.mixed
     result = solve(p)
-    dss = a.dss or sibling(a.plan, "dss")
+    hdf_default = a.plan + ".hdf"
+    use_hdf = a.hdf or (hdf_default if (not a.dss and os.path.isfile(hdf_default)) else None)
     print(f"{os.path.basename(a.plan)}: {sum(map(len, project.order))} sections, {result['seconds']:.1f} s, "
           f"completed {result['completed']}, volume error {result['volume_error_percent']:.4f} %")
     for w in result["warnings"][:6]:
         print("  !", w[:150])
-    levels, flows = project.hecras(dss, "STAGE"), project.hecras(dss, "FLOW")
+    if use_hdf:
+        levels, flows = project.hecras_hdf(use_hdf)
+    else:
+        dss = a.dss or sibling(a.plan, "dss")
+        levels, flows = project.hecras(dss, "STAGE"), project.hecras(dss, "FLOW")
     for reach, keys, z, q in zip(result["reaches"], project.order, levels, flows):
         n = min(len(reach["wsel"]), len(z))
         dz = (np.array(reach["wsel"])[:n] - z[:n])[a.skip:]

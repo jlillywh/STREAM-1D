@@ -829,7 +829,7 @@ impl CrossSection {
 
         impl ZoneProperties {
             fn subarea_conveyance(&self) -> f64 {
-                if self.sub_perimeter <= 1e-9 {
+                if self.sub_perimeter <= 1e-9 || self.sub_area <= 0.0 {
                     return 0.0;
                 }
                 let comp_n = (self.sub_pn15 / self.sub_perimeter).powf(2.0 / 3.0);
@@ -1074,7 +1074,8 @@ impl CrossSection {
                     let idle = ineffective_active
                         .and_then(|inf| inf.permanent_top_at(x_mid, elev))
                         .map_or(0.0, |top| mean_depth_below(top, ya, yb) * seg_width);
-                    zone_active.add(xa, xb, seg_area - idle, seg_wetted_len, n_val, active_scale, split);
+                    let active_area = (seg_area - idle).max(0.0);
+                    zone_active.add(xa, xb, active_area, seg_wetted_len, n_val, active_scale, split);
                 } else if is_ineffective && !is_levee_inactive {
                     zone_active.mark_wet_ineffective(xa, xb, n_val, split);
                 }
@@ -2866,6 +2867,47 @@ mod tests {
         );
         assert_eq!(row.conveyance_left, 0.0);
         assert_eq!(row.conveyance_right, 0.0);
+    }
+
+    #[test]
+    fn permanent_ineffective_exact_trigger_elevation_has_no_nan() {
+        // Regression for G02: when an HTab row lands exactly on a permanent ineffective trigger
+        // elevation (in USCustomary converted to metric), floating-point cancellation in
+        // `seg_area - idle` must never produce negative active area or NaN conveyance.
+        let xs = CrossSection {
+            station: 4000.0,
+            x: vec![0.0, 14.0, 114.0, 120.0, 160.0, 166.0, 266.0, 280.0],
+            y: vec![38.0, 19.5, 18.0, 12.0, 12.0, 18.0, 19.5, 38.0],
+            n_stations: vec![0.0, 114.0, 166.0],
+            n_values: vec![0.08, 0.03, 0.06],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            ineffective_flow_areas: Some(IneffectiveFlowAreas {
+                left_blocks: vec![
+                    IneffectiveBlock { station: 114.0, elevation: 24.0, permanent: true, start: None },
+                    IneffectiveBlock { station: 280.0, elevation: 24.0, permanent: true, start: Some(166.0) },
+                ],
+                right_blocks: vec![],
+            }),
+            ..Default::default()
+        }
+        .to_metric();
+        let trig_m = 24.0 * FT_TO_M;
+        for eps in [-1e-15, 0.0, 1e-15] {
+            let (row, zones) = xs.properties_and_zones(
+                trig_m + eps,
+                xs.ineffective_flow_areas.as_ref(),
+                None,
+                None,
+                None,
+                None,
+            );
+            assert!(row.conveyance.is_finite() && row.conveyance > 0.0);
+            assert!(zones.conveyance.iter().all(|k| k.is_finite() && *k >= 0.0));
+            assert!(zones.active.iter().all(|a| a.is_finite() && *a >= 0.0));
+            assert!(zones.conveyance[0] < 1e-12);
+            assert!(zones.conveyance[2] < 1e-12);
+        }
     }
 }
 

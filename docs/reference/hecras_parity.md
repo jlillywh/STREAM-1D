@@ -135,13 +135,25 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 | Ladder E02, two-stream momentum junction at 0°, 30°, and 60° (`lad_E02_mom_angle_0`, `lad_E02_mom_angle_30`, `lad_E02_mom_angle_60`, 45 base reach-profiles + 135 unseen scaled reach-profiles, completing Stage E `2/2`) | `0.000 to 0.005 ft` mean, `<= 0.006 ft` max across all 45 base reach-profiles (`<= 0.01 ft` across all 135 unseen scaled reach-profiles); matches HEC-RAS 7.0.2 `J_M_3` overbank weight force (`mean_bed = WS - A_ch / T_tot` and `vol_weight` using main-channel area while friction `F_f` keeps total flow area), cutting `lad_E02_mom_angle_60` P1 from `-0.237 ft` to `<= 0.006 ft` |
 | Stage F examples (`F01` bridge sweep 85 profiles, `F02` Critical Creek & mixed 23 profiles, `F03` Wailupe 90 profiles) | `F01`: `75/85 <= 0.01 ft` (Bogue Chitto P1–P5 `0.0024–0.0083 ft`, P6–P8 `0.0111–0.0188 ft`, P9–P10 `<= 0.0335 ft`; remaining > 0.01 ft: Bogue Chitto P6–P10, Napa `2.2x` `+0.037 ft`, Napa `0.3x` `B_M_ITR2` stopping dip `-0.256 ft`, Beaver `p03 1.5x` P2 `-0.0110 ft`). `F02`: `12/23 <= 0.01 ft` (most remaining `mean 0.000–0.008 ft`, `max 0.011–0.034 ft`). `F03`: fixed Class C exit force, bridge pressure->energy fallback (`EG_pr < EG(yc)`), supercritical `4x`/iter-11 escapes, and post-levee `CRIT_SEC` slicing/basin, cutting `w1_5 P1` `1.514 -> 0.217 ft` (mean `0.131 -> 0.003 ft`), `w1_5 P3` `0.484 -> 0.073`, `w0_9 P3` `0.376 -> 0.045`, `w1_2 P2` `0.316 -> 0.058`, `w0_75 P3` `0.367 -> 0.129`, `g02 P3` `0.125 -> 0.057 ft` |
 
+Unsteady HEC-RAS 7.0.2 parity ladder (Stage G, `G01`–`G07`, `22/22` base cases + `66/66` unseen scaled hydrographs `0.62x/0.77x/1.27x`, every section, storage area, and output hour `<= 0.01 ft`, peak flow `<= 0.5%`, volume error `0.0000%`):
+
+| Step | Scope | Agreement (base / unseen) |
+|------|-------|---------------------------|
+| Ladder G01 | Open-channel flood wave (`theta=1.0` & `0.6`, avg friction slope & avg conveyance, upstream flow & stage hydrographs; 4 cases) | `0.0001–0.0003 ft` mean, `0.0004–0.0015 ft` max, `0.0000%` vol error |
+| Ladder G02 | Compound overbanks, meandering unequal L/Ch/R reach lengths, permanent & non-permanent ineffective storage (4 cases) | `0.0001–0.0005 ft` mean, `0.0014–0.0037 ft` max, `0.0000%` vol error |
+| Ladder G03 | Downstream rating curve, tidal flow reversal, out-of-phase stage backwater (3 cases) | `0.0000–0.0010 ft` mean, `0.0001–0.0070 ft` max, `0.0000%` vol error |
+| Ladder G04 | Point & uniform lateral inflow hydrographs, two-stream unsteady junction with offset peaks (3 cases) | `0.0000–0.0003 ft` mean, `0.0003–0.0100 ft` max, `0.0000%` vol error |
+| Ladder G05 | Unsteady bridge (low flow + high flow low->pressure->weir->recession) and twin circular culvert with overtopping (3 cases; UNET bridge `beta/A` convective momentum, Barkau 2-zone floodplain friction length `0.5*(L_lob+L_rob)`, culvert `free_flow` monotonicity clamp & 80-step grid, sluice-to-orifice cap) | `0.0006–0.0012 ft` mean, `0.0042–0.0099 ft` max, `0.0000%` vol error |
+| Ladder G06 | Unsteady inline weir, inline sluice gates + spillway, and lateral weir filling & draining a 20-acre storage area (3 cases; direct `Gap::Inline` with UNET `V_total^2/(2g)` head, segment-level lateral submergence) | `0.0001–0.0005 ft` mean, `0.0006–0.0082 ft` max (`pond 0.0043 ft`), `0.0000%` vol error |
+| Ladder G07 | Mixed-flow unsteady (LPI / Froude reduction) on mild-steep-mild reach (`theta=1.0`) and steep-to-mild reach with moving hydraulic jump under tailwater stage wave (`theta=0.6`; 2 cases; `|V|/sqrt(g*D)` Froude number & `theta`-consistent LPI flux) | `0.0002–0.0003 ft` mean, `0.0027–0.0043 ft` base (`<= 0.0076 ft` unseen), `0.0000%` vol error |
+
 Unsteady HEC-RAS example projects, all sections and hours. The volume error is 0.0000%:
 
 | Project | Highest levels | All levels | Highest flow |
 |---------|----------------|------------|--------------|
-| Beaver Creek: 57 sections, bridge with pressure and weir flow | 0.04 ft mean, 0.09 ft maximum | 0.06 ft mean | within 0.1% |
+| Beaver Creek: 57 sections, bridge with pressure and weir flow | 0.048 ft mean (down from 0.071 ft all-levels to 0.031 ft mean with G05 UNET bridge momentum & Barkau 2-zone length) | 0.031 ft mean | within 0.41% |
 | Beaver Creek with culverts | 0.06 ft mean, 0.19 ft maximum | 0.09 ft mean | equal |
-| Fall River and Butte Creek: junction and bridge | 0.14 ft mean, 0.24 ft maximum | 0.13 ft mean | within 0.1% |
+| Fall River and Butte Creek: junction and bridge | 0.034 ft mean (improved 3.8x with G05 Barkau 2-zone floodplain length) | 0.078 ft mean | within 0.03% |
 | Mixed flow: 153 sections | 0.06 ft mean | 0.18 ft mean | |
 | Bald Eagle Creek above its dam: 76 sections, bridge, 149 h | 0.02 ft mean, 0.18 ft maximum | 0.02 ft mean | 0.5% mean |
 | Bald Eagle Creek below its dam: 102 sections, 9 bridges | 0.30 ft mean, 2.7 ft maximum | 0.09 ft mean | 1.5% mean |

@@ -118,6 +118,25 @@ fn piece_flow(coeff: f64, crest: Crest, length: f64, z: [f64; 2], river: [f64; 2
     one_way(coeff, crest, length, z, river, [outside; 2])
 }
 
+/// Flow (cfs) over a straight piece of crest under HEC-RAS UNET's segment-averaged submergence
+/// convention: flow direction follows `0.5 * (river[0] + river[1]) - outside` and submergence is
+/// evaluated from the wetted-midpoint headwater/tailwater ratio across the segment.
+fn piece_flow_unsteady(
+    coeff: f64,
+    crest: Crest,
+    length: f64,
+    z: [f64; 2],
+    river: [f64; 2],
+    outside: f64,
+) -> f64 {
+    let river_avg = 0.5 * (river[0] + river[1]);
+    if river_avg < outside {
+        -one_way_segment_submergence(coeff, crest, length, z, [outside; 2], river)
+    } else {
+        one_way_segment_submergence(coeff, crest, length, z, river, [outside; 2])
+    }
+}
+
 /// Flow from `high` to `low` over a straight piece of crest.
 fn one_way(coeff: f64, crest: Crest, length: f64, z: [f64; 2], high: [f64; 2], low: [f64; 2]) -> f64 {
     let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
@@ -149,6 +168,48 @@ fn one_way(coeff: f64, crest: Crest, length: f64, z: [f64; 2], high: [f64; 2], l
     q
 }
 
+/// Flow from `high` to `low` over a straight piece of crest with a single wetted-midpoint
+/// submergence ratio (matching HEC-RAS UNET lateral-weir submergence).
+fn one_way_segment_submergence(
+    coeff: f64,
+    crest: Crest,
+    length: f64,
+    z: [f64; 2],
+    high: [f64; 2],
+    low: [f64; 2],
+) -> f64 {
+    let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
+    let head = |t: f64| mix(high, t) - mix(z, t);
+    let (h0, h1) = (head(0.0), head(1.0));
+    if h0.max(h1) <= 0.0 {
+        return 0.0;
+    }
+    let cut = |dry: f64, wet: f64| if dry < 0.0 { dry / (dry - wet) } else { 0.0 };
+    let (start, end) = (cut(h0, h1), 1.0 - cut(h1, h0));
+    let parts = if crest.shape == 1 { 8 } else { 1 };
+    let t_mid = 0.5 * (start + end);
+    let h_mid = head(t_mid).max(0.0);
+    let submergence = if h_mid > 1e-9 {
+        ((mix(low, t_mid) - mix(z, t_mid)) / h_mid).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut q = 0.0;
+    for k in 0..parts {
+        let at = |k: usize| start + (end - start) * k as f64 / parts as f64;
+        let (t0, t1) = (at(k), at(k + 1));
+        let (ha, hb) = (head(t0).max(0.0), head(t1).max(0.0));
+        let power = if (hb - ha).abs() > 1e-6 {
+            0.4 * (hb.powf(2.5) - ha.powf(2.5)) / (hb - ha)
+        } else {
+            (0.5 * (ha + hb)).powf(1.5)
+        };
+        let mean = 0.5 * (ha + hb);
+        q += coeff * (t1 - t0) * length * power * crest.factor(mean, submergence);
+    }
+    q
+}
+
 /// The part of a lateral structure between two neighbouring cross sections.
 pub(crate) struct Segment {
     coeff: f64,
@@ -164,13 +225,29 @@ impl Segment {
     /// Weir and gate flow (cfs) out of the river. `level` and `driving` are the water level and
     /// the level that drives the flow at both sections, `outside` is the level beyond (ft).
     pub(crate) fn flow(&self, level: [f64; 2], driving: [f64; 2], outside: f64) -> (f64, f64) {
+        self.flow_with(level, driving, outside, piece_flow)
+    }
+
+    /// Same as `flow`, using HEC-RAS UNET's segment-averaged submergence convention for unsteady
+    /// lateral exchange with storage areas.
+    pub(crate) fn unsteady_flow(&self, level: [f64; 2], driving: [f64; 2], outside: f64) -> (f64, f64) {
+        self.flow_with(level, driving, outside, piece_flow_unsteady)
+    }
+
+    fn flow_with(
+        &self,
+        level: [f64; 2],
+        driving: [f64; 2],
+        outside: f64,
+        weir_fn: fn(f64, Crest, f64, [f64; 2], [f64; 2], f64) -> f64,
+    ) -> (f64, f64) {
         let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
         let weir = self
             .pieces
             .iter()
             .map(|(t, length, z)| {
                 let river = [mix(driving, t[0]), mix(driving, t[1])];
-                piece_flow(self.coeff, self.crest, *length, *z, river, outside)
+                weir_fn(self.coeff, self.crest, *length, *z, river, outside)
             })
             .sum();
         let gates = self
