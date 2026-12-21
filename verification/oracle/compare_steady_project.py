@@ -92,7 +92,8 @@ def read_bridge(g, i):
             f = g.lines[i + 1].split(",")
             b.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), skew=number(f[3], 0.0),
                      min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98),
-                     weir_shape=1 if len(f) > 9 and number(f[9], 0.0) != 0.0 else 0)
+                     weir_shape=1 if len(f) > 9 and number(f[9], 0.0) != 0.0 else 0,
+                     embank_slope=number(f[10], 0.0) if len(f) > 10 else 0.0)
             at = i + 2
             for side, count in (("up", int(f[4])), ("down", int(f[5]))):
                 x, at = g.values(at, count)
@@ -120,7 +121,7 @@ def read_bridge(g, i):
                 "toe_left": f[2],
                 "toe_right": f[3],
                 "abutment_type": int(f[4]) if f[4] is not None else 1,
-                "slope": f[5] if f[5] is not None else 1.0,
+                "slope": b["embank_slope"] if "embank_slope" in b else (f[5] if f[5] is not None else 1.0),
                 "abut_width": f[6],
                 "centroid": f[7],
                 "wingwall_angle": f[10] if ent_type == 1 else None,

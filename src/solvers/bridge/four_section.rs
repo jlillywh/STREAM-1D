@@ -1966,20 +1966,31 @@ impl FourSectionBridge<'_> {
                 } else {
                     0.0
                 };
-                let l_over_b = self.wspro.abut_width.unwrap_or(self.lengths[1]) / b_open;
+                let base_abut_width = self.wspro.abut_width.unwrap_or(self.lengths[1]);
                 let y_a = self.wspro.toe_left.map_or(0.0, |t| (ws_bd - t).max(0.0));
                 let y_b = self.wspro.toe_right.map_or(0.0, |t| (ws_bd - t).max(0.0));
                 let y_over_b = (y_a + y_b) / (2.0 * b_open);
-                // Table D-11 k_x applies to Type 3 1:1 sloping abutments (e.g. Bogue Chitto)
-                // using the unwetted horizontal embankment projection above the water surface.
-                let x_over_b = if self.wspro.abutment_type == 3
-                    && self.wspro.embankment_slope <= 1.25
-                    && !self.abutments.is_empty()
+                // HEC-RAS B_CO_C_B (Matthai 1967 Fig. 4 / Appendix D Tables D-10..D-15):
+                // For Type 3 sloping embankment & spill-through abutments, the unwetted embankment
+                // height above the approach water surface `ws_app` lengthens the flow-parallel
+                // embankment width `L_eff = L + 2 * SS * h_unwet` and sets `x / b = h_unwet / b`.
+                let ws_unwet_ref = ws_app.unwrap_or(ws_two);
+                let h_unwet = if self.wspro.abutment_type == 3 && !self.abutments.is_empty() {
+                    0.5 * ((top_l - ws_unwet_ref).max(0.0) + (top_r - ws_unwet_ref).max(0.0))
+                } else {
+                    0.0
+                };
+                let l_eff = if self.wspro.abutment_type == 3
+                    && self.wspro.embankment_slope > 0.0
+                    && h_unwet > 0.0
                 {
-                    let x_unwet = 0.5
-                        * self.wspro.embankment_slope
-                        * ((top_l - ws_bd).max(0.0) + (top_r - ws_bd).max(0.0));
-                    (x_unwet / b_open).max(0.0)
+                    base_abut_width + 2.0 * self.wspro.embankment_slope * h_unwet
+                } else {
+                    base_abut_width
+                };
+                let l_over_b = l_eff / b_open;
+                let x_over_b = if self.wspro.embankment_slope > 0.0 {
+                    (h_unwet / b_open).max(0.0)
                 } else {
                     0.0
                 };
@@ -2354,17 +2365,55 @@ impl FourSectionBridge<'_> {
         coeff * open.area * (2.0 * G_METRIC * (depth - 0.5 * z).max(0.0)).sqrt()
     }
 
+    /// Maximum crest elevation (`max(deck_high, ground)` over the deck span) across both bridge
+    /// faces (m). HEC-RAS `B_BEG`/`B_W_ITR` selects the controlling weir face (`BU` vs `BD`) by
+    /// comparing `face_weir_flow` at `W_TEST = max_crest + 1.0 ft (0.3048 m)`: when `eg_down <
+    /// W_TEST`, the face with smaller weir flow controls; when `eg_down >= W_TEST`, both faces
+    /// evaluate to zero (100% submerged) and HEC-RAS keeps the default upstream face `Section::Bu`
+    /// (verified against HEC-RAS 7.0.2 level-6 logs on Napa Creek RS 979 across `Q = 8480..8954`,
+    /// where the switch from `BD` to `BU` occurs at exact `EG_2 = 19.94 + 1.00 = 20.94 ft`, and
+    /// shifts to `21.44 ft` when RS 956 peak ground is raised `19.94 -> 20.44 ft`).
+    fn max_weir_crest_elevation(&self) -> f64 {
+        let face_max = |face: Section| -> f64 {
+            let (reach, deck) = self.face(face);
+            let xs = reach.xs;
+            let mut hi = deck.high.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if let (Some(&d0), Some(&d1)) = (deck.stations.first(), deck.stations.last()) {
+                for (&x, &y) in xs.x.iter().zip(&xs.y) {
+                    if x >= d0 - 1e-9 && x <= d1 + 1e-9 {
+                        hi = hi.max(y);
+                    }
+                }
+            } else {
+                hi = xs.y.iter().copied().fold(hi, f64::max);
+            }
+            hi
+        };
+        face_max(Section::Bu).max(face_max(Section::Bd))
+    }
+
+    /// Controlling weir face (`Section::Bu` vs `Section::Bd`) for a given downstream state
+    /// `(tailwater, eg_down)`, matching HEC-RAS `B_WEIR`'s `W_TEST = max_crest + 1.0 ft` check.
+    fn controlling_weir_face(&self, tailwater: f64, eg_down: f64) -> Section {
+        let max_crest = self.max_weir_crest_elevation();
+        if !max_crest.is_finite() {
+            return Section::Bu;
+        }
+        let w_test = max_crest + 0.3048;
+        let q_up = self.face_weir_flow(Section::Bu, w_test, tailwater, eg_down).0;
+        let q_down = self.face_weir_flow(Section::Bd, w_test, tailwater, eg_down).0;
+        if q_down < q_up { Section::Bd } else { Section::Bu }
+    }
+
     /// Weir flow over the road and its effective submergence for upstream energy `energy` (HEC-RAS
     /// section 3 = `Section::Two`), downstream water surface `tailwater` (HEC-RAS section 2 =
-    /// `Section::Three`), and downstream energy grade `eg_down` (HEC-RAS section 2). Both faces of
-    /// the bridge are tried and the one that lets less water over controls, as in HEC-RAS.
+    /// `Section::Three`), and downstream energy grade `eg_down` (HEC-RAS section 2).
     fn weir_flow(&self, energy: f64, tailwater: f64, eg_down: f64) -> (f64, f64) {
         if energy <= self.min_weir_elevation() {
             return (0.0, 0.0);
         }
-        let up = self.face_weir_flow(Section::Bu, energy, tailwater, eg_down);
-        let down = self.face_weir_flow(Section::Bd, energy, tailwater, eg_down);
-        if down.0 < up.0 { down } else { up }
+        let face = self.controlling_weir_face(tailwater, eg_down);
+        self.face_weir_flow(face, energy, tailwater, eg_down)
     }
 
     /// [`Self::weir_flow`] for one face. Past the ends of the deck the ground is the weir.
@@ -2895,13 +2944,9 @@ impl FourSectionBridge<'_> {
             return (0.0, 0.0, "none");
         }
         let eg_down = self.energy_grade(Section::Three, tailwater, q);
-        let up = self.face_weir_flow(Section::Bu, energy, tailwater, eg_down);
-        let down = self.face_weir_flow(Section::Bd, energy, tailwater, eg_down);
-        if down.0 < up.0 {
-            (down.0, down.1, "DS")
-        } else {
-            (up.0, up.1, "US")
-        }
+        let face = self.controlling_weir_face(tailwater, eg_down);
+        let (flow, sub) = self.face_weir_flow(face, energy, tailwater, eg_down);
+        (flow, sub, if face == Section::Bd { "DS" } else { "US" })
     }
 
     /// Read-only diagnostic wrapper exposing [`Self::pressure_flow`], its mode, and full opening areas.
