@@ -467,7 +467,7 @@ def bridge_fields(bridges, station):
     return out
 
 
-def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
+def payload(reach, flows, level, units="USCustomary", openings=None, profile=0, optimize_lateral=None):
     """Engine inputs for one reach."""
     sections = reach["sections"]
     station, at = 0.0, []
@@ -526,7 +526,22 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
         p.update(culvert_fields(reach["culverts"], at))
     if reach["inline"] and openings is not None:
         p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
+    if reach.get("lateral") and optimize_lateral:
+        opt = [s for s in reach["lateral"] if s["rm"] in optimize_lateral]
+        if opt:
+            p.update(lateral_fields(opt, at, openings or {}, profile, tailwater={}))
     return p
+
+
+def optimized_weirs(path):
+    """Set of `(river, reach, rm)` with split-flow lateral weir optimization enabled in `.p01`."""
+    out = set()
+    for line in Lines(path).lines:
+        if line.startswith("Optimized Weir="):
+            parts = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            if len(parts) >= 3:
+                out.add((parts[0], parts[1], parts[2]))
+    return out
 
 
 def friction_method(path):
@@ -619,16 +634,28 @@ def main():
     friction = friction_method(plan) if os.path.exists(plan) else 0
     regime = flow_regime(plan) if os.path.exists(plan) else 0
     tolerances = plan_tolerances(plan) if os.path.exists(plan) else {}
+    opt_weirs = optimized_weirs(plan) if os.path.exists(plan) else set()
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
         for xs in reach["sections"]:
             rows.append(next(k for k, n in enumerate(names)
                              if n[0] == river and n[1] == name and number(n[2].split()[0]) == number(xs["rm"])))
+        reach_opt_rms = {rm for (rv, rc, rm) in opt_weirs if rv == river and rc == name}
         for profile in range(ras["wsel"].shape[0]):
             get = lambda key: ras[key][profile][rows].astype(float)
             levels = get("wsel")
-            p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
+            qs = [round(float(q), 2) for q in get("q")]
+            if reach_opt_rms and reach.get("lateral"):
+                qs = [qs[0]] * len(qs)
+            p = payload(
+                reach,
+                qs,
+                float(levels[-1]),
+                openings=openings,
+                profile=profile,
+                optimize_lateral=reach_opt_rms or None,
+            )
             p["friction_slope_method"] = friction
             p["regime"] = regime
             p.update(tolerances)

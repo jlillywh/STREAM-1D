@@ -216,6 +216,63 @@ class CulvertCrossingSpec:
     hw_max: float | None = None
 
 
+@dataclass(frozen=True)
+class InlineGateSpec:
+    """Single HEC-RAS inline gate group (Type 0=Sluice, 1=Radial, 3=Overflow)."""
+    name: str
+    width: float
+    height: float
+    invert: float
+    gate_coeff: float
+    exp_trunnion: float
+    exp_opening: float
+    exp_head: float
+    gate_type: int  # 0=Sluice, 1=Radial, 3=Open-top overflow
+    weir_coeff: float
+    is_ogee: bool
+    spill_height: float
+    design_head: float
+    stations: tuple[float, ...]
+    trunnion_height: float = 0.0
+    orifice_coeff: float = 0.8
+
+
+@dataclass(frozen=True)
+class InlineWeirSpec:
+    """HEC-RAS Type-5 inline structure (weir crest + optional gate groups)."""
+    rm: str
+    distance: float
+    width: float
+    weir_coeff: float
+    crest_x: tuple[float, ...]
+    crest_y: tuple[float, ...]
+    skew: float = 0.0
+    max_submergence: float = 0.95
+    min_el: float | None = None
+    is_ogee: bool = False
+    spill_height: float = 0.0
+    design_head: float = 0.0
+    us_slope: float = 2.0
+    ds_slope: float = 2.0
+    gates: tuple[InlineGateSpec, ...] = ()
+    description: str = "Inline Weir"
+
+
+@dataclass(frozen=True)
+class LateralWeirSpec:
+    """HEC-RAS Type-6 lateral structure (weir crest, flow leaving the river)."""
+    rm: str
+    distance: float
+    weir_coeff: float
+    crest_x: tuple[float, ...]
+    crest_y: tuple[float, ...]
+    pos: int = 3  # 0=Left OB, 3=Right OB
+    use_energy: bool = False  # False => WSCriteria=-1 (WS), True => WSCriteria=0 (EG)
+    weir_width: float = 10.0
+    weir_type: int = 0  # 0=Broad crested
+    description: str = "Lateral Weir"
+
+
 def write_prj(
     path: Path,
     title: str,
@@ -377,6 +434,78 @@ def _format_culvert_lines(c: CulvertCrossingSpec) -> list[str]:
     return lines
 
 
+def _format_inline_lines(iw: InlineWeirSpec) -> list[str]:
+    """Format a HEC-RAS Type-5 inline structure block."""
+    if len(iw.crest_x) != len(iw.crest_y):
+        raise ValueError("InlineWeirSpec crest_x/crest_y lengths must match")
+    flat_se = [v for pair in zip(iw.crest_x, iw.crest_y) for v in pair]
+    min_el_tok = f"{iw.min_el:g}" if iw.min_el is not None else ""
+    ogee_tok = "-1 " if iw.is_ogee else " 0 "
+    spill_tok = f"{iw.spill_height:g}" if iw.is_ogee else ""
+    des_tok = f"{iw.design_head:g}" if iw.is_ogee else ""
+    lines = [
+        f"Type RM Length L Ch R = 5 ,{iw.rm:<8s},,,",
+        "BEGIN DESCRIPTION:",
+        iw.description,
+        "END DESCRIPTION:",
+        "IW Pilot Flow=0",
+        f"#Inline Weir SE= {len(iw.crest_x)} ",
+        *format_fixed8_lines(flat_se, per_line=10),
+        "IW Dist,WD,Coef,Skew,MaxSub,Min_El,Is_Ogee,SpillHt,DesHd",
+        (
+            f"{iw.distance:g},{iw.width:g},{iw.weir_coeff:g},{iw.skew:g},"
+            f"{iw.max_submergence:g},{min_el_tok},{ogee_tok},{spill_tok},"
+            f"{des_tok},{iw.us_slope:g},{iw.ds_slope:g},"
+        ),
+    ]
+    for g in iw.gates:
+        g_ogee = "-1 " if g.is_ogee else " 0 "
+        g_spill = f"{g.spill_height:g}" if g.is_ogee else ""
+        g_des = f"{g.design_head:g}" if g.is_ogee else ""
+        lines.append(
+            "IW Gate Name Wd,H,Inv,GCoef,Exp_T,Exp_O,Exp_H,Type,WCoef,Is_Ogee,SpillHt,DesHd,#Openings"
+        )
+        lines.append(
+            f"{g.name:<12s},{g.width:g},{g.height:g},{g.invert:g},{g.gate_coeff:g},"
+            f"{g.exp_trunnion:g},{g.exp_opening:g},{g.exp_head:g}, {g.gate_type} ,"
+            f"{g.weir_coeff:g},{g_ogee},{g_spill},{g_des}, {len(g.stations)} ,"
+            f"{g.trunnion_height:g},{g.orifice_coeff:g}, 0 ,0.8,,0,0,0, 0 "
+        )
+        lines.extend(format_fixed8_lines(g.stations, per_line=10))
+    lines.append("")
+    return lines
+
+
+def _format_lateral_lines(lw: LateralWeirSpec) -> list[str]:
+    """Format a HEC-RAS Type-6 lateral weir block (flow leaving the system)."""
+    if len(lw.crest_x) != len(lw.crest_y):
+        raise ValueError("LateralWeirSpec crest_x/crest_y lengths must match")
+    flat_se = [v for pair in zip(lw.crest_x, lw.crest_y) for v in pair]
+    ws_crit = " 0 " if lw.use_energy else "-1 "
+    return [
+        f"Type RM Length L Ch R = 6 ,{lw.rm:<8s},,,",
+        "BEGIN DESCRIPTION:",
+        lw.description,
+        "END DESCRIPTION:",
+        f"Lateral Weir Pos= {lw.pos} ",
+        "Lateral Weir End=                ,                ,        ,                ",
+        f"Lateral Weir Distance={lw.distance:g}",
+        "Lateral Weir TW Multiple XS=0",
+        f"Lateral Weir WD={lw.weir_width:g}",
+        f"Lateral Weir Coef={lw.weir_coeff:g}",
+        f"Lateral Weir WSCriteria={ws_crit}",
+        "Lateral Weir Flap Gates= 0 ",
+        "Lateral Weir Hagers EQN= 0 ,,,,,",
+        "Lateral Weir SS=0.05,0.05,",
+        f"Lateral Weir Type= {lw.weir_type} ",
+        "Lateral Weir Connection Pos and Dist= 1 ,",
+        f"Lateral Weir SE= {len(lw.crest_x)} ",
+        *format_fixed8_lines(flat_se, per_line=10),
+        "LW Div RC= 0 ,False,",
+        "",
+    ]
+
+
 def write_geometry(
     path: Path,
     title: str,
@@ -385,6 +514,8 @@ def write_geometry(
     sections: Sequence[CrossSection],
     bridges: dict[int, BridgeSpec] | None = None,
     culverts: dict[int, CulvertCrossingSpec] | None = None,
+    inline_weirs: dict[int, InlineWeirSpec] | None = None,
+    lateral_weirs: dict[int, LateralWeirSpec] | None = None,
 ) -> None:
     lines = [
         f"Geom Title={title}",
@@ -456,6 +587,10 @@ def write_geometry(
             lines.extend(_format_bridge_lines(bridges[idx]))
         if culverts and idx in culverts:
             lines.extend(_format_culvert_lines(culverts[idx]))
+        if inline_weirs and idx in inline_weirs:
+            lines.extend(_format_inline_lines(inline_weirs[idx]))
+        if lateral_weirs and idx in lateral_weirs:
+            lines.extend(_format_lateral_lines(lateral_weirs[idx]))
 
     lines.extend(
         [
@@ -476,6 +611,7 @@ def write_flow(
     profile_names: Sequence[str],
     flow_changes: Sequence[tuple[str, Sequence[float]]],
     boundaries: Sequence[BoundarySpec],
+    gate_openings: Sequence[tuple[str, str, Sequence[tuple[float, int]]]] | None = None,
 ) -> None:
     if len(boundaries) != len(profile_names):
         raise ValueError("boundaries length must match profile_names length")
@@ -513,6 +649,16 @@ def write_flow(
             assert bc.dn_val is not None
             lines.append(f"Dn Slope={bc.dn_val:g}")
 
+    if gate_openings:
+        for rm, group_name, per_prof in gate_openings:
+            if len(per_prof) != len(profile_names):
+                raise ValueError(f"Gate opening count for {group_name} does not match profile count")
+            lines.append(
+                f"Gate Openings={river:<16s},{reach:<16s},{rm:<8s},{group_name:<16s}"
+            )
+            flat_open = [v for h, cnt in per_prof for v in (h, float(cnt))]
+            lines.extend(format_fixed8_lines(flat_open, per_line=10))
+
     lines.extend(
         [
             "DSS Import StartDate=",
@@ -541,6 +687,9 @@ def write_plan(
     num_trials: int = 40,
     flow_tol_ratio: float = 0.00001,
     log_level: int = 6,
+    split_flow_tol: float = 0.02,
+    split_flow_ratio: float = 0.02,
+    optimized_weirs: Sequence[tuple[str, str, str]] = (),
 ) -> None:
     regime_line = {
         "Subcritical": "Subcritical Flow",
@@ -566,8 +715,8 @@ def write_plan(
         "Max Error Tol= 0.3 ",
         f"Flow Tol Ratio= {flow_tol_ratio:g} ",
         "Split Flow NTrial= 30 ",
-        "Split Flow Tol= 0.02 ",
-        "Split Flow Ratio= 0.02 ",
+        f"Split Flow Tol= {split_flow_tol:g} ",
+        f"Split Flow Ratio= {split_flow_ratio:g} ",
         f"Log Output Level= {log_level} ",
         f"Friction Slope Method= {friction_method} ",
         "Unsteady Friction Slope Method= 2 ",
@@ -578,6 +727,7 @@ def write_plan(
         f"Global Log Level= {log_level} ",
         "CheckData=True",
         "Encroach Param=-1 ,0,0, 0 ",
+        *[f"Optimized Weir={rv:<16s},{rc:<16s},{rm}" for rv, rc, rm in optimized_weirs],
         "Computation Interval=1HOUR",
         "Output Interval=1HOUR",
         "Instantaneous Interval=1HOUR",
@@ -6837,6 +6987,397 @@ def build_c06(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _build_d_inline_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    inline_weir: InlineWeirSpec,
+    flows: Sequence[float],
+    dn_type: int,
+    dn_val: float | Sequence[float],
+    s0: float = 0.0005,
+    z_down: float = 10.0,
+    gate_openings: Sequence[tuple[str, str, Sequence[tuple[float, int]]]] | None = None,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage D inline structure model on a clean trapezoidal channel."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "WeirChan"
+    reach = "Main"
+    stations = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0]
+    sections: list[CrossSection] = []
+    for idx, rm_val in enumerate(stations):
+        dx = stations[idx] - stations[idx + 1] if idx + 1 < len(stations) else 0.0
+        z = round(z_down + s0 * rm_val, 4)
+        pts = trapezoid_section(z, bottom_width=40.0, side_slope=2.0, depth=40.0)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(rm_val))}",
+                lengths=(dx, dx, dx),
+                sta_elev=pts,
+                mann=[(0.0, 0.030), (80.0, 0.030), (120.0, 0.030)],
+                banks=(80.0, 120.0),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    profile_names = [f"PF {i}" for i in range(1, len(flows) + 1)]
+    dn_vals = [dn_val] * len(flows) if isinstance(dn_val, (int, float)) else list(dn_val)
+    bcs = [BoundarySpec(dn_type=dn_type, dn_val=v) for v in dn_vals]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(
+        project_dir / f"{stem}.g01",
+        title,
+        river,
+        reach,
+        sections,
+        inline_weirs={3: inline_weir},
+    )
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        flow_changes=[(f"{int(round(stations[0]))}", flows)],
+        boundaries=bcs,
+        gate_openings=gate_openings,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    return project_dir
+
+
+def build_d01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D01: Inline weir — broad-crested and ogee, free and submerged."""
+    flows = [150.0, 400.0, 800.0, 1400.0, 2200.0]
+    # At RM 1600, bed z = 10.0 + 0.0005 * 1600 = 10.80 ft; crest at 19.80 ft (P = 9.0 ft)
+    return [
+        _build_d_inline_case(
+            "lad_D01_broad_free",
+            "D01 Broad-Crested Inline Weir, Free Flow",
+            "D01_BrFr",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=2.6,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=False,
+                description="Broad-crested level weir (free)",
+            ),
+            flows=flows,
+            dn_type=3,
+            dn_val=0.0005,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_broad_submerged",
+            "D01 Broad-Crested Notched Inline Weir, Submerged",
+            "D01_BrSb",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=2.6,
+                crest_x=(0.0, 50.0, 54.0, 146.0, 150.0, 200.0),
+                crest_y=(23.80, 23.80, 19.80, 19.80, 23.80, 23.80),
+                is_ogee=False,
+                description="Broad-crested notched weir (submerged)",
+            ),
+            flows=flows,
+            dn_type=1,
+            dn_val=21.50,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_ogee_free",
+            "D01 Ogee Spillway Inline Weir, Free Flow",
+            "D01_OgFr",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=3.90,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=True,
+                spill_height=9.0,
+                design_head=3.5,
+                description="Ogee spillway level weir (free)",
+            ),
+            flows=flows,
+            dn_type=3,
+            dn_val=0.0005,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_ogee_submerged",
+            "D01 Ogee Spillway Inline Weir, Submerged",
+            "D01_OgSb",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=3.90,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=True,
+                spill_height=9.0,
+                design_head=3.5,
+                description="Ogee spillway level weir (submerged)",
+            ),
+            flows=flows,
+            dn_type=1,
+            dn_val=21.50,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_d02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D02: Inline gates — sluice and radial, free/partly/fully submerged, single & multiple openings."""
+    g_sluice = InlineGateSpec(
+        name="Sluice1", width=20.0, height=12.0, invert=15.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(100.0,), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    g_radial = InlineGateSpec(
+        name="Radial1", width=20.0, height=12.0, invert=15.0,
+        gate_coeff=0.80, exp_trunnion=0.16, exp_opening=0.72, exp_head=0.62,
+        gate_type=1, weir_coeff=3.76, is_ogee=True, spill_height=10.0, design_head=10.0,
+        stations=(100.0,), trunnion_height=10.0, orifice_coeff=0.80,
+    )
+    g_multi_sl = InlineGateSpec(
+        name="SluiceGrp", width=12.0, height=10.0, invert=15.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(82.0, 96.0), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    g_multi_rd = InlineGateSpec(
+        name="RadialGrp", width=10.0, height=10.0, invert=15.0,
+        gate_coeff=0.80, exp_trunnion=0.16, exp_opening=0.72, exp_head=0.62,
+        gate_type=1, weir_coeff=3.76, is_ogee=True, spill_height=10.0, design_head=10.0,
+        stations=(110.0, 122.0, 134.0), trunnion_height=10.0, orifice_coeff=0.80,
+    )
+    g_combo = InlineGateSpec(
+        name="BayGates", width=12.0, height=8.0, invert=14.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(90.0, 110.0), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    return [
+        _build_d_inline_case(
+            "lad_D02_sluice_single",
+            "D02 Single Sluice Gate, Free / Partial / Full Submergence",
+            "D02_Sl1",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_sluice,),
+                description="Single sluice gate",
+            ),
+            flows=[350.0, 650.0, 950.0, 950.0, 950.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 21.8, 25.0],
+            gate_openings=[("1560", "Sluice1", [(6.0, 1), (3.8, 1), (3.0, 1), (3.0, 1), (4.5, 1)])],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_radial_single",
+            "D02 Single Radial Gate (Ogee Sill), Free / Partial / Full Submergence",
+            "D02_Rd1",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_radial,),
+                description="Single radial gate on ogee sill",
+            ),
+            flows=[400.0, 800.0, 1200.0, 1200.0, 1200.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 20.5, 24.0],
+            gate_openings=[("1560", "Radial1", [(8.0, 1), (4.8, 1), (4.0, 1), (4.0, 1), (6.0, 1)])],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_multi_openings",
+            "D02 Multi-Group Sluice + Radial Gates, Varying Openings",
+            "D02_Mlt",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_multi_sl, g_multi_rd),
+                description="Multi-group sluice + radial gates",
+            ),
+            flows=[600.0, 1100.0, 1700.0, 2200.0, 2200.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 20.5, 23.0],
+            gate_openings=[
+                ("1560", "SluiceGrp", [(3.0, 1), (3.0, 2), (4.0, 2), (4.0, 2), (5.0, 2)]),
+                ("1560", "RadialGrp", [(3.0, 2), (3.0, 2), (4.0, 3), (4.0, 3), (5.0, 3)]),
+            ],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_gates_and_weir",
+            "D02 Sluice Gates + Overtopping Broad-Crested Weir",
+            "D02_GW",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(21.5, 21.5), gates=(g_combo,),
+                description="Sluice gates with broad-crested weir overtopping",
+            ),
+            flows=[400.0, 800.0, 1400.0, 2200.0, 3000.0],
+            dn_type=3,
+            dn_val=0.0005,
+            gate_openings=[("1560", "BayGates", [(2.5, 2)] * 5)],
+            work_root=work_root,
+        ),
+    ]
+
+
+def _build_d_lateral_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    lateral_weir: LateralWeirSpec,
+    flows: Sequence[float],
+    dn_type: int = 3,
+    dn_val: float = 0.0006,
+    s0: float = 0.0006,
+    z_down: float = 10.0,
+    bottom_width: float = 25.0,
+    side_slope: float = 1.5,
+    mann_n: float = 0.028,
+    length_ratios: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage D lateral weir model with split-flow optimization."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "LatChan"
+    reach = "Main"
+    stations = [2400.0, 2000.0, 1600.0, 1400.0, 1200.0, 1000.0, 600.0, 200.0, 0.0]
+    depth = 35.0
+    lb = side_slope * depth
+    rb = lb + bottom_width
+    sections: list[CrossSection] = []
+    for idx, rm_val in enumerate(stations):
+        dx = stations[idx] - stations[idx + 1] if idx + 1 < len(stations) else 0.0
+        z = round(z_down + s0 * rm_val, 4)
+        pts = trapezoid_section(z, bottom_width=bottom_width, side_slope=side_slope, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(rm_val))}",
+                lengths=(round(dx * length_ratios[0], 3), round(dx * length_ratios[1], 3), round(dx * length_ratios[2], 3)),
+                sta_elev=pts,
+                mann=[(0.0, mann_n), (lb, mann_n), (rb, mann_n)],
+                banks=(lb, rb),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    profile_names = [f"PF {i}" for i in range(1, len(flows) + 1)]
+    bcs = [BoundarySpec(dn_type=dn_type, dn_val=dn_val) for _ in flows]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(
+        project_dir / f"{stem}.g01",
+        title,
+        river,
+        reach,
+        sections,
+        lateral_weirs={2: lateral_weir},
+    )
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        flow_changes=[(f"{int(round(stations[0]))}", flows)],
+        boundaries=bcs,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        split_flow_tol=0.002,
+        split_flow_ratio=0.0005,
+        optimized_weirs=[(river, reach, lateral_weir.rm)],
+    )
+    return project_dir
+
+
+def build_d03(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D03: Lateral weir — water level and energy as the head; flow leaving the river."""
+    return [
+        _build_d_lateral_case(
+            "lad_D03_ws_head",
+            "D03 Lateral Weir, Water Surface Head (Right Bank)",
+            "D03_WS",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=20.0, weir_coeff=2.0,
+                crest_x=(0.0, 150.0), crest_y=(19.2, 19.2),
+                pos=3, use_energy=False, description="Level lateral weir (WS head)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_eg_head",
+            "D03 Lateral Weir, Energy Grade Head (Right Bank)",
+            "D03_EG",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=20.0, weir_coeff=2.0,
+                crest_x=(0.0, 150.0), crest_y=(19.2, 19.2),
+                pos=3, use_energy=True, description="Level lateral weir (EG head)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_multi_xs_sloping",
+            "D03 Multi-Section Sloping/Notched Lateral Weir (WS Head)",
+            "D03_Slp",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=30.0, weir_coeff=2.0,
+                crest_x=(0.0, 120.0, 260.0, 420.0, 500.0),
+                crest_y=(20.8, 19.6, 19.0, 19.4, 20.8),
+                pos=3, use_energy=False, description="Multi-XS sloping lateral weir",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_left_unequal_lengths",
+            "D03 Left-Bank Lateral Weir with Unequal L/Ch/R Lengths (EG Head)",
+            "D03_Lft",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=40.0, weir_coeff=2.2,
+                crest_x=(0.0, 220.0, 400.0),
+                crest_y=(20.6, 20.0, 19.8),
+                pos=0, use_energy=True, description="Left-bank lateral weir (unequal L/Ch/R)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            length_ratios=(1.3, 1.0, 0.8),
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -6873,6 +7414,9 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "C04": build_c04,
     "C05": build_c05,
     "C06": build_c06,
+    "D01": build_d01,
+    "D02": build_d02,
+    "D03": build_d03,
 }
 
 

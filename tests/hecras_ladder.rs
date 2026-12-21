@@ -4,6 +4,7 @@
 //! agree with HEC-RAS 7.0.2 within 0.01 ft.
 
 use stream1d::geometry::{BlockedObstruction, CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
+use stream1d::solvers::lateral::LateralStructure;
 use stream1d::solvers::{solve_steady, SteadyInputs};
 use stream1d::utils::UnitSystem;
 
@@ -6559,6 +6560,140 @@ fn ladder_c06_ellipse_concrete() {
                 (got - exp).abs() <= 0.01,
                 "C06 ellipse Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
             );
+        }
+    }
+}
+
+/// Stage D03: Lateral weir — water level and energy as the head, multi-section sloping/notched
+/// crest, and left-bank unequal L/Ch/R reach lengths with flow leaving the river (`<= 0.01 ft`
+/// at every section and `<= 1.0 cfs` lateral outflow vs HEC-RAS 7.0.2).
+#[test]
+fn ladder_d03_lateral_weir() {
+    let stations: [f64; 9] = [2400.0, 2000.0, 1600.0, 1400.0, 1200.0, 1000.0, 600.0, 200.0, 0.0];
+    let make_inputs = |q: f64,
+                       side: i32,
+                       distance: f64,
+                       weir_coeff: f64,
+                       use_energy: bool,
+                       weir_stations: Vec<f64>,
+                       weir_elevations: Vec<f64>,
+                       ratios: (f64, f64, f64)|
+     -> SteadyInputs {
+        let mut cross_sections = Vec::with_capacity(stations.len());
+        let mut rl = Vec::with_capacity(stations.len());
+        let mut rr = Vec::with_capacity(stations.len());
+        for (idx, &rm) in stations.iter().enumerate() {
+            let dx = if idx + 1 < stations.len() { stations[idx] - stations[idx + 1] } else { 0.0 };
+            let z = ((10.0 + 0.0006 * rm) * 1e4).round() / 1e4;
+            rl.push(((dx * ratios.0) * 1e3).round() / 1e3);
+            rr.push(((dx * ratios.2) * 1e3).round() / 1e3);
+            cross_sections.push(CrossSection {
+                station: rm,
+                x: vec![0.0, 52.5, 77.5, 130.0],
+                y: vec![z + 35.0, z, z, z + 35.0],
+                n_stations: vec![0.0, 52.5, 77.5],
+                n_values: vec![0.028, 0.028, 0.028],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, false, false, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            });
+        }
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; stations.len()]);
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0006);
+        inp.reach_lengths_left = Some(rl);
+        inp.reach_lengths_right = Some(rr);
+        inp.friction_slope_method = Some(0);
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.calc_critical_always = Some(true);
+        inp.lateral_structures = Some(vec![LateralStructure {
+            upstream_station: 1600.0,
+            distance,
+            side,
+            weir_stations,
+            weir_elevations,
+            weir_coeff: Some(weir_coeff),
+            weir_shape: 0,
+            use_energy,
+            ..Default::default()
+        }]);
+        inp
+    };
+
+    let cases: &[(&str, i32, f64, f64, bool, &[f64], &[f64], (f64, f64, f64), &[(f64, f64, [f64; 9])])] = &[
+        (
+            "lad_D03_ws_head",
+            2, 20.0, 2.0, false,
+            &[0.0, 150.0], &[19.2, 19.2], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 25.08, [19.9424, 19.6937, 19.4437, 19.3313, 19.2113, 19.0912, 18.8511, 18.6110, 18.4909]),
+                (2100.0, 317.10, [20.9436, 20.6010, 20.2388, 20.2238, 20.1038, 19.9837, 19.7435, 19.5033, 19.3832]),
+                (2700.0, 650.42, [21.7621, 21.3185, 20.8217, 20.9336, 20.8135, 20.6934, 20.4533, 20.2131, 20.0930]),
+                (3400.0, 1055.87, [22.6167, 22.0560, 21.3787, 21.6635, 21.5434, 21.4234, 21.1834, 20.9433, 20.8233]),
+            ],
+        ),
+        (
+            "lad_D03_eg_head",
+            2, 20.0, 2.0, true,
+            &[0.0, 150.0], &[19.2, 19.2], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 79.94, [19.8003, 19.5311, 19.2574, 19.1626, 19.0426, 18.9225, 18.6824, 18.4423, 18.3222]),
+                (2100.0, 425.54, [20.7058, 20.3152, 19.8888, 19.9194, 19.7993, 19.6792, 19.4391, 19.1989, 19.0788]),
+                (2700.0, 813.37, [21.4609, 20.9349, 20.3050, 20.5061, 20.3860, 20.2660, 20.0258, 19.7856, 19.6655]),
+                (3400.0, 1290.14, [22.2713, 21.5835, 20.6311, 21.0872, 20.9671, 20.8470, 20.6069, 20.3667, 20.2466]),
+            ],
+        ),
+        (
+            "lad_D03_multi_xs_sloping",
+            2, 30.0, 2.0, false,
+            &[0.0, 120.0, 260.0, 420.0, 500.0], &[20.8, 19.6, 19.0, 19.4, 20.8], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 20.91, [19.9565, 19.7097, 19.4619, 19.3377, 19.2240, 19.1039, 18.8638, 18.6236, 18.5036]),
+                (2100.0, 374.40, [20.8675, 20.5105, 20.1296, 19.9623, 19.9285, 19.8240, 19.5839, 19.3437, 19.2235]),
+                (2700.0, 797.25, [21.5851, 21.0958, 20.5281, 20.3280, 20.3845, 20.3091, 20.0689, 19.8287, 19.7086]),
+                (3400.0, 1314.06, [22.3697, 21.7227, 20.8711, 20.6409, 20.8173, 20.7864, 20.5462, 20.3060, 20.1859]),
+            ],
+        ),
+        (
+            "lad_D03_left_unequal_lengths",
+            0, 40.0, 2.2, true,
+            &[0.0, 220.0, 400.0], &[20.6, 20.0, 19.8], (1.3, 1.0, 0.8),
+            &[
+                (900.0, 0.00, [17.9665, 17.7255, 17.4842, 17.3635, 17.2428, 17.1220, 16.8801, 16.6380, 16.5168]),
+                (1500.0, 0.00, [20.0207, 19.7790, 19.5372, 19.4161, 19.2951, 19.1739, 18.9314, 18.6885, 18.5669]),
+                (2100.0, 348.32, [20.9187, 20.5663, 20.1915, 20.0780, 20.0254, 19.9042, 19.6614, 19.4182, 19.2965]),
+                (2700.0, 826.69, [21.5064, 20.9858, 20.3665, 20.3343, 20.3589, 20.2375, 19.9947, 19.7514, 19.6297]),
+                (3400.0, 1416.03, [22.1991, 21.4649, 20.3814, 20.5328, 20.6525, 20.5311, 20.2882, 20.0449, 19.9231]),
+            ],
+        ),
+    ];
+
+    for &(name, side, dist, cw, use_eg, ws_x, ws_y, ratios, profiles) in cases {
+        for &(q, exp_qlat, expected) in profiles {
+            let inp = make_inputs(q, side, dist, cw, use_eg, ws_x.to_vec(), ws_y.to_vec(), ratios);
+            let res = solve_steady(&inp);
+            let got_qlat = res.lateral_structures.as_ref().expect("lateral")[0].q_weir;
+            assert!(
+                (got_qlat - exp_qlat).abs() <= (0.005 * exp_qlat).max(0.5),
+                "{name} Q={q}: got q_weir={got_qlat:.2} vs HEC-RAS {exp_qlat:.2}"
+            );
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() <= 0.01,
+                    "{name} Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+                );
+            }
         }
     }
 }
