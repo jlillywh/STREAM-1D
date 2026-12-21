@@ -1551,6 +1551,7 @@ impl FourSectionBridge<'_> {
         (bd, bu, two)
     }
 
+    #[cfg(test)]
     pub(crate) fn momentum_answer(&self, tailwater: f64, q: f64) -> f64 {
         self.momentum_profile(tailwater, q).2
     }
