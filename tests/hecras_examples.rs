@@ -668,7 +668,7 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
     let project: Project = serde_json::from_str(json).expect("fixture");
     for reach in &project.reaches {
         let (mean_lim, max_lim) = if reach.name.starts_with("Bogue Chitto") {
-            (0.009, 0.035)
+            (0.004, 0.020)
         } else if reach.name.starts_with("Beaver Creek") {
             (0.008, 0.020)
         } else {
@@ -694,6 +694,14 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
                 mean <= mean_lim && max <= max_lim,
                 "{name}: mean {mean:.4} (limit {mean_lim}), max {max:.4} (limit {max_lim})"
             );
+            // Stage F01: Bogue Chitto 2.2x high-flow Energy profiles (P9/P10) retain WSPRO
+            // Section 4 panel-overbank conveyance upstream (actual max 0.0009 / 0.0001 ft).
+            if reach.name.starts_with("Bogue Chitto") && i >= 8 {
+                assert!(
+                    max <= 0.002,
+                    "{name}: high-flow Energy with WSPRO enabled max {max:.4} exceeds 0.002 ft"
+                );
+            }
             assert_eq!(result.bridge_flow_types, Some(profile.bridge_flow_types.clone()), "{name}");
         }
     }
@@ -739,4 +747,60 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
         r_w.wsel[27],
         r_e.wsel[27]
     );
+}
+
+/// Stage F01: HEC-RAS 7.0.2 `B_WEIR` selects the controlling weir face (`BU` vs `BD`) by comparing
+/// face weir flow at `W_TEST = max_weir_crest + 1.0 ft`. On Napa Creek RS 979 (`max_crest = 19.94`,
+/// `W_TEST = 20.94 ft`), `1.5x` (`Q = 6105 cfs`, `EG_2 = 18.101 < 20.94`) selects `BD`, whereas
+/// `2.2x` (`Q = 8954 cfs`, `EG_2 = 21.395 > 20.94`) evaluates both faces as 100% submerged at
+/// `W_TEST` and keeps the default upstream face `BU` (`br_napa_p01_2_2` max drops `0.0366 -> 0.005 ft`).
+#[test]
+fn stage_f_napa_2_2x_controlling_weir_face() {
+    let json = include_str!("../verification/fixtures/hecras_bridge_settings.json");
+    let project: Project = serde_json::from_str(json).expect("fixture");
+    let napa = project
+        .reaches
+        .iter()
+        .find(|r| r.name == "Napa Creek / South Reach (g01)")
+        .expect("Napa g01 reach");
+
+    // 1.5x (Q = 6105 cfs, BD controls at Bridge 979): RS 1002 = 20.2278 ft.
+    let mut p15 = napa.payload.clone();
+    p15.extend(napa.profiles[2].inputs.clone());
+    let r15 = solve_steady(&serde_json::from_value(p15.into()).expect("1.5x inputs"));
+    assert!(
+        (r15.wsel[70] - 20.2278).abs() <= 0.005,
+        "Napa 1.5x RS 1002 got {:.4} ft vs HEC-RAS 20.2278 ft",
+        r15.wsel[70]
+    );
+
+    // 2.2x (Q = 8954 cfs, BU controls at Bridge 979): verified against br_napa_p01_2_2/NAPA.p01.hdf.
+    let mut p22 = napa.payload.clone();
+    p22.insert("flow_rate".into(), serde_json::json!(8954.0));
+    p22.insert("flow_rates".into(), serde_json::json!(vec![8954.0; 80]));
+    p22.insert("downstream_wsel".into(), serde_json::json!(13.0));
+    let r22 = solve_steady(&serde_json::from_value(p22.into()).expect("2.2x inputs"));
+    assert_eq!(
+        r22.bridge_flow_types,
+        Some(vec![
+            "weir".to_string(),
+            "weir".to_string(),
+            "energy".to_string(),
+            "weir".to_string(),
+        ])
+    );
+    for (idx, rs, hec, tol) in [
+        (71, "956", 16.4209, 0.005),
+        (70, "1002", 21.4604, 0.005),
+        (65, "1229", 25.7277, 0.006),
+        (61, "1383", 26.1316, 0.006),
+        (14, "2540", 28.2813, 0.006),
+    ] {
+        let diff = (r22.wsel[idx] - hec).abs();
+        assert!(
+            diff <= tol,
+            "Napa 2.2x RS {rs} (idx {idx}) got {:.4} ft vs HEC-RAS {hec:.4} ft (diff {diff:.4} > {tol})",
+            r22.wsel[idx]
+        );
+    }
 }

@@ -4578,6 +4578,16 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     // A four-section bridge always establishes a subcritical control at its
                     // upstream bounding section for MIX_CHCK specific-force comparison.
                     sub_valid[i] = true;
+                    // In HEC-RAS 7.0.2, whenever WSPRO is configured on a bridge, Section 4
+                    // (approach XS `i - 1`) retains panel-subdivided overbank conveyance for the
+                    // upstream standard step even when high-flow Energy wins over WSPRO.
+                    let bridge_has_wspro = matches!(
+                        inputs.bridge_low_flow_methods.as_ref().and_then(|v| v.get(b_idx)).copied(),
+                        Some(4 | 8 | 9 | 10 | 11)
+                    );
+                    if bridge_has_wspro && i > 0 && !has_structure_at(i - 1) {
+                        wspro_approach_indices.insert(i - 1);
+                    }
                     if let Some(ws_app) = result.wsel_approach {
                         if i > 0 && !has_structure_at(i - 1) {
                             wspro_approach_override = Some((i - 1, ws_app));
@@ -4819,6 +4829,13 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     }
                     sub_wsel[i + 1] = result.wsel;
                     sub_valid[i + 1] = true;
+                    let bridge_has_wspro = matches!(
+                        inputs.bridge_low_flow_methods.as_ref().and_then(|v| v.get(b_idx)).copied(),
+                        Some(4 | 8 | 9 | 10 | 11)
+                    );
+                    if bridge_has_wspro && i + 2 < dm && !has_structure_at(i + 1) {
+                        wspro_approach_indices.insert(i + 2);
+                    }
                     if let Some(ws_app) = result.wsel_approach {
                         if i + 2 < dm && !has_structure_at(i + 1) {
                             wspro_approach_override = Some((i + 2, ws_app));
