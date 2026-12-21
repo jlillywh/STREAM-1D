@@ -281,8 +281,8 @@ pub struct FourSectionBridge<'a> {
     /// Standard-step water-surface convergence tolerance (m), used to mirror HEC-RAS
     /// STDSTPBR's f32 residual tiebreak across ineffective-area branches.
     pub std_step_tol: f64,
-    /// Critical levels found so far, as (section, flow, level). Start empty.
-    pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, f64, f64)>>,
+    /// Critical levels found so far, as `(section, q.to_bits(), level)`. Start empty.
+    pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, u64, f64)>>,
     /// Warning message recorded if a bridge root finder fails to find a valid root and falls back
     /// to critical depth (Audit H-3).
     pub(crate) root_fallback: std::cell::Cell<Option<&'static str>>,
@@ -344,7 +344,20 @@ pub(crate) fn section_force(section: &ReachSection<'_>, wsel: f64) -> Option<Sec
     (area > 1e-5 && conveyance > 1e-9).then_some(SectionForce { area, conveyance, moment: p.moment, beta: p.beta })
 }
 
+/// Maximum cached critical-level entries per `FourSectionBridge` instance (Audit M-4 / L-6).
+const MAX_CRITICAL_LEVEL_ENTRIES: usize = 1024;
+
 impl Props {
+    #[cfg(test)]
+    pub(crate) fn set_test_area(&mut self, area: f64) {
+        self.area = area;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_area(&self) -> f64 {
+        self.area
+    }
+
     pub(crate) fn mix(&self, other: &Props, t: f64) -> Props {
         let f = |a: f64, b: f64| a + t * (b - a);
         Props {
@@ -434,40 +447,114 @@ impl FourSectionBridge<'_> {
         self.face(section).0.xs.y.iter().copied().fold(f64::INFINITY, f64::min)
     }
 
+    /// Returns `true` when the 1 cm memory grid cell `[lo, hi]` contains any elevation
+    /// discontinuity for `section` (low/high deck chords, stepped pier transitions, abutment
+    /// vertices, non-permanent ineffective-area triggers, blocked-obstruction crests, or levee
+    /// crests) so `StructureMemory` evaluates exact properties instead of interpolating across
+    /// the jump (Audit M-4).
+    fn cell_crosses_discontinuity(&self, section: Section, lo: f64, hi: f64) -> bool {
+        let in_cell = |z: f64| z.is_finite() && z >= lo - 1e-6 && z <= hi + 1e-6;
+        let (reach, deck) = self.face(section);
+        if reach.table.levee_left.is_some_and(|(_, z)| z.is_some_and(in_cell))
+            || reach.table.levee_right.is_some_and(|(_, z)| z.is_some_and(in_cell))
+        {
+            return true;
+        }
+        if let Some(flags) = reach.xs.is_overbank.as_ref().filter(|f| f.len() == reach.xs.y.len()) {
+            if let Some(first) = flags.iter().position(|&ob| !ob) {
+                if in_cell(reach.xs.y[first]) {
+                    return true;
+                }
+            }
+            if let Some(last) = flags.iter().rposition(|&ob| !ob) {
+                if in_cell(reach.xs.y[last]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ineff) = reach.xs.ineffective_flow_areas.as_ref() {
+            if ineff
+                .left_blocks
+                .iter()
+                .chain(ineff.right_blocks.iter())
+                .any(|b| !b.permanent && in_cell(b.elevation))
+            {
+                return true;
+            }
+        }
+        if let Some(blocks) = reach.xs.blocked_obstructions.as_ref() {
+            if blocks.iter().any(|b| b.elevations.iter().copied().any(in_cell)) {
+                return true;
+            }
+        }
+        if !matches!(section, Section::Two | Section::Three) {
+            if deck.low.iter().copied().any(in_cell)
+                || deck.high.iter().copied().any(in_cell)
+                || self.min_weir_elevation.is_some_and(in_cell)
+            {
+                return true;
+            }
+            if self
+                .face_piers(section)
+                .iter()
+                .any(|p| p.elevations.iter().copied().any(in_cell))
+            {
+                return true;
+            }
+            if self
+                .abutments
+                .iter()
+                .any(|a| a.elevations.iter().copied().any(in_cell))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn recall(&self, section: Section, moment: bool, wsel: f64, exact: impl Fn(f64) -> Props) -> Props {
         match &self.memory {
-            Some((memory, number)) => memory.props((*number, section, moment), wsel, exact),
+            Some((memory, number)) => memory.props(
+                (*number, section, moment),
+                wsel,
+                |lo, hi| self.cell_crosses_discontinuity(section, lo, hi),
+                exact,
+            ),
             None => exact(wsel),
         }
     }
 
-    fn props(&self, section: Section, wsel: f64) -> Option<Props> {
-        let p = match section {
+    fn exact_props_raw(&self, section: Section, wsel: f64) -> Props {
+        match section {
             Section::Two | Section::Three => {
                 let (reach, _) = self.face(section);
-                let exact = |w: f64| {
-                    let row = geometry_row_at_elevation(reach.table, Some(reach.xs), w, None, None);
-                    Props {
-                        area: flow_area_for_row(&row),
-                        conveyance: row.conveyance,
-                        alpha: row.alpha,
-                        top_width: row.top_width,
-                        ..Props::default()
-                    }
-                };
-                self.recall(section, false, wsel, exact)
+                let row = geometry_row_at_elevation(reach.table, Some(reach.xs), wsel, None, None);
+                Props {
+                    area: flow_area_for_row(&row),
+                    conveyance: row.conveyance,
+                    alpha: row.alpha,
+                    top_width: row.top_width,
+                    ..Props::default()
+                }
             }
             Section::Bu | Section::Bd => {
                 let (reach, deck) = self.face(section);
-                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, false);
-                self.recall(section, false, wsel, exact)
+                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel, false)
             }
             Section::BuOpen | Section::BdOpen => {
                 let (reach, deck) = self.face(section);
-                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, true);
-                self.recall(section, false, wsel, exact)
+                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel, true)
             }
-        };
+        }
+    }
+
+    fn exact_props(&self, section: Section, wsel: f64) -> Option<Props> {
+        let p = self.exact_props_raw(section, wsel);
+        (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
+    }
+
+    fn props(&self, section: Section, wsel: f64) -> Option<Props> {
+        let p = self.recall(section, false, wsel, |w| self.exact_props_raw(section, w));
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
@@ -490,11 +577,15 @@ impl FourSectionBridge<'_> {
     /// Seed a pre-computed critical water surface elevation (for example from the reach's
     /// parabolic critical-depth sweep at bounding sections `Two` and `Three`).
     pub(crate) fn seed_critical(&self, section: Section, q: f64, level: f64) {
+        let q_bits = q.to_bits();
         let mut levels = self.critical_levels.borrow_mut();
-        if let Some(entry) = levels.iter_mut().find(|k| k.0 == section && k.1 == q) {
+        if let Some(entry) = levels.iter_mut().find(|k| k.0 == section && k.1 == q_bits) {
             entry.2 = level;
         } else {
-            levels.push((section, q, level));
+            if levels.len() >= MAX_CRITICAL_LEVEL_ENTRIES {
+                levels.clear();
+            }
+            levels.push((section, q_bits, level));
         }
     }
 
@@ -503,10 +594,20 @@ impl FourSectionBridge<'_> {
     /// section using smooth interior minima so the low-chord lid step does not create a false
     /// cliff minimum.
     fn critical(&self, section: Section, q: f64) -> f64 {
-        let known = self.critical_levels.borrow().iter().find(|k| k.0 == section && k.1 == q).map(|k| k.2);
+        let q_bits = q.to_bits();
+        let known = self
+            .critical_levels
+            .borrow()
+            .iter()
+            .find(|k| k.0 == section && k.1 == q_bits)
+            .map(|k| k.2);
         known.unwrap_or_else(|| {
             let level = self.find_critical(section, q);
-            self.critical_levels.borrow_mut().push((section, q, level));
+            let mut levels = self.critical_levels.borrow_mut();
+            if levels.len() >= MAX_CRITICAL_LEVEL_ENTRIES {
+                levels.clear();
+            }
+            levels.push((section, q_bits, level));
             level
         })
     }
@@ -524,17 +625,20 @@ impl FourSectionBridge<'_> {
         let energy = |w: f64| {
             self.props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
         };
+        let exact_energy = |w: f64| {
+            self.exact_props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
+        };
         let refine_min = |mut low: f64, mut high: f64| -> (f64, f64) {
             while high - low > 1e-7 {
                 let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
-                if energy(a) < energy(b) {
+                if exact_energy(a) < exact_energy(b) {
                     high = b;
                 } else {
                     low = a;
                 }
             }
             let w = 0.5 * (low + high);
-            (w, energy(w))
+            (w, exact_energy(w))
         };
 
         // For full bridge faces (`Bu`/`Bd`), water contacting the underside of the deck creates a
@@ -969,7 +1073,7 @@ impl FourSectionBridge<'_> {
     /// channel bed slope calculation for the momentum weight term (`W_x`).
     fn momentum_bed_elevation(&self, section: Section, q: f64) -> f64 {
         let wc = self.critical(section, q);
-        if let Some(p) = self.props(section, wc) {
+        if let Some(p) = self.exact_props(section, wc) {
             if p.wetted_width > 1e-9 {
                 return wc - p.area / p.wetted_width;
             }
