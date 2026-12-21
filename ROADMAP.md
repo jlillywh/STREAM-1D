@@ -103,8 +103,12 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Active
 
-1. **Stage G / Unsteady parity (`night/ladder`):** **COMPLETE (`7/7` gates `G01`–`G07`, `22/22` base + `66/66` unseen `<= 0.01 ft`, `0.0000%` volErr)** — pushed on `night/ladder`, ready for CEO approval to open PR #73 into `main`.
-2. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during CEO's combined site-wide release; zero website edits until release ships.
+1. **PR #73 (`night/ladder` -> `main`, `652de3c`):** Open at `https://github.com/jlillywh/STREAM-1D/pull/73` (Stage G `G01`–`G07` complete, `22/22` base + `66/66` unseen `<= 0.01 ft`, `0.0000%` volErr); `3/4` GitHub CI checks green (`test-and-coverage` running); waiting on CEO merge approval.
+2. **Stage F example-project edges (`feat/stage-f-edges`, `87ecff0`):**
+   - **Bogue Chitto 2.2x (SOLVED):** Retains WSPRO Section 4 panel-overbank conveyance upstream even when high-flow Energy controls (`P9`: `0.0335 -> 0.0009 ft`, `P10`: `0.0142 -> 0.0001 ft`; bounds tightened `(0.009, 0.035) -> (0.004, 0.020)`, P9/P10 `<= 0.002 ft`).
+   - **Napa Creek 2.2x (SOLVED):** Matched HEC-RAS 7.0.2 `B_WEIR` controlling-face check (`W_TEST = max_weir_crest + 1.0 ft`; `br_napa_p01_2_2` & `br_napa_p02_2_2` `0.0366 -> 0.005 ft` while keeping Napa `1.5x` & Baxter `Tule Creek` green; regression test `stage_f_napa_2_2x_controlling_weir_face` added).
+   - **Critical Creek 0.9x & Wailupe remaining > 0.10 ft edges (AUDITED):** All four proven from HEC-RAS 7.0.2 level-6 logs to be genuine HEC-RAS tolerance/secant/N=20 knife-edges (`hold_0_9` RS `7.8`, `w1_2 P1` RS `.6` 4200 vs 4210 cfs `CRIT_SEC` low-chord flip, `w0_9 P2` RS `.467143` `0.0101` vs `0.0099 ft` flat-slope edge, `w1_5 P1` RS `.84` `N=20` fallback); zero tolerances loosened.
+3. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during CEO's combined site-wide release; zero website edits until release ships.
 
 ## Next (Priority Order)
 
@@ -127,4 +131,5 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-None. (Q1–Q5 from 2026-12-20/21 were approved and completed.)
+1. **Merge PR #73 (`night/ladder` -> `main`) once GitHub CI is green?** **Recommendation: Yes.**
+   Details: PR #73 (`https://github.com/jlillywh/STREAM-1D/pull/73`, head `652de3c`) lands Stage G (`G01`–`G07`) unsteady-flow HEC-RAS 7.0.2 parity (`22/22` base + `66/66` unseen cases `<= 0.01 ft`, `0.0000%` volume error, all local Rust/Python suites green, `.agy/limits.py` `raised 0`); does not touch the frozen website repo.
