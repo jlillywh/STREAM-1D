@@ -5808,3 +5808,211 @@ fn audit_h4_default_tolerances_a02_deep_a13_a14_and_stage_b() {
         assert!((got - e).abs() <= 0.01, "H-4 B13 default-tol sec {i}: got {got:.4}, exp {e:.4}");
     }
 }
+
+/// Audit M-1: Verify HEC-RAS 7.0.2 `B_D_M` weight-off rerun (0.0 ft drop) and `B_D_END`
+/// momentum-to-energy fallback (`HEC_MOMENTUM_STEP_DROP_TOL_FT = 0.03 ft`) on the B07 narrow
+/// sloping-abutment bridge across the exact transition sweep (`Q = 1300..2050 cfs`), both with
+/// and without `Add Weight`.
+#[test]
+fn audit_m1_momentum_weight_rerun_and_b_d_end_threshold() {
+    let run_case = |q: f64, add_weight: bool| {
+        let mut inp = stage_b_a05_bridge_inputs(q, 116.0, 208.0, 2);
+        inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+        inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+        inp.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+        inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+        inp.bridge_abutment_left_top_profile_stations = Some(vec![vec![116.0, 140.0]]);
+        inp.bridge_abutment_left_top_profile_elevations = Some(vec![vec![41.0, 15.9]]);
+        inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![184.0, 208.0]]);
+        inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![15.9, 41.0]]);
+        inp.bridge_pier_drag_coeffs = Some(vec![2.0]);
+        inp.bridge_momentum_add_friction = Some(vec![true]);
+        inp.bridge_momentum_add_weight = Some(vec![add_weight]);
+        solve_steady(&inp)
+    };
+    // Verified against HEC-RAS 7.0.2 level-6 `probe_m1_wt` / `probe_m1_nowt` (RS 1600 = idx 3):
+    // - Q=1300: Add Weight kept (18.3721 vs 18.4234 without weight).
+    // - Q=1450: Add Weight triggers B_D_M weight-off rerun -> both match 18.6684 (MOMENTUM).
+    // - Q=1600, 1750: dEG_3 = -0.01..-0.02 ft -> MOMENTUM kept (18.8988, 19.1174).
+    // - Q=1900, 2050: dEG_3 <= -0.03 ft -> B_D_END falls back to ENERGY (19.5789, 19.8255).
+    let expected_wt: &[(f64, f64, bool)] = &[
+        (1300.0, 18.3721, false),
+        (1450.0, 18.6684, false),
+        (1600.0, 18.8988, false),
+        (1750.0, 19.1174, false),
+        (1900.0, 19.5789, true),
+        (2050.0, 19.8255, true),
+    ];
+    let expected_nowt: &[(f64, f64, bool)] = &[
+        (1300.0, 18.4234, false),
+        (1450.0, 18.6684, false),
+        (1600.0, 18.8988, false),
+        (1750.0, 19.1174, false),
+        (1900.0, 19.5789, true),
+        (2050.0, 19.8255, true),
+    ];
+    for &(q, exp_w2, expect_fallback) in expected_wt {
+        let res = run_case(q, true);
+        let diff = (res.wsel[3] - exp_w2).abs();
+        assert!(diff <= 0.01, "M-1 wt=true Q={q}: got {:.4}, exp {exp_w2:.4} (diff {diff:.4})", res.wsel[3]);
+        let warned = res.warnings.iter().any(|w| w.contains("momentum") && w.contains("energy"));
+        assert_eq!(warned, expect_fallback, "M-1 wt=true Q={q}: fallback warning={warned}, exp={expect_fallback}");
+    }
+    for &(q, exp_w2, expect_fallback) in expected_nowt {
+        let res = run_case(q, false);
+        let diff = (res.wsel[3] - exp_w2).abs();
+        assert!(diff <= 0.01, "M-1 wt=false Q={q}: got {:.4}, exp {exp_w2:.4} (diff {diff:.4})", res.wsel[3]);
+        let warned = res.warnings.iter().any(|w| w.contains("momentum") && w.contains("energy"));
+        assert_eq!(warned, expect_fallback, "M-1 wt=false Q={q}: fallback warning={warned}, exp={expect_fallback}");
+    }
+}
+
+/// Audit M-2: A 2 ft bed rise over 50 ft at low flow into a section with ineffective areas
+/// (both standard cross-section ineffective areas and legacy bridge-adjacent ineffective overrides)
+/// must never place a subcritical water level below critical depth (`wsel >= ws_crit`), matching
+/// HEC-RAS 7.0.2 (`probe_m2_nonperm` and `probe_m2_perm`) within 0.01 ft.
+#[test]
+fn audit_m2_ineffective_bed_rise_never_below_critical() {
+    let make_xs = |sta: f64, z0: f64, ineff: Option<IneffectiveFlowAreas>| CrossSection {
+        station: sta,
+        x: vec![0.0, 20.0, 120.0, 220.0, 230.0, 260.0, 270.0, 370.0, 470.0, 490.0],
+        y: vec![
+            z0 + 50.0, z0 + 7.5, z0 + 6.0, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 6.0, z0 + 7.5, z0 + 50.0,
+        ],
+        n_stations: vec![0.0, 220.0, 270.0],
+        n_values: vec![0.06, 0.03, 0.06],
+        unit_system: UnitSystem::USCustomary,
+        is_overbank: Some(vec![true, true, true, false, false, false, false, true, true, true]),
+        blocked_obstructions: None,
+        coeff_contraction: Some(0.1),
+        coeff_expansion: Some(0.3),
+        ineffective_flow_areas: ineff,
+        guide_banks: None,
+    };
+    let cases: &[(bool, &[(f64, f64, f64)])] = &[
+        // (permanent, &[(Q, HEC-RAS RS 1050 WSEL, HEC-RAS RS 1050 crit)])
+        (false, &[
+            (50.0, 102.4377, 102.4377),
+            (150.0, 102.9032, 102.9032),
+            (400.0, 103.7014, 103.7014),
+            (1000.0, 105.0321, 105.0321),
+            (2500.0, 107.2681, 107.2681),
+        ]),
+        (true, &[
+            (50.0, 102.4367, 102.4367),
+            (150.0, 102.8993, 102.8993),
+            (400.0, 103.6971, 103.6971),
+            (1000.0, 105.0300, 105.0300),
+            (2500.0, 107.2626, 107.2626),
+        ]),
+    ];
+    for &(permanent, profiles) in cases {
+        let ineff = IneffectiveFlowAreas {
+            left_blocks: vec![
+                IneffectiveBlock {
+                    station: 220.0,
+                    elevation: 112.0,
+                    start: None,
+                    permanent,
+                },
+                IneffectiveBlock {
+                    station: 490.0,
+                    elevation: 112.0,
+                    start: Some(270.0),
+                    permanent,
+                },
+            ],
+            right_blocks: vec![],
+        };
+        let secs = vec![
+            make_xs(1200.0, 102.2, None),
+            make_xs(1100.0, 102.1, None),
+            make_xs(1050.0, 102.0, Some(ineff)),
+            make_xs(1000.0, 100.0, None),
+            make_xs(800.0, 99.8, None),
+        ];
+        for &(q, exp_ws, exp_crit) in profiles {
+            let mut inp = SteadyInputs::default();
+            inp.flow_rate = q;
+            inp.downstream_wsel = Some(101.0);
+            inp.cross_sections = secs.clone();
+            inp.std_step_tol = Some(0.0001);
+            inp.critical_tol = Some(0.0001);
+            inp.max_std_step_trials = Some(40);
+            let res = solve_steady(&inp);
+            assert!(
+                res.wsel[2] >= res.critical_wsel[2] - 1e-4,
+                "M-2 perm={permanent} Q={q}: RS 1050 wsel {:.4} < crit {:.4}",
+                res.wsel[2], res.critical_wsel[2]
+            );
+            assert!(
+                (res.wsel[2] - exp_ws).abs() <= 0.01,
+                "M-2 perm={permanent} Q={q}: RS 1050 got {:.4}, HEC-RAS {exp_ws:.4} (crit {exp_crit:.4})",
+                res.wsel[2]
+            );
+        }
+    }
+    // Also verify legacy bridge-adjacent `structure_ineffective` override (`has_ineff_override`)
+    // on a 2 ft bed rise never places a subcritical water level below critical depth.
+    let mut legacy = SteadyInputs::default();
+    legacy.flow_rate = 150.0;
+    legacy.downstream_wsel = Some(101.0);
+    legacy.cross_sections = vec![
+        make_xs(1200.0, 102.2, None),
+        make_xs(1100.0, 102.1, None),
+        make_xs(1050.0, 102.0, None),
+        make_xs(1000.0, 100.0, None),
+        make_xs(800.0, 99.8, None),
+    ];
+    legacy.bridge_stations = Some(vec![1150.0]);
+    legacy.bridge_lengths = Some(vec![20.0]);
+    legacy.bridge_high_chords = Some(vec![125.0]);
+    legacy.bridge_low_chords = Some(vec![122.0]);
+    legacy.bridge_computation_methods = Some(vec![0]);
+    legacy.bridge_ineffective_left_stations = Some(vec![vec![220.0]]);
+    legacy.bridge_ineffective_left_elevations = Some(vec![vec![112.0]]);
+    legacy.bridge_ineffective_right_stations = Some(vec![vec![270.0]]);
+    legacy.bridge_ineffective_right_elevations = Some(vec![vec![112.0]]);
+    let res_legacy = solve_steady(&legacy);
+    for i in 0..res_legacy.wsel.len() {
+        assert!(
+            res_legacy.wsel[i] >= res_legacy.critical_wsel[i] - 1e-3,
+            "M-2 legacy ineff override sec {i}: wsel {:.4} < crit {:.4}",
+            res_legacy.wsel[i], res_legacy.critical_wsel[i]
+        );
+    }
+}
+
+/// Audit M-5: Verify Yarnell Eq. 5-8 on compound overbank flow with `alpha_2 = 1.30..1.86`
+/// (`lad_B04_yarnell_wide_k105` P2–P5) matches HEC-RAS 7.0.2 within `0.005 ft` (confirming
+/// `alpha_2` enters `omega` while the outer multiplier is plain `V_2^2 / 2g`).
+#[test]
+fn audit_m5_yarnell_overbank_alpha_matches_hecras() {
+    // HEC-RAS 7.0.2 `lad_B04_yarnell_wide_k105` (RS 1520 alpha = 1.300, 1.860, 1.817, 1.736):
+    let cases: &[(f64, f64, f64)] = &[
+        // (Q, HEC-RAS RS 1600 WSEL, HEC-RAS RS 1520 WSEL)
+        (600.0, 16.5861, 16.5430),
+        (1800.0, 18.9751, 18.9382),
+        (4500.0, 21.7158, 21.6337),
+        (9000.0, 24.9173, 24.7594),
+    ];
+    for &(q, exp_w2, exp_w3) in cases {
+        let mut inp = stage_b_a05_bridge_inputs(q, 100.0, 234.0, 1);
+        inp.bridge_pier_stations = Some(vec![vec![156.0]]);
+        inp.bridge_pier_stations_downstream = Some(vec![vec![156.0]]);
+        inp.bridge_pier_width_elevations = Some(vec![vec![vec![5.0, 45.0]]]);
+        inp.bridge_pier_width_values = Some(vec![vec![vec![6.0, 6.0]]]);
+        inp.bridge_yarnell_coeffs = Some(vec![1.05]);
+        let res = solve_steady(&inp);
+        assert!(
+            (res.wsel[4] - exp_w3).abs() <= 0.005,
+            "M-5 Yarnell overbank Q={q} RS 1520: got {:.4}, exp {exp_w3:.4}",
+            res.wsel[4]
+        );
+        assert!(
+            (res.wsel[3] - exp_w2).abs() <= 0.005,
+            "M-5 Yarnell overbank Q={q} RS 1600 (alpha>1.3): got {:.4}, exp {exp_w2:.4}",
+            res.wsel[3]
+        );
+    }
+}

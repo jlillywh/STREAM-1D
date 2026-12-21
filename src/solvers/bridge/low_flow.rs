@@ -249,8 +249,11 @@ pub fn classify_low_flow(
 /// `H = 2 K (K + 10 omega - 0.6) (alpha + 15 alpha^4) * V_2^2 / (2g)`
 /// where:
 /// - `alpha = A_p / (A_open_net + A_p)` is the obstructed pier fraction of the gross opening area,
-/// - `omega = (alpha_2 * V_2^2 / 2g) / (A_2 / T_2)` uses hydraulic depth `A_2 / T_2` at Section 2
-///   (falling back to `ds_max_depth_m` only when `ds_top_width_m <= 1e-6`).
+/// - `omega = (alpha_2 * V_2^2 / 2g) / (A_2 / T_2)` uses velocity-weighted head and hydraulic depth
+///   `A_2 / T_2` at Section 2 (falling back to `ds_max_depth_m` only when `ds_top_width_m <= 1e-6`),
+/// - the outer multiplier is plain `V_2^2 / 2g` (without `alpha_2`), verified against HEC-RAS 7.0.2
+///   on compound overbank flow (`lad_B04_yarnell_wide_k105`, `alpha_2 = 1.30..1.86`: matches within
+///   `0.002 ft`, whereas including `alpha_2` outside is +75% high and omitting it in `omega` is -30% low).
 pub(crate) fn yarnell_head_loss_eq_5_8(
     q_metric: f64,
     pier_area_m2: f64,

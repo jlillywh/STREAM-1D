@@ -2147,8 +2147,12 @@ fn solve_step_varying_flow_outcome_with_options(
     let d_prev = (y1 - z1_min).max(0.0);
 
     let has_ineff_override = ineffective2.is_some_and(|i| i.is_configured());
+    // Audit M-2: subcritical floor must never drop below `ws_crit` onto the supercritical branch
+    // even when a legacy bridge ineffective-area override is active. Verified against HEC-RAS 7.0.2
+    // on a 2 ft bed rise over 50 ft at low flow (both permanent and non-permanent ineffective areas
+    // hold `wsel >= ws_crit`, including when `y1 < ws_crit` and when `y1 > ws_crit`).
     let subcritical_floor = if has_ineff_override {
-        y1.max(z2_min + 1e-5)
+        ws_crit.max(z2_min + 1e-5)
     } else {
         ws_crit
     };

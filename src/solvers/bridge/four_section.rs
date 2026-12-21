@@ -11,7 +11,7 @@ use crate::geometry::{
     CrossSection, GeometryTable,
 };
 use crate::solvers::steady::FrictionSlopeMethod;
-use crate::utils::G_METRIC;
+use crate::utils::{FT_TO_M, G_METRIC};
 
 use super::high_flow::{bradley_weir_submergence_factor, effective_weir_submergence};
 use super::low_flow::yarnell_head_loss_eq_5_8;
@@ -23,6 +23,23 @@ use super::wspro::{
 
 /// Step used to find the first water level that balances, as a share of the search range.
 const SEARCH_STEPS: usize = 400;
+
+/// HEC-RAS `B_D_M` weight-off rerun threshold (m): when `Add Weight` is enabled and any bridge
+/// momentum step (`Three -> Bd -> Bu -> Two`) shows an upstream energy drop (< 0.0 ft), HEC-RAS
+/// disables the weight term and re-runs `B_MOMENT` once. Verified on level-6 `B_D_M` logs of the
+/// B07 narrow sloping-abutment bridge (`Q=1400` keeps weight with 1 `B_MOMENT` call; `Q=1420`
+/// triggers 2 `B_MOMENT` calls and matches `Add Weight = off`).
+const HEC_MOMENTUM_WEIGHT_DROP_TOL_M: f64 = 1e-9;
+
+/// HEC-RAS `B_D_END` per-step momentum energy-drop tolerance (0.03 ft): after any weight-off
+/// rerun, HEC-RAS keeps the momentum profile if total energy does not drop across the bridge
+/// (`EG_Two >= EG_Three`) and no individual step drops by more than `0.03 ft`; otherwise it
+/// defaults to the Energy (Standard Step) solution. Verified on level-6 `B_D_M`/`B_D_END` sweeps
+/// of the B07 narrow sloping-abutment bridge with and without `Add Weight`: `Q=1750..1875`
+/// (`dEG_3 = -0.020..-0.029 ft`) keep `MOMENTUM`, while `Q=1890` (`dEG_3 <= -0.030 ft`) switches
+/// to `ENERGY` (`19.5623 ft` vs momentum `19.31 ft`).
+const HEC_MOMENTUM_STEP_DROP_TOL_FT: f64 = 0.03;
+const HEC_MOMENTUM_STEP_DROP_TOL_M: f64 = HEC_MOMENTUM_STEP_DROP_TOL_FT * FT_TO_M;
 
 /// Deck and roadway outline across one face, in cross-section stations.
 #[derive(Debug, Clone, Default)]
@@ -1345,7 +1362,10 @@ impl FourSectionBridge<'_> {
             let eg_bd = self.energy_grade(Section::Bd, bd, q);
             let eg_bu = self.energy_grade(Section::Bu, bu, q);
             let eg_two = self.energy_grade(Section::Two, two, q);
-            if eg_bd < eg_three - 1e-9 || eg_bu < eg_bd - 1e-9 || eg_two < eg_bu - 1e-9 {
+            if eg_bd < eg_three - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+                || eg_bu < eg_bd - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+                || eg_two < eg_bu - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+            {
                 return pass(false);
             }
         }
@@ -1976,27 +1996,32 @@ impl FourSectionBridge<'_> {
         ))
     }
 
-    /// Checks HEC-RAS's B_D_END momentum energy-monotonicity criterion: total energy must not
-    /// decrease across the bridge (`Two >= Three`) or drop significantly on any individual step
-    /// (`Three -> Bd -> Bu -> Two`, within HEC-RAS's ~0.03 ft / 0.0091 m step tolerance).
+    /// Checks HEC-RAS's `B_D_END` momentum energy-monotonicity criterion: total energy must not
+    /// decrease across the bridge (`Two >= Three`) or drop by more than
+    /// `HEC_MOMENTUM_STEP_DROP_TOL_FT` (`0.03 ft`) on any individual step (`Three -> Bd -> Bu -> Two`).
     fn momentum_energy_valid(&self, tailwater: f64, bd: f64, bu: f64, two: f64, q: f64) -> bool {
-        const STEP_DROP_TOL_M: f64 = 0.03 * 0.3048;
         let eg_three = self.energy_grade(Section::Three, tailwater, q);
         let eg_bd = self.energy_grade(Section::Bd, bd, q);
         let eg_bu = self.energy_grade(Section::Bu, bu, q);
         let eg_two = self.energy_grade(Section::Two, two, q);
         eg_two >= eg_three - 1e-6
-            && eg_bd >= eg_three - STEP_DROP_TOL_M
-            && eg_bu >= eg_bd - STEP_DROP_TOL_M
-            && eg_two >= eg_bu - STEP_DROP_TOL_M
+            && eg_bd >= eg_three - HEC_MOMENTUM_STEP_DROP_TOL_M
+            && eg_bu >= eg_bd - HEC_MOMENTUM_STEP_DROP_TOL_M
+            && eg_two >= eg_bu - HEC_MOMENTUM_STEP_DROP_TOL_M
     }
 
+    /// Evaluates the requested low-flow bridge method.
+    ///
+    /// Returns `(internal_faces, ws_two, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method)`.
+    /// `internal_faces` is `Some((bd, bu))` for methods that compute internal bridge-face levels
+    /// (Energy, Momentum, WSPRO) and `None` for Yarnell, matching HEC-RAS `B_YARNEL`/`.O01` where
+    /// BU/BD are left blank because Yarnell solves Section 3 -> Section 2 directly (Audit M-5).
     fn low_flow_choice_detail(
         &self,
         tailwater: f64,
         q: f64,
         mixed: bool,
-    ) -> (f64, f64, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
+    ) -> (Option<(f64, f64)>, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
         let crit_bd = self.critical(Section::Bd, q);
@@ -2014,10 +2039,10 @@ impl FourSectionBridge<'_> {
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
                     {
-                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                        return (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
-                (bd, bu, two, false, false, None, None, None)
+                (Some((bd, bu)), two, false, false, None, None, None)
             }
             LowFlowChoice::Momentum => {
                 // Per HEC-RAS Ch. 5 (B_D_END), if the momentum balance still produces an energy
@@ -2026,9 +2051,9 @@ impl FourSectionBridge<'_> {
                 let (bd, bu, two) = self.momentum_profile_for_regime(tailwater, q, mixed);
                 if !self.momentum_energy_valid(tailwater, bd, bu, two, q) {
                     let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                    (bd_e, bu_e, two_e, false, false, None, None, Some(("momentum", "energy")))
+                    (Some((bd_e, bu_e)), two_e, false, false, None, None, Some(("momentum", "energy")))
                 } else {
-                    (bd, bu, two, true, false, None, None, None)
+                    (Some((bd, bu)), two, true, false, None, None, None)
                 }
             }
             LowFlowChoice::Yarnell => {
@@ -2044,27 +2069,27 @@ impl FourSectionBridge<'_> {
                         && eg_m < self.min_weir_elevation()
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
                     {
-                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                        return (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
                 if let Some(y) = self.yarnell_answer(tailwater, q) {
-                    (tailwater, tailwater, y, false, false, None, None, None)
+                    (None, y, false, false, None, None, None)
                 } else {
                     let (bd, bu, two) = self.energy_profile(tailwater, q);
-                    (bd, bu, two, false, false, None, None, Some(("Yarnell", "energy")))
+                    (Some((bd, bu)), two, false, false, None, None, Some(("Yarnell", "energy")))
                 }
             }
             LowFlowChoice::Wspro => {
                 if let Some((bd, bu, two, down, app)) = self.wspro_profile(tailwater, q) {
-                    (bd, bu, two, false, true, down, app, None)
+                    (Some((bd, bu)), two, false, true, down, app, None)
                 } else {
                     let (bd, bu, two) = self.energy_profile(tailwater, q);
-                    (bd, bu, two, false, false, None, None, Some(("WSPRO", "energy")))
+                    (Some((bd, bu)), two, false, false, None, None, Some(("WSPRO", "energy")))
                 }
             }
             LowFlowChoice::Highest { momentum, yarnell, wspro } => {
                 let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                let mut best = (bd_e, bu_e, two_e, false, false, None, None, None);
+                let mut best = (Some((bd_e, bu_e)), two_e, false, false, None, None, None);
                 if momentum {
                     let (bd_m, bu_m, two_m) = self.momentum_profile_for_regime(tailwater, q, mixed);
                     let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
@@ -2074,26 +2099,27 @@ impl FourSectionBridge<'_> {
                     let class_b_m = valid_m
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4);
-                    if class_b_m || (valid_m && two_m > best.2) {
-                        best = (bd_m, bu_m, two_m, true, false, None, None, None);
+                    if class_b_m || (valid_m && two_m > best.1) {
+                        best = (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
-                let class_b_locked = best.3
-                    && best.1 < deck_low
-                    && (best.1 <= crit_bu + 1e-4 || best.0 <= crit_bd + 1e-4);
+                let class_b_locked = best.2
+                    && best.0.is_some_and(|(bd, bu)| {
+                        bu < deck_low && (bu <= crit_bu + 1e-4 || bd <= crit_bd + 1e-4)
+                    });
                 if yarnell && !class_b_locked {
                     if let Some(y) = self.yarnell_answer(tailwater, q) {
-                        if y > best.2 {
-                            best = (tailwater, tailwater, y, false, false, None, None, None);
+                        if y > best.1 {
+                            best = (None, y, false, false, None, None, None);
                         }
                     }
                 }
                 if wspro && !class_b_locked {
                     if let Some((bd_w, bu_w, two_w, down_w, app_w)) = self.wspro_profile(tailwater, q) {
                         let eg_w = self.energy_grade(Section::Two, two_w, q);
-                        let eg_best = self.energy_grade(Section::Two, best.2, q);
+                        let eg_best = self.energy_grade(Section::Two, best.1, q);
                         if eg_w > eg_best {
-                            best = (bd_w, bu_w, two_w, false, true, down_w, app_w, None);
+                            best = (Some((bd_w, bu_w)), two_w, false, true, down_w, app_w, None);
                         }
                     }
                 }
@@ -2103,7 +2129,7 @@ impl FourSectionBridge<'_> {
     }
 
     fn low_flow_answer(&self, tailwater: f64, q: f64) -> f64 {
-        self.low_flow_choice_detail(tailwater, q, false).2
+        self.low_flow_choice_detail(tailwater, q, false).1
     }
 
     /// Properties of the opening under the deck, full to the highest low chord. Water over the
@@ -2466,7 +2492,7 @@ impl FourSectionBridge<'_> {
         mixed_flow: bool,
     ) -> FourSectionResult {
         self.root_fallback.set(None);
-        let (bd_low, bu_low, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
+        let (internal_faces, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
             self.low_flow_choice_detail(tailwater, q, mixed_flow);
         let low_fallback = self.root_fallback.get();
         let low_energy = self.energy_grade(Section::Two, low, q);
@@ -2475,7 +2501,9 @@ impl FourSectionBridge<'_> {
         let crit_bd = self.critical(Section::Bd, q);
         let critical = crit_bd.max(crit_bu);
         let low_super_exit = if mixed_flow && !used_wspro {
-            self.mixed_downstream_exit(tailwater, q, bd_low, bu_low, used_momentum)
+            internal_faces.and_then(|(bd_low, bu_low)| {
+                self.mixed_downstream_exit(tailwater, q, bd_low, bu_low, used_momentum)
+            })
         } else {
             None
         };
@@ -2509,11 +2537,13 @@ impl FourSectionBridge<'_> {
             // When the opening and upstream section remain below the low chord (e.g. Putah Creek
             // Class B Momentum or Bogue Chitto 1.5x P2 WSPRO), HEC-RAS keeps the low-flow answer.
             let deck_low_bd = self.low_chord_max(Section::Bd);
-            if used_momentum && bu_low < deck_low && bd_low < deck_low_bd {
-                return low_result;
-            }
-            if used_wspro && low < deck_low && bu_low < deck_low && bd_low < deck_low_bd {
-                return low_result;
+            if let Some((bd_low, bu_low)) = internal_faces {
+                if used_momentum && bu_low < deck_low && bd_low < deck_low_bd {
+                    return low_result;
+                }
+                if used_wspro && low < deck_low && bu_low < deck_low && bd_low < deck_low_bd {
+                    return low_result;
+                }
             }
             self.root_fallback.set(None);
             let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
@@ -5091,5 +5121,31 @@ mod tests {
             br_warn.root_fallback.get().is_some(),
             "expected fallback warning when level_for_energy falls back to critical depth"
         );
+    }
+
+    /// Audit M-5: Yarnell solves Section 3 -> Section 2 directly without fabricating internal
+    /// BU/BD levels (`internal_faces == None`, matching HEC-RAS `B_YARNEL` / `.O01` BLANK BU/BD).
+    #[test]
+    fn audit_m5_yarnell_returns_blank_internal_faces() {
+        let (xs_u, tab_u) = make_sloping_roadway_xs(100.0, None);
+        let (xs_d, tab_d) = make_sloping_roadway_xs(0.0, None);
+        let mut br = make_bridge(
+            ReachSection { xs: &xs_u, table: &tab_u },
+            ReachSection { xs: &xs_d, table: &tab_d },
+            LowFlowChoice::Yarnell,
+            false,
+        );
+        br.piers = vec![FacePier {
+            station: 15.0,
+            elevations: vec![0.0, 10.0],
+            widths: vec![1.0, 1.0],
+        }];
+        let detail = br.low_flow_choice_detail(4.0, 20.0, false);
+        assert!(
+            detail.0.is_none(),
+            "Yarnell must leave internal BU/BD faces blank (None), got {:?}",
+            detail.0
+        );
+        assert!(detail.1 > 4.0, "Yarnell upstream WSEL must exceed tailwater, got {}", detail.1);
     }
 }
