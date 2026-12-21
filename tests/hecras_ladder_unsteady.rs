@@ -4,7 +4,7 @@
 //! `.p01.hdf` output across all sections and output times (<= 0.01 ft WSEL,
 //! <= 0.5% peak flow, <= 0.01% volume error).
 
-use stream1d::geometry::CrossSection;
+use stream1d::geometry::{CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
 use stream1d::solvers::{try_solve_unsteady, Hydrograph, SteadyInputs, UnsteadyInputs};
 use stream1d::utils::UnitSystem;
 
@@ -101,7 +101,8 @@ fn assert_unsteady_parity(
         max_dz <= WSEL_LIMIT_FT,
         "{label}: max |dz| = {max_dz:.4} ft > {WSEL_LIMIT_FT} ft ({worst})"
     );
-    for (i, (&got_q, &hec_q)) in reach.max_flow.iter().zip(expected_peak_q.iter()).enumerate() {
+    for (i, &hec_q) in expected_peak_q.iter().enumerate() {
+        let got_q = reach.flow.iter().map(|row| row[i].abs()).fold(0.0f64, f64::max);
         let pct = ((got_q / hec_q) - 1.0).abs() * 100.0;
         assert!(
             pct <= PEAK_Q_LIMIT_PCT,
@@ -198,5 +199,139 @@ fn ladder_g01_open_channel_flood_wave() {
             (24, &[16.5000, 16.2500, 16.0000, 15.7500, 15.5000, 15.2500, 15.0000, 14.7500, 14.5000, 14.2500, 14.0000]),
         ],
         &[3811.37, 3804.89, 3798.41, 3791.92, 3785.42, 3778.93, 3772.44, 3765.96, 3759.47, 3752.98, 3746.49],
+    );
+}
+
+fn compound_channel(
+    lengths: [f64; 3],
+    ineff_spec: impl Fn(usize, f64) -> Option<IneffectiveFlowAreas>,
+) -> SteadyInputs {
+    let mut reach = SteadyInputs::default();
+    let dx = lengths[1];
+    let n_xs = 11;
+    reach.cross_sections = (0..n_xs)
+        .map(|idx| {
+            let dist_dn = (n_xs - 1 - idx) as f64 * dx;
+            let bed = 10.0 + dist_dn * 0.0005;
+            CrossSection {
+                station: dist_dn,
+                x: vec![0.0, 14.0, 114.0, 120.0, 160.0, 166.0, 266.0, 280.0],
+                y: vec![bed + 26.0, bed + 7.5, bed + 6.0, bed, bed, bed + 6.0, bed + 7.5, bed + 26.0],
+                n_stations: vec![0.0, 114.0, 166.0],
+                n_values: vec![0.080, 0.030, 0.060],
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                ineffective_flow_areas: ineff_spec(idx, bed),
+                unit_system: UnitSystem::USCustomary,
+                ..Default::default()
+            }
+        })
+        .collect();
+    if lengths[0] != lengths[1] || lengths[2] != lengths[1] {
+        reach.reach_lengths_left = Some((0..n_xs).map(|i| if i + 1 < n_xs { lengths[0] } else { 0.0 }).collect());
+        reach.reach_lengths_right = Some((0..n_xs).map(|i| if i + 1 < n_xs { lengths[2] } else { 0.0 }).collect());
+    }
+    reach.coeff_contraction = Some(0.0);
+    reach.coeff_expansion = Some(0.0);
+    reach.downstream_bc_type = Some(2);
+    reach.downstream_bc_slope = Some(0.0005);
+    reach.friction_slope_method = Some(0);
+    reach
+}
+
+#[test]
+fn ladder_g02_compound_meander_and_ineffective() {
+    let q_wave = raised_cosine_hydrograph(0, 300.0, 10000.0, 24, 2, 14);
+    let make_inputs = |reach: SteadyInputs, inc: f64| UnsteadyInputs {
+        reach,
+        time_step: 10.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_wave.clone()],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(inc),
+        ..Default::default()
+    };
+
+    // 1. lad_G02_compound_overbanks
+    assert_unsteady_parity(
+        "lad_G02_compound_overbanks",
+        &make_inputs(compound_channel([500.0, 500.0, 500.0], |_, _| None), 0.1),
+        &[
+            (0, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6653, 14.4153, 14.1653, 13.9152, 13.6651, 13.4151, 13.1649]),
+            (4, &[21.4825, 21.1069, 20.7314, 20.3579, 19.9892, 19.6292, 19.2824, 18.9546, 18.6515, 18.3784, 18.1392]),
+            (8, &[29.1755, 28.9188, 28.6626, 28.4071, 28.1523, 27.8982, 27.6448, 27.3924, 27.1408, 26.8902, 26.6406]),
+            (12, &[23.0573, 22.8846, 22.7053, 22.5191, 22.3258, 22.1248, 21.9156, 21.6974, 21.4691, 21.2294, 20.9765]),
+            (16, &[15.6660, 15.4162, 15.1664, 14.9166, 14.6668, 14.4170, 14.1672, 13.9173, 13.6675, 13.4176, 13.1676]),
+            (24, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6654, 14.4154, 14.1654, 13.9154, 13.6654, 13.4154, 13.1654]),
+        ],
+        &[10000.00, 9980.70, 9961.34, 9941.93, 9922.49, 9902.99, 9883.47, 9863.91, 9844.34, 9824.76, 9805.17],
+    );
+
+    // 2. lad_G02_meander_lengths (L=350, Ch=500, R=750)
+    assert_unsteady_parity(
+        "lad_G02_meander_lengths",
+        &make_inputs(compound_channel([350.0, 500.0, 750.0], |_, _| None), 0.1),
+        &[
+            (0, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6653, 14.4153, 14.1653, 13.9152, 13.6651, 13.4151, 13.1649]),
+            (4, &[21.4972, 21.1058, 20.7141, 20.3241, 19.9387, 19.5620, 19.1989, 18.8557, 18.5389, 18.2543, 18.0062]),
+            (8, &[29.2985, 29.0315, 28.7644, 28.4972, 28.2300, 27.9628, 27.6955, 27.4281, 27.1607, 26.8932, 26.6256]),
+            (12, &[23.2010, 23.0289, 22.8492, 22.6614, 22.4652, 22.2599, 22.0449, 21.8189, 21.5809, 21.3289, 21.0606]),
+            (16, &[15.6661, 15.4163, 15.1666, 14.9168, 14.6670, 14.4173, 14.1675, 13.9177, 13.6679, 13.4180, 13.1680]),
+            (24, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6654, 14.4154, 14.1654, 13.9154, 13.6654, 13.4154, 13.1654]),
+        ],
+        &[10000.00, 9978.78, 9957.48, 9936.15, 9914.75, 9893.31, 9871.82, 9850.31, 9828.77, 9807.25, 9785.72],
+    );
+
+    // 3. lad_G02_ineff_permanent (permanent ineffective overbanks at idx 2..=8, trig = bed + 12.0)
+    assert_unsteady_parity(
+        "lad_G02_ineff_permanent",
+        &make_inputs(
+            compound_channel([500.0, 500.0, 500.0], |idx, bed| {
+                (2..=8).contains(&idx).then(|| IneffectiveFlowAreas {
+                    left_blocks: vec![
+                        IneffectiveBlock { station: 114.0, elevation: bed + 12.0, permanent: true, start: None },
+                        IneffectiveBlock { station: 280.0, elevation: bed + 12.0, permanent: true, start: Some(166.0) },
+                    ],
+                    right_blocks: vec![],
+                })
+            }),
+            0.1,
+        ),
+        &[
+            (0, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6653, 14.4153, 14.1653, 13.9152, 13.6651, 13.4151, 13.1649]),
+            (4, &[21.7257, 21.4244, 20.8400, 20.4178, 20.0065, 19.6085, 19.2256, 18.8597, 18.5117, 18.3015, 18.0618]),
+            (8, &[30.6208, 30.4463, 29.8217, 29.4063, 28.9674, 28.4987, 27.9908, 27.4292, 26.7882, 26.8981, 26.6485]),
+            (12, &[24.2953, 24.1960, 23.8009, 23.4865, 23.1420, 22.7622, 22.3402, 21.8659, 21.3231, 21.3085, 21.0559]),
+            (16, &[15.6662, 15.4164, 15.1666, 14.9168, 14.6671, 14.4173, 14.1676, 13.9178, 13.6680, 13.4181, 13.1681]),
+            (24, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6654, 14.4154, 14.1654, 13.9154, 13.6654, 13.4154, 13.1654]),
+        ],
+        &[10000.00, 9982.07, 9964.20, 9946.33, 9928.39, 9910.33, 9892.07, 9873.46, 9854.23, 9834.73, 9815.38],
+    );
+
+    // 4. lad_G02_ineff_nonperm (non-permanent ineffective overbanks at idx 4..=6, trig = bed + 8.525)
+    assert_unsteady_parity(
+        "lad_G02_ineff_nonperm",
+        &make_inputs(
+            compound_channel([500.0, 500.0, 500.0], |idx, bed| {
+                (4..=6).contains(&idx).then(|| IneffectiveFlowAreas {
+                    left_blocks: vec![
+                        IneffectiveBlock { station: 114.0, elevation: bed + 8.525, permanent: false, start: None },
+                        IneffectiveBlock { station: 280.0, elevation: bed + 8.525, permanent: false, start: Some(166.0) },
+                    ],
+                    right_blocks: vec![],
+                })
+            }),
+            0.05,
+        ),
+        &[
+            (0, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6653, 14.4153, 14.1653, 13.9152, 13.6651, 13.4151, 13.1649]),
+            (4, &[21.5502, 21.1998, 20.8623, 20.5433, 19.9911, 19.5707, 19.1541, 18.9097, 18.6086, 18.3365, 18.0970]),
+            (8, &[29.1758, 28.9190, 28.6629, 28.4074, 28.1525, 27.8984, 27.6451, 27.3926, 27.1410, 26.8904, 26.6409]),
+            (12, &[23.0574, 22.8847, 22.7054, 22.5193, 22.3260, 22.1250, 21.9158, 21.6975, 21.4692, 21.2295, 20.9766]),
+            (16, &[15.6660, 15.4162, 15.1664, 14.9166, 14.6668, 14.4171, 14.1673, 13.9174, 13.6676, 13.4177, 13.1677]),
+            (24, &[15.6654, 15.4154, 15.1654, 14.9154, 14.6654, 14.4154, 14.1654, 13.9154, 13.6654, 13.4154, 13.1654]),
+        ],
+        &[10000.00, 9980.70, 9961.35, 9941.95, 9922.49, 9902.99, 9883.47, 9863.92, 9844.34, 9824.77, 9805.17],
     );
 }

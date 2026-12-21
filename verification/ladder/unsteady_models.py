@@ -18,9 +18,11 @@ from typing import Callable, Sequence
 from models import (
     CRLF,
     CrossSection,
+    IneffectiveArea,
     WORK_ROOT,
     fmt8,
     format_fixed8_lines,
+    format_fixed8_opt_lines,
     write_crlf,
 )
 
@@ -65,6 +67,7 @@ def write_unsteady_project(
     *,
     htab_incr: float = 0.1,
     htab_pts: int = 200,
+    htab_start_offset: float = 0.0,
     river: str = "River",
     reach: str = "Reach",
     default_ec: tuple[float, float] = (0.0, 0.0),
@@ -105,18 +108,19 @@ def write_unsteady_project(
         g_lines.extend(format_fixed8_lines(flat_n, per_line=9))
         g_lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
         g_lines.append("XS Rating Curve= 0 ,0")
-        g_lines.append(f"XS HTab Starting El and Incr={bed:.4f},{htab_incr:g}, {htab_pts} ")
+        g_lines.append(f"XS HTab Starting El and Incr={bed + htab_start_offset:.4f},{htab_incr:g}, {htab_pts} ")
         g_lines.append(f"Exp/Cntr={xs.exp_contr[0]:g},{xs.exp_contr[1]:g}")
         if xs.ineff:
-            g_lines.append(f"#XS Ineff= {len(xs.ineff)} ,{1 if xs.ineff_blocks_mode else 0} ")
-            vals: list[str] = []
+            mode_flag = -1 if xs.ineff_blocks_mode else 0
+            g_lines.append(f"#XS Ineff= {len(xs.ineff)} ,{mode_flag:2d} ")
+            flat_ineff: list[float | None] = []
             for a in xs.ineff:
-                vals.append(fmt8(a.left_sta) if a.left_sta is not None else " " * 8)
-                vals.append(fmt8(a.right_sta) if a.right_sta is not None else " " * 8)
-                vals.append(fmt8(a.elev) if a.elev is not None else " " * 8)
-            for i in range(0, len(vals), 9):
-                g_lines.append("".join(vals[i : i + 9]))
-            g_lines.append("Permanent Ineff=" + ",".join("T" if a.permanent else "F" for a in xs.ineff))
+                flat_ineff.extend((a.left_sta, a.right_sta, a.elev))
+            g_lines.extend(format_fixed8_opt_lines(flat_ineff, per_line=9))
+            g_lines.append("Permanent Ineff=")
+            perm_flags = [f"{('T' if a.permanent else 'F'):>8s}" for a in xs.ineff]
+            for i in range(0, len(perm_flags), 10):
+                g_lines.append("".join(perm_flags[i : i + 10]))
         g_lines.append("")
     write_crlf(folder / f"{prefix}.g01", g_lines)
 
@@ -330,8 +334,126 @@ def build_G01() -> list[Path]:
     return out
 
 
+def _compound_channel(
+    n_xs: int = 11,
+    lengths: tuple[float, float, float] = (500.0, 500.0, 500.0),
+    slope: float = 0.0005,
+    z_down: float = 10.0,
+    ineff_spec: Callable[[int, float], tuple[IneffectiveArea, ...]] | None = None,
+) -> list[CrossSection]:
+    xs_list: list[CrossSection] = []
+    dx = lengths[1]
+    for idx in range(n_xs):
+        dist_dn = (n_xs - 1 - idx) * dx
+        bed = z_down + dist_dn * slope
+        L = lengths if idx < n_xs - 1 else (0.0, 0.0, 0.0)
+        # Wide compound section with gentle 1.5% overbank cross-slope:
+        # LOB: x=0..114 (wall 0->14 rises to bed+26; bench 14..114 slopes bed+7.5 -> bed+6.0)
+        # Ch:  x=114..166 (1:1 banks down to bed at 120..160)
+        # ROB: x=166..280 (bench 166..266 slopes bed+6.0 -> bed+7.5; wall 266->280 rises to bed+26)
+        pts = [
+            (0.0, bed + 26.0),
+            (14.0, bed + 7.5),
+            (114.0, bed + 6.0),
+            (120.0, bed),
+            (160.0, bed),
+            (166.0, bed + 6.0),
+            (266.0, bed + 7.5),
+            (280.0, bed + 26.0),
+        ]
+        ineff = ineff_spec(idx, bed) if ineff_spec else ()
+        xs_list.append(
+            CrossSection(
+                rm=f"{int(round(dist_dn))}",
+                lengths=L,
+                sta_elev=pts,
+                mann=[(0.0, 0.080), (114.0, 0.030), (166.0, 0.060)],
+                banks=(114.0, 166.0),
+                exp_contr=(0.0, 0.0),
+                ineff=ineff,
+            )
+        )
+    return xs_list
+
+
+def build_G02() -> list[Path]:
+    q_wave = _raised_cosine_wave(300.0, 10000.0)
+    bcs = [
+        UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_wave),
+        UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=0.0005),
+    ]
+    init = [("River", "Reach", "5000", 300.0)]
+    out: list[Path] = []
+
+    # 1. Compound overbanks (equal lengths, Courant-satisfying dt=10SEC, theta=0.6)
+    out.append(
+        write_unsteady_project(
+            "lad_G02_compound_overbanks",
+            "G02CB",
+            _compound_channel(lengths=(500.0, 500.0, 500.0)),
+            bcs,
+            init,
+            UnsteadyPlan(short_id="G02CB", comp_interval="10SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+    # 2. Meandering compound channel (unequal L/Ch/R reach lengths 350/500/750 ft)
+    out.append(
+        write_unsteady_project(
+            "lad_G02_meander_lengths",
+            "G02ML",
+            _compound_channel(lengths=(350.0, 500.0, 750.0)),
+            bcs,
+            init,
+            UnsteadyPlan(short_id="G02ML", comp_interval="10SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+    # 3. Permanent ineffective storage areas on both overbanks (trigger = bed + 12 ft)
+    def perm_ineff(idx: int, bed: float) -> tuple[IneffectiveArea, ...]:
+        if 2 <= idx <= 8:
+            return (
+                IneffectiveArea(None, 114.0, bed + 12.0, permanent=True),
+                IneffectiveArea(166.0, None, bed + 12.0, permanent=True),
+            )
+        return ()
+
+    out.append(
+        write_unsteady_project(
+            "lad_G02_ineff_permanent",
+            "G02IP",
+            _compound_channel(lengths=(500.0, 500.0, 500.0), ineff_spec=perm_ineff),
+            bcs,
+            init,
+            UnsteadyPlan(short_id="G02IP", comp_interval="10SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+    # 4. Non-permanent ineffective storage areas at middle 3 sections (trigger = bed + 8.525 ft, flood crosses trigger up & down)
+    def nonperm_ineff(idx: int, bed: float) -> tuple[IneffectiveArea, ...]:
+        if 4 <= idx <= 6:
+            return (
+                IneffectiveArea(None, 114.0, bed + 8.525, permanent=False),
+                IneffectiveArea(166.0, None, bed + 8.525, permanent=False),
+            )
+        return ()
+
+    out.append(
+        write_unsteady_project(
+            "lad_G02_ineff_nonperm",
+            "G02IN",
+            _compound_channel(lengths=(500.0, 500.0, 500.0), ineff_spec=nonperm_ineff),
+            bcs,
+            init,
+            UnsteadyPlan(short_id="G02IN", comp_interval="10SEC", theta=0.6, unsteady_sf_method=2),
+            htab_incr=0.05,
+            htab_pts=500,
+            htab_start_offset=0.10,
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
+    "G02": build_G02,
 }
 
 
