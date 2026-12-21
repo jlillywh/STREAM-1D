@@ -5,7 +5,9 @@
 //! <= 0.5% peak flow, <= 0.01% volume error).
 
 use stream1d::geometry::{CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
-use stream1d::solvers::{try_solve_unsteady, Hydrograph, SteadyInputs, UnsteadyInputs};
+use stream1d::solvers::{
+    try_solve_unsteady, Hydrograph, LateralInflow, SteadyInputs, Tributary, UnsteadyInputs,
+};
 use stream1d::utils::UnitSystem;
 
 const WSEL_LIMIT_FT: f64 = 0.01;
@@ -76,6 +78,14 @@ fn assert_unsteady_parity(
     expected_wsel: &[(usize, &[f64])],
     expected_peak_q: &[f64],
 ) {
+    assert_unsteady_parity_multi(label, inputs, &[(0, expected_wsel, expected_peak_q)]);
+}
+
+fn assert_unsteady_parity_multi(
+    label: &str,
+    inputs: &UnsteadyInputs,
+    expected_reaches: &[(usize, &[(usize, &[f64])], &[f64])],
+) {
     let res = try_solve_unsteady(inputs).expect("valid unsteady inputs");
     assert!(res.completed, "{label}: did not complete: {:?}", res.warnings);
     assert!(
@@ -83,31 +93,33 @@ fn assert_unsteady_parity(
         "{label}: volume error {:.5}% exceeds {VOL_ERR_LIMIT_PCT}%",
         res.volume_error_percent
     );
-    let reach = &res.reaches[0];
-    let mut max_dz = 0.0f64;
-    let mut worst = String::new();
-    for &(hour, hec_ws) in expected_wsel {
-        let got = &reach.wsel[hour];
-        assert_eq!(got.len(), hec_ws.len(), "{label}: section count mismatch at hour {hour}");
-        for (i, (&s, &h)) in got.iter().zip(hec_ws.iter()).enumerate() {
-            let d = (s - h).abs();
-            if d > max_dz {
-                max_dz = d;
-                worst = format!("h={hour} xs={i} stream={s:.4} hec={h:.4} dz={:+.4}", s - h);
+    for &(reach_idx, expected_wsel, expected_peak_q) in expected_reaches {
+        let reach = &res.reaches[reach_idx];
+        let mut max_dz = 0.0f64;
+        let mut worst = String::new();
+        for &(hour, hec_ws) in expected_wsel {
+            let got = &reach.wsel[hour];
+            assert_eq!(got.len(), hec_ws.len(), "{label} reach {reach_idx}: section count mismatch at hour {hour}");
+            for (i, (&s, &h)) in got.iter().zip(hec_ws.iter()).enumerate() {
+                let d = (s - h).abs();
+                if d > max_dz {
+                    max_dz = d;
+                    worst = format!("r={reach_idx} h={hour} xs={i} stream={s:.4} hec={h:.4} dz={:+.4}", s - h);
+                }
             }
         }
-    }
-    assert!(
-        max_dz <= WSEL_LIMIT_FT,
-        "{label}: max |dz| = {max_dz:.4} ft > {WSEL_LIMIT_FT} ft ({worst})"
-    );
-    for (i, &hec_q) in expected_peak_q.iter().enumerate() {
-        let got_q = reach.flow.iter().map(|row| row[i].abs()).fold(0.0f64, f64::max);
-        let pct = ((got_q / hec_q) - 1.0).abs() * 100.0;
         assert!(
-            pct <= PEAK_Q_LIMIT_PCT,
-            "{label}: xs={i} peak Q {got_q:.2} vs HEC-RAS {hec_q:.2} ({pct:.3}% > {PEAK_Q_LIMIT_PCT}%)"
+            max_dz <= WSEL_LIMIT_FT,
+            "{label}: max |dz| = {max_dz:.4} ft > {WSEL_LIMIT_FT} ft ({worst})"
         );
+        for (i, &hec_q) in expected_peak_q.iter().enumerate() {
+            let got_q = reach.flow.iter().map(|row| row[i].abs()).fold(0.0f64, f64::max);
+            let pct = ((got_q / hec_q) - 1.0).abs() * 100.0;
+            assert!(
+                pct <= PEAK_Q_LIMIT_PCT,
+                "{label} reach {reach_idx}: xs={i} peak Q {got_q:.2} vs HEC-RAS {hec_q:.2} ({pct:.3}% > {PEAK_Q_LIMIT_PCT}%)"
+            );
+        }
     }
 }
 
@@ -445,5 +457,165 @@ fn ladder_g03_downstream_boundaries_and_tidal_reversal() {
             (24, &[17.6005, 17.5044, 17.4186, 17.3421, 17.2740, 17.2137, 17.1601, 17.1127, 17.0706, 17.0332, 17.0000]),
         ],
         &[4000.00, 3995.91, 3991.83, 3987.78, 3983.75, 3979.72, 3975.68, 3971.61, 3967.43, 3962.95, 3956.79],
+    );
+}
+
+#[test]
+fn ladder_g04_lateral_inflows_and_unsteady_junction() {
+    let mut mild = trap_channel(11, 500.0, 0.0005, 10.0, 40.0, 2.0, 25.0, 0.030);
+    mild.downstream_bc_type = Some(2);
+    mild.downstream_bc_slope = Some(0.0005);
+    mild.friction_slope_method = Some(0);
+
+    let q_up = raised_cosine_hydrograph(0, 400.0, 2000.0, 24, 2, 14);
+    let q_lat = raised_cosine_hydrograph(0, 0.0, 1500.0, 24, 6, 18);
+
+    // 1. lad_G04_point_lateral_inflow (point inflow at RS 3000)
+    let g04_pl = UnsteadyInputs {
+        reach: mild.clone(),
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_up.clone()],
+        lateral_inflows: vec![LateralInflow {
+            reach: 0,
+            station: 3000.0,
+            downstream_station: None,
+            times: q_lat.times.clone(),
+            flows: q_lat.values.clone(),
+        }],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G04_point_lateral_inflow",
+        &g04_pl,
+        &[
+            (0, &[16.0298, 15.7798, 15.5297, 15.2797, 15.0297, 14.7797, 14.5296, 14.2796, 14.0296, 13.7796, 13.5296]),
+            (4, &[17.5555, 17.2769, 16.9992, 16.7227, 16.4477, 16.1748, 15.9045, 15.6376, 15.3749, 15.1173, 14.8661]),
+            (8, &[21.6190, 21.4284, 21.2448, 21.0687, 20.9004, 20.5009, 20.2445, 19.9895, 19.7361, 19.4846, 19.2351]),
+            (12, &[21.3871, 21.3574, 21.3299, 21.3044, 21.2809, 20.6486, 20.4033, 20.1570, 19.9095, 19.6606, 19.4102]),
+            (16, &[17.3354, 17.2559, 17.1820, 17.1130, 17.0484, 16.7023, 16.4720, 16.2380, 15.9998, 15.7566, 15.5075]),
+            (24, &[16.0298, 15.7798, 15.5298, 15.2798, 15.0298, 14.7798, 14.5298, 14.2798, 14.0298, 13.7798, 13.5298]),
+        ],
+        &[2000.00, 1991.92, 1983.37, 1974.32, 1964.75, 2716.18, 2714.34, 2712.50, 2710.66, 2708.82, 2706.98],
+    );
+
+    // 2. lad_G04_uniform_lateral_inflow (spread RS 4000 -> RS 1000)
+    let g04_ul = UnsteadyInputs {
+        lateral_inflows: vec![LateralInflow {
+            reach: 0,
+            station: 4000.0,
+            downstream_station: Some(1000.0),
+            times: q_lat.times.clone(),
+            flows: q_lat.values.clone(),
+        }],
+        ..g04_pl
+    };
+    assert_unsteady_parity(
+        "lad_G04_uniform_lateral_inflow",
+        &g04_ul,
+        &[
+            (0, &[16.0298, 15.7798, 15.5297, 15.2797, 15.0297, 14.7797, 14.5296, 14.2796, 14.0296, 13.7796, 13.5296]),
+            (4, &[17.5555, 17.2769, 16.9992, 16.7227, 16.4477, 16.1748, 15.9045, 15.6376, 15.3749, 15.1173, 14.8661]),
+            (8, &[21.5909, 21.3976, 21.2112, 20.9941, 20.7674, 20.5302, 20.2811, 20.0182, 19.7393, 19.4878, 19.2383]),
+            (12, &[21.1912, 21.1585, 21.1283, 21.0353, 20.9075, 20.7400, 20.5261, 20.2557, 19.9129, 19.6641, 19.4137]),
+            (16, &[17.2344, 17.1490, 17.0698, 16.9564, 16.8211, 16.6613, 16.4734, 16.2519, 15.9884, 15.7453, 15.4962]),
+            (24, &[16.0298, 15.7798, 15.5298, 15.2798, 15.0298, 14.7798, 14.5298, 14.2798, 14.0298, 13.7798, 13.5298]),
+        ],
+        &[2000.00, 1992.19, 1983.92, 2037.96, 2120.96, 2239.88, 2358.74, 2526.81, 2712.55, 2710.71, 2708.88],
+    );
+
+    // 3. lad_G04_unsteady_junction (Main Upper + Trib -> Main Lower, offset peaks)
+    let make_xs = |station: f64, bed: f64, bw: f64| CrossSection {
+        station,
+        x: vec![0.0, 50.0, 50.0 + bw, 100.0 + bw],
+        y: vec![bed + 25.0, bed, bed, bed + 25.0],
+        n_stations: vec![0.0, 50.0, 50.0 + bw],
+        n_values: vec![0.030, 0.030, 0.030],
+        is_overbank: Some(vec![true, false, false, true]),
+        unit_system: UnitSystem::USCustomary,
+        ..Default::default()
+    };
+    // Combined main reach stations: Upper (5001, 4501, 4001, 3501, 3001, 2501) + Lower (2500, 2000, 1500, 1000, 500, 0)
+    // matching compare_unsteady_project.py junction 1.0 ft gap
+    let mut main_xs = Vec::new();
+    for idx in 0..6 {
+        let dist = (5 - idx) as f64 * 500.0;
+        main_xs.push(make_xs(2501.0 + dist, 11.25 + dist * 0.0005, 40.0));
+    }
+    for idx in 0..6 {
+        let dist = (5 - idx) as f64 * 500.0;
+        main_xs.push(make_xs(dist, 10.0 + dist * 0.0005, 50.0));
+    }
+    let trib_xs: Vec<CrossSection> = (0..6)
+        .map(|idx| {
+            let dist = (5 - idx) as f64 * 500.0;
+            make_xs(dist, 11.25 + dist * 0.0005, 30.0)
+        })
+        .collect();
+    let mut trib_reach = SteadyInputs::default();
+    trib_reach.cross_sections = trib_xs;
+    trib_reach.coeff_contraction = Some(0.0);
+    trib_reach.coeff_expansion = Some(0.0);
+    trib_reach.friction_slope_method = Some(0);
+
+    let mut main_reach = SteadyInputs::default();
+    main_reach.cross_sections = main_xs;
+    main_reach.coeff_contraction = Some(0.0);
+    main_reach.coeff_expansion = Some(0.0);
+    main_reach.downstream_bc_type = Some(2);
+    main_reach.downstream_bc_slope = Some(0.0005);
+    main_reach.friction_slope_method = Some(0);
+    main_reach.tributaries = Some(vec![Tributary {
+        reach: Box::new(trib_reach),
+        junction_station: 2500.0,
+        ..Default::default()
+    }]);
+
+    let q_main = raised_cosine_hydrograph(0, 300.0, 2500.0, 24, 1, 13);
+    let q_trib = raised_cosine_hydrograph(0, 200.0, 1800.0, 24, 5, 17);
+    let g04_jn = UnsteadyInputs {
+        reach: main_reach,
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_main, q_trib],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity_multi(
+        "lad_G04_unsteady_junction",
+        &g04_jn,
+        &[
+            (
+                0,
+                &[
+                    (0, &[15.6706, 15.4737, 15.2895, 15.1195, 14.9646, 14.8255, 14.8255, 14.5761, 14.3265, 14.0769, 13.8272, 13.5772]),
+                    (4, &[19.2570, 18.9554, 18.6504, 18.3413, 18.0270, 17.7060, 17.7060, 17.4387, 17.1747, 16.9146, 16.6590, 16.4087]),
+                    (8, &[22.3785, 22.1812, 21.9891, 21.8023, 21.6214, 21.4466, 21.4466, 21.1939, 20.9418, 20.6904, 20.4398, 20.1901]),
+                    (12, &[19.6856, 19.6661, 19.6480, 19.6313, 19.6157, 19.6012, 19.6012, 19.3598, 19.1166, 18.8713, 18.6236, 18.3733]),
+                    (16, &[16.1298, 16.0083, 15.8969, 15.7951, 15.7019, 15.6166, 15.6166, 15.3860, 15.1521, 14.9143, 14.6717, 14.4233]),
+                    (24, &[15.6669, 15.4692, 15.2842, 15.1135, 14.9580, 14.8185, 14.8185, 14.5685, 14.3185, 14.0685, 13.8185, 13.5685]),
+                ],
+                &[2500.00, 2493.43, 2486.50, 2479.20, 2471.44, 2463.16, 3350.29, 3350.28, 3350.28, 3350.27, 3350.26, 3350.25],
+            ),
+            (
+                1,
+                &[
+                    (0, &[15.5165, 15.3445, 15.1892, 15.0511, 14.9301, 14.8255]),
+                    (4, &[17.7603, 17.7425, 17.7290, 17.7189, 17.7115, 17.7060]),
+                    (8, &[21.7394, 21.6706, 21.6073, 21.5492, 21.4958, 21.4466]),
+                    (12, &[21.1282, 20.8435, 20.5506, 20.2478, 19.9324, 19.6012]),
+                    (16, &[16.4043, 16.2372, 16.0737, 15.9150, 15.7622, 15.6166]),
+                    (24, &[15.5122, 15.3394, 15.1833, 15.0447, 14.9233, 14.8185]),
+                ],
+                &[1800.00, 1803.55, 1807.81, 1812.87, 1818.82, 1825.76],
+            ),
+        ],
     );
 }

@@ -514,10 +514,299 @@ def build_G03() -> list[Path]:
     return out
 
 
+def _format_xs_lines(
+    sections: Sequence[CrossSection],
+    htab_incr: float = 0.1,
+    htab_pts: int = 200,
+    htab_start_offset: float = 0.0,
+) -> list[str]:
+    g_lines: list[str] = []
+    for xs in sections:
+        l_l, l_c, l_r = xs.lengths
+        bed = min(y for _, y in xs.sta_elev)
+        g_lines.append(
+            f"Type RM Length L Ch R = 1 ,{xs.rm:<8s},{l_l:.4g},{l_c:.4g},{l_r:.4g}"
+        )
+        g_lines.append("Node Last Edited Time=Jan/01/2026 00:00:00")
+        g_lines.append(f"#Sta/Elev= {len(xs.sta_elev)} ")
+        flat_xy: list[float] = []
+        for x, y in xs.sta_elev:
+            flat_xy.extend((x, y))
+        g_lines.extend(format_fixed8_lines(flat_xy, per_line=10))
+        g_lines.append(f"#Mann= {len(xs.mann)} , {1 if xs.horiz_n else 0} , 0 ")
+        flat_n: list[float] = []
+        for s, n in xs.mann:
+            flat_n.extend((s, n, 0.0))
+        g_lines.extend(format_fixed8_lines(flat_n, per_line=9))
+        g_lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
+        g_lines.append("XS Rating Curve= 0 ,0")
+        g_lines.append(f"XS HTab Starting El and Incr={bed + htab_start_offset:.4f},{htab_incr:g}, {htab_pts} ")
+        g_lines.append(f"Exp/Cntr={xs.exp_contr[0]:g},{xs.exp_contr[1]:g}")
+        if xs.ineff:
+            mode_flag = -1 if xs.ineff_blocks_mode else 0
+            g_lines.append(f"#XS Ineff= {len(xs.ineff)} ,{mode_flag:2d} ")
+            flat_ineff: list[float | None] = []
+            for a in xs.ineff:
+                flat_ineff.extend((a.left_sta, a.right_sta, a.elev))
+            g_lines.extend(format_fixed8_opt_lines(flat_ineff, per_line=9))
+            g_lines.append("Permanent Ineff=")
+            perm_flags = [f"{('T' if a.permanent else 'F'):>8s}" for a in xs.ineff]
+            for i in range(0, len(perm_flags), 10):
+                g_lines.append("".join(perm_flags[i : i + 10]))
+        g_lines.append("")
+    return g_lines
+
+
+def write_unsteady_junction_project(
+    name: str,
+    prefix: str,
+    reaches: Sequence[tuple[str, str, Sequence[CrossSection], tuple[float, float, float, float]]],
+    junc_name: str,
+    junc_up: Sequence[tuple[str, str]],
+    junc_dn: tuple[str, str],
+    junc_lengths: Sequence[float],
+    boundaries: Sequence[UnsteadyBoundary],
+    initial_flows: Sequence[tuple[str, str, str, float]],
+    plan: UnsteadyPlan,
+    *,
+    htab_incr: float = 0.1,
+    htab_pts: int = 200,
+    junc_energy_mode: bool = False,
+) -> Path:
+    folder = WORK_ROOT / name
+    folder.mkdir(parents=True, exist_ok=True)
+
+    g_lines: list[str] = [
+        f"Geom Title={name}",
+        "Program Version=7.02",
+        "Viewing Rectangle= 0 , 100 , 50 , 0 ",
+        "",
+        f"Junct Name={junc_name:<16s}",
+        f"Junct Desc=Confluence, 0 , 0 , 0 ,{-1 if junc_energy_mode else 0}",
+        "Junct X Y & Text X Y=0,2500,50,2500",
+    ]
+    for rv, rc in junc_up:
+        g_lines.append(f"Up River,Reach={rv:<16s},{rc:<16s}")
+    g_lines.append(f"Dn River,Reach={junc_dn[0]:<16s},{junc_dn[1]:<16s}")
+    for jl in junc_lengths:
+        g_lines.append(f"Junc L&A={jl:g},")
+    g_lines.append("")
+
+    for rv, rc, secs, (x1, y1, x2, y2) in reaches:
+        g_lines += [
+            f"River Reach={rv:<16s},{rc:<16s}",
+            "Reach XY= 2 ",
+            f"{x1:16.4g}{y1:16.4g}{x2:16.4g}{y2:16.4g}",
+            f"Rch Text X Y={(x1 + x2) / 2.0:.4g},{(y1 + y2) / 2.0:.4g}",
+            "Reverse River Text= 0 ",
+            "",
+        ]
+        g_lines.extend(_format_xs_lines(secs, htab_incr=htab_incr, htab_pts=htab_pts))
+    write_crlf(folder / f"{prefix}.g01", g_lines)
+
+    # Reuse .u01, .p01, .prj generation via temporary write helper
+    u_lines: list[str] = [
+        f"Flow Title={name}",
+        "Program Version=7.02",
+        "Use Restart= 0 ",
+    ]
+    for r_name, rc_name, rm, q0 in initial_flows:
+        u_lines.append(f"Initial Flow Loc={r_name:<16s},{rc_name:<16s},{rm:<8s},{q0:g}")
+    for b in boundaries:
+        u_lines.append(
+            f"Boundary Location={b.river:<16s},{b.reach:<16s},{b.rm:<8s},{b.downstream_rm:<8s},                ,                ,                "
+        )
+        if b.kind in (
+            "Flow Hydrograph",
+            "Stage Hydrograph",
+            "Lateral Inflow Hydrograph",
+            "Uniform Lateral Inflow Hydrograph",
+        ):
+            u_lines.append(f"Interval={b.interval}")
+            u_lines.append(f"{b.kind}= {len(b.values)} ")
+            u_lines.extend(format_fixed8_lines(b.values, per_line=10))
+            u_lines.append("Use DSS=False")
+        elif b.kind == "Friction Slope":
+            assert b.slope is not None
+            u_lines.append(f"Friction Slope={b.slope:g}")
+        elif b.kind == "Rating Curve":
+            u_lines.append(f"Rating Curve= {len(b.rating_wsel)} ")
+            pairs: list[float] = []
+            for z, q in zip(b.rating_wsel, b.rating_q):
+                pairs.extend((z, q))
+            u_lines.extend(format_fixed8_lines(pairs, per_line=10))
+    u_lines.append("")
+    write_crlf(folder / f"{prefix}.u01", u_lines)
+
+    p_lines: list[str] = [
+        f"Plan Title={name}",
+        "Program Version=7.02",
+        f"Short Identifier={plan.short_id}",
+        f"Simulation Date={plan.sim_date}",
+        "Geom File=g01",
+        "Flow File=u01",
+        "Mixed Flow" if plan.mixed_flow else "Subcritical Flow",
+        "K Sum by GR= 0 ",
+        "Std Step Tol= 0.0001 ",
+        "Critical Tol= 0.0001 ",
+        "Num of Std Step Trials= 40 ",
+        f"Friction Slope Method= {plan.steady_sf_method} ",
+        f"Unsteady Friction Slope Method= {plan.unsteady_sf_method} ",
+        f"Computation Interval={plan.comp_interval}",
+        f"Output Interval={plan.output_interval}",
+        f"Instantaneous Interval={plan.output_interval}",
+        f"Mapping Interval={plan.mapping_interval}",
+        "Run HTab= 1 ",
+        "Run UNet= 1 ",
+        "Run Sediment= 0 ",
+        "Run PostProcess= 1 ",
+        "Run WQNet= 0 ",
+        "Run RASMapper= 0 ",
+        f"UNET Theta= {plan.theta:g} ",
+        f"UNET Theta Warmup= {plan.theta:g} ",
+        f"UNET ZTol= {plan.ztol:g} ",
+        "UNET ZSATol= 0.01 ",
+        "UNET MxIter= 40 ",
+        "UNET Max Iter WO Improvement= 0 ",
+        "UNET MaxInSteps= 60 ",
+        "UNET DtIC= 0.05 ",
+        "UNET DtMin= 0 ",
+        "UNET MaxCRTS= 20 ",
+        "UNET WFStab= 1 ",
+        "UNET SFStab= 1 ",
+        "UNET WFX= 1 ",
+        "UNET SFX= 1 ",
+        "UNET DSS MLevel= 4 ",
+        "UNET Pardiso=0",
+        "UNET DZMax Abort= 100 ",
+        "UNET Use Existing IB Tables=-1 ",
+        f"UNET Froude Reduction={'True' if plan.mixed_flow else 'False'}",
+        f"UNET Froude Limit= {plan.froude_limit:g} ",
+        f"UNET Froude Power= {plan.froude_power} ",
+        "UNET Time Slicing=0,0, 5 ",
+        "UNET Junction Losses=0",
+        "",
+    ]
+    write_crlf(folder / f"{prefix}.p01", p_lines)
+
+    prj_lines: list[str] = [
+        f"Proj Title={name}",
+        "Current Plan=p01",
+        "Default Exp/Contr=0,0",
+        "English Units",
+        "Geom File=g01",
+        "Unsteady File=u01",
+        "Plan File=p01",
+        "",
+    ]
+    write_crlf(folder / f"{prefix}.prj", prj_lines)
+    return folder
+
+
+def build_G04() -> list[Path]:
+    out: list[Path] = []
+    mild = _trap_channel(11, 500.0, 0.0005, 10.0, 40.0, 2.0, 25.0, 0.030)
+    q_up = _raised_cosine_wave(400.0, 2000.0, hours=24, t_start=2, t_end=14)
+    q_lat = _raised_cosine_wave(0.0, 1500.0, hours=24, t_start=6, t_end=18)
+
+    # 1. Point lateral inflow hydrograph at RS 3000 (offset peak)
+    out.append(
+        write_unsteady_project(
+            "lad_G04_point_lateral_inflow",
+            "G04PL",
+            mild,
+            [
+                UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_up),
+                UnsteadyBoundary("River", "Reach", "3000", "Lateral Inflow Hydrograph", "1HOUR", q_lat),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=0.0005),
+            ],
+            [("River", "Reach", "5000", 400.0)],
+            UnsteadyPlan(short_id="G04PL", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+
+    # 2. Uniform lateral inflow hydrograph spread from RS 4000 down to RS 1000
+    out.append(
+        write_unsteady_project(
+            "lad_G04_uniform_lateral_inflow",
+            "G04UL",
+            mild,
+            [
+                UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_up),
+                UnsteadyBoundary("River", "Reach", "4000", "Uniform Lateral Inflow Hydrograph", "1HOUR", q_lat, downstream_rm="1000"),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=0.0005),
+            ],
+            [("River", "Reach", "5000", 400.0)],
+            UnsteadyPlan(short_id="G04UL", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+
+    # 3. Two-stream unsteady junction with offset flood peaks (Equal WS junction)
+    def make_reach_xs(rms: Sequence[float], dx: float, slope: float, z_mouth: float, bw: float) -> list[CrossSection]:
+        res: list[CrossSection] = []
+        n = len(rms)
+        for idx, rm_v in enumerate(rms):
+            dist_from_end = (n - 1 - idx) * dx
+            bed = z_mouth + dist_from_end * slope
+            L = dx if idx < n - 1 else 0.0
+            lb, rb = 50.0, 50.0 + bw
+            pts = [(0.0, bed + 25.0), (lb, bed), (rb, bed), (rb + 50.0, bed + 25.0)]
+            res.append(
+                CrossSection(
+                    rm=f"{int(round(rm_v))}",
+                    lengths=(L, L, L),
+                    sta_elev=pts,
+                    mann=[(0.0, 0.030), (lb, 0.030), (rb, 0.030)],
+                    banks=(lb, rb),
+                    exp_contr=(0.0, 0.0),
+                )
+            )
+        return res
+
+    # Lower reach: RS 2500..0 (bed 11.25 -> 10.00), b=50
+    lower_xs = make_reach_xs([2500, 2000, 1500, 1000, 500, 0], 500.0, 0.0005, 10.0, 50.0)
+    # Upper reach: RS 5000..2500 (bed 12.50 -> 11.25 at junction!), b=40
+    upper_xs = make_reach_xs([5000, 4500, 4000, 3500, 3000, 2500], 500.0, 0.0005, 11.25, 40.0)
+    # Tributary: RS 2500..0 (bed 12.50 -> 11.25 at junction!), b=30
+    trib_xs = make_reach_xs([2500, 2000, 1500, 1000, 500, 0], 500.0, 0.0005, 11.25, 30.0)
+
+    q_main = _raised_cosine_wave(300.0, 2500.0, hours=24, t_start=1, t_end=13)
+    q_trib = _raised_cosine_wave(200.0, 1800.0, hours=24, t_start=5, t_end=17)
+
+    out.append(
+        write_unsteady_junction_project(
+            "lad_G04_unsteady_junction",
+            "G04JN",
+            [
+                ("Main", "Upper", upper_xs, (0.0, 5000.0, 0.0, 2500.0)),
+                ("Trib", "TribReach", trib_xs, (2000.0, 4500.0, 0.0, 2500.0)),
+                ("Main", "Lower", lower_xs, (0.0, 2500.0, 0.0, 0.0)),
+            ],
+            "J1",
+            [("Main", "Upper"), ("Trib", "TribReach")],
+            ("Main", "Lower"),
+            [0.0, 0.0],
+            [
+                UnsteadyBoundary("Main", "Upper", "5000", "Flow Hydrograph", "1HOUR", q_main),
+                UnsteadyBoundary("Trib", "TribReach", "2500", "Flow Hydrograph", "1HOUR", q_trib),
+                UnsteadyBoundary("Main", "Lower", "0", "Friction Slope", slope=0.0005),
+            ],
+            [
+                ("Main", "Upper", "5000", 300.0),
+                ("Trib", "TribReach", "2500", 200.0),
+                ("Main", "Lower", "2500", 500.0),
+            ],
+            UnsteadyPlan(short_id="G04JN", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
     "G02": build_G02,
     "G03": build_G03,
+    "G04": build_G04,
 }
 
 
