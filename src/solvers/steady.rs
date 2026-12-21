@@ -3046,6 +3046,7 @@ fn solve_step_varying_flow_outcome_with_options(
             let n_branches = triggers.len() + 1;
             let mut prev_branch_sf: Option<f64> = prev_sf;
             let mut candidates: Vec<StepOutcome> = Vec::new();
+            let mut min_err_candidates: Vec<StepOutcome> = Vec::new();
             for b in 0..n_branches {
                 let lo_b = if b == 0 {
                     z2_min + 1e-5
@@ -3131,11 +3132,22 @@ fn solve_step_varying_flow_outcome_with_options(
                         && cand.wsel <= hi_b + tols.std_step_tol.max(1e-5)
                     {
                         candidates.push(cand);
+                    } else if cand.case == StandardStepCase::MinimumError
+                        && cand.wsel >= lo_b - tols.std_step_tol.max(1e-5)
+                        && cand.wsel <= hi_b + tols.std_step_tol.max(1e-5)
+                    {
+                        min_err_candidates.push(cand);
                     }
                 }
             }
             if !candidates.is_empty() {
                 return Some(candidates[0]);
+            }
+            if let Some(best_min_err) = min_err_candidates
+                .into_iter()
+                .min_by(|a, b| a.err.total_cmp(&b.err))
+            {
+                return Some(best_min_err);
             }
         }
     }
