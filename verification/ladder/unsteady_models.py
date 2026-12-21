@@ -22,10 +22,15 @@ from models import (
     CulvertCrossingSpec,
     CulvertGroupSpec,
     IneffectiveArea,
+    InlineGateSpec,
+    InlineWeirSpec,
+    LateralWeirSpec,
     PierSpec,
     WORK_ROOT,
     _format_bridge_lines,
     _format_culvert_lines,
+    _format_inline_lines,
+    _format_lateral_lines,
     fmt8,
     format_fixed8_lines,
     format_fixed8_opt_lines,
@@ -34,17 +39,27 @@ from models import (
 
 
 @dataclass(frozen=True)
+class StorageAreaSpec:
+    name: str
+    vol_elev: tuple[tuple[float, float], ...]  # (elev_ft, vol_acft)
+    initial_elev: float
+    x: float = 100.0
+    y: float = 3200.0
+
+
+@dataclass(frozen=True)
 class UnsteadyBoundary:
     river: str
     reach: str
     rm: str
-    kind: str  # "Flow Hydrograph", "Stage Hydrograph", "Friction Slope", "Rating Curve", "Lateral Inflow Hydrograph", "Uniform Lateral Inflow Hydrograph"
+    kind: str  # "Flow Hydrograph", "Stage Hydrograph", "Friction Slope", "Rating Curve", "Lateral Inflow Hydrograph", "Uniform Lateral Inflow Hydrograph", "Gate Openings"
     interval: str = "1HOUR"
     values: tuple[float, ...] = ()
     slope: float | None = None
     rating_wsel: tuple[float, ...] = ()
     rating_q: tuple[float, ...] = ()
     downstream_rm: str = ""
+    gate_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,9 +73,28 @@ class UnsteadyPlan:
     unsteady_sf_method: int = 2  # 1=avg conv, 2=avg sf, 3=geom, 4=harm
     steady_sf_method: int = 2
     ztol: float = 0.0001
+    zsatol: float = 0.01
+    warmup_steps: int = 0
+    dt_ic: float = 0.0
     mixed_flow: bool = False
     froude_limit: float = 1.0
     froude_power: int = 10
+
+
+def _format_storage_area_lines(sa: StorageAreaSpec) -> list[str]:
+    flat_ve = [v for pair in sa.vol_elev for v in pair]
+    return [
+        f"Storage Area={sa.name:<16s},{sa.x:g},{sa.y:g}",
+        "Storage Area Surface Line= 4 ",
+        f"{sa.x - 50:8g}{sa.y - 200:8g}{sa.x + 50:8g}{sa.y - 200:8g}{sa.x + 50:8g}{sa.y + 200:8g}{sa.x - 50:8g}{sa.y + 200:8g}",
+        "Storage Area Type= 0 ",
+        "Storage Area Area=",
+        "Storage Area Min Elev=",
+        "Storage Area Is2D=0",
+        f"Storage Area Vol Elev= {len(sa.vol_elev)} ",
+        *format_fixed8_lines(flat_ve, per_line=10),
+        "",
+    ]
 
 
 def write_unsteady_project(
@@ -76,6 +110,9 @@ def write_unsteady_project(
     htab_start_offset: float = 0.0,
     bridges: dict[int, BridgeSpec] | None = None,
     culverts: dict[int, CulvertCrossingSpec] | None = None,
+    inline_weirs: dict[int, InlineWeirSpec] | None = None,
+    lateral_weirs: dict[int, tuple[LateralWeirSpec, str | None]] | None = None,
+    storage_areas: Sequence[StorageAreaSpec] = (),
     bc_htab: tuple[float, float, float] | None = None,
     river: str = "River",
     reach: str = "Reach",
@@ -157,6 +194,21 @@ def write_unsteady_project(
                     "",
                 ])
             g_lines.extend(cl)
+        if inline_weirs and idx in inline_weirs:
+            g_lines.extend(_format_inline_lines(inline_weirs[idx]))
+        if lateral_weirs and idx in lateral_weirs:
+            lw, sa_name = lateral_weirs[idx]
+            ll = list(_format_lateral_lines(lw))
+            if sa_name:
+                ll = [
+                    f"Lateral Weir End=                ,                ,        ,{sa_name:<16s}"
+                    if line.startswith("Lateral Weir End=")
+                    else line
+                    for line in ll
+                ]
+            g_lines.extend(ll)
+    for sa in storage_areas:
+        g_lines.extend(_format_storage_area_lines(sa))
     write_crlf(folder / f"{prefix}.g01", g_lines)
 
     # Unsteady Flow (.u01)
@@ -167,6 +219,8 @@ def write_unsteady_project(
     ]
     for r_name, rc_name, rm, q0 in initial_flows:
         u_lines.append(f"Initial Flow Loc={r_name:<16s},{rc_name:<16s},{rm:<8s},{q0:g}")
+    for sa in storage_areas:
+        u_lines.append(f"Initial Storage Elev={sa.name:<16s},{sa.initial_elev:g}")
     for b in boundaries:
         u_lines.append(
             f"Boundary Location={b.river:<16s},{b.reach:<16s},{b.rm:<8s},{b.downstream_rm:<8s},                ,                ,                "
@@ -179,6 +233,12 @@ def write_unsteady_project(
         ):
             u_lines.append(f"Interval={b.interval}")
             u_lines.append(f"{b.kind}= {len(b.values)} ")
+            u_lines.extend(format_fixed8_lines(b.values, per_line=10))
+            u_lines.append("Use DSS=False")
+        elif b.kind == "Gate Openings":
+            u_lines.append(f"Gate Name={b.gate_name:<12s}")
+            u_lines.append(f"Gate Time Interval={b.interval}")
+            u_lines.append(f"Gate Openings= {len(b.values)} ")
             u_lines.extend(format_fixed8_lines(b.values, per_line=10))
             u_lines.append("Use DSS=False")
         elif b.kind == "Friction Slope":
@@ -223,11 +283,11 @@ def write_unsteady_project(
         f"UNET Theta= {plan.theta:g} ",
         f"UNET Theta Warmup= {plan.theta:g} ",
         f"UNET ZTol= {plan.ztol:g} ",
-        "UNET ZSATol= 0.01 ",
+        f"UNET ZSATol= {plan.zsatol:g} ",
         "UNET MxIter= 40 ",
         "UNET Max Iter WO Improvement= 0 ",
-        "UNET MaxInSteps= 0 ",
-        "UNET DtIC= 0 ",
+        f"UNET MaxInSteps= {plan.warmup_steps} ",
+        f"UNET DtIC= {plan.dt_ic:g} ",
         "UNET DtMin= 0 ",
         "UNET MaxCRTS= 20 ",
         "UNET WFStab= 1 ",
@@ -554,6 +614,9 @@ def _format_xs_lines(
     htab_incr: float = 0.1,
     htab_pts: int = 200,
     htab_start_offset: float = 0.0,
+    bridges: dict[int, BridgeSpec] | None = None,
+    culverts: dict[int, CulvertCrossingSpec] | None = None,
+    bc_htab: tuple[float, float, float] | None = None,
 ) -> list[str]:
     g_lines: list[str] = []
     for idx, xs in enumerate(sections):
@@ -1005,12 +1068,184 @@ def build_G05() -> list[Path]:
     return out
 
 
+def build_G06() -> list[Path]:
+    """G06: Unsteady inline weir, inline gates + spillway, and lateral weir + storage area."""
+    out: list[Path] = []
+    rms = [4420, 3920, 3420, 2920, 2500, 2420, 1920, 1420, 920, 420, 0]
+    slope = 0.0005
+    z_down = 10.0
+
+    def make_channel(ec_mid: tuple[float, float] = (0.3, 0.1)) -> list[CrossSection]:
+        secs: list[CrossSection] = []
+        for idx, rm_v in enumerate(rms):
+            bed = z_down + rm_v * slope
+            L = float(rm_v - rms[idx + 1]) if idx + 1 < len(rms) else 0.0
+            pts = [(0.0, bed + 25.0), (50.0, bed), (100.0, bed), (150.0, bed + 25.0)]
+            ec = ec_mid if idx in (3, 4, 5) else (0.0, 0.0)
+            secs.append(
+                CrossSection(
+                    rm=f"{rm_v}",
+                    lengths=(L, L, L),
+                    sta_elev=pts,
+                    mann=[(0.0, 0.030), (50.0, 0.030), (100.0, 0.030)],
+                    banks=(50.0, 100.0),
+                    exp_contr=ec,
+                )
+            )
+        return secs
+
+    q_iw = _raised_cosine_wave(300.0, 2500.0, hours=24, t_start=2, t_end=14)
+    # 1. Broad-crested inline weir (free -> high-head overflow -> recession)
+    iw1 = InlineWeirSpec(
+        rm="2460",
+        distance=20.0,
+        width=20.0,
+        weir_coeff=2.8,
+        crest_x=(0.0, 50.0, 50.0, 100.0, 100.0, 150.0),
+        crest_y=(30.0, 30.0, 16.0, 16.0, 30.0, 30.0),
+    )
+    out.append(
+        write_unsteady_project(
+            "lad_G06_inline_weir",
+            "G06IW",
+            make_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_iw),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+            ],
+            [("River", "Reach", "4420", 300.0)],
+            UnsteadyPlan(
+                short_id="G06IW",
+                comp_interval="30SEC",
+                theta=0.6,
+                unsteady_sf_method=2,
+                steady_sf_method=1,
+                ztol=0.001,
+                zsatol=0.001,
+                warmup_steps=60,
+                dt_ic=0.05,
+            ),
+            inline_weirs={4: iw1},
+        )
+    )
+
+    # 2. Inline sluice gates (2 x 12 ft, constant 2.0 ft opening) + spillway overflow (crest = 19.0 ft)
+    iw2 = InlineWeirSpec(
+        rm="2460",
+        distance=20.0,
+        width=20.0,
+        weir_coeff=2.8,
+        crest_x=(0.0, 50.0, 50.0, 100.0, 100.0, 150.0),
+        crest_y=(30.0, 30.0, 19.0, 19.0, 30.0, 30.0),
+        gates=(
+            InlineGateSpec(
+                name="Gate1",
+                width=12.0,
+                height=6.0,
+                invert=12.5,
+                gate_coeff=0.6,
+                exp_trunnion=0.0,
+                exp_opening=1.0,
+                exp_head=0.5,
+                gate_type=0,
+                weir_coeff=2.8,
+                is_ogee=False,
+                spill_height=0.0,
+                design_head=0.0,
+                stations=(65.0, 85.0),
+                trunnion_height=0.0,
+                orifice_coeff=0.8,
+            ),
+        ),
+    )
+    out.append(
+        write_unsteady_project(
+            "lad_G06_inline_gates",
+            "G06IG",
+            make_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_iw),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+                UnsteadyBoundary(
+                    "River",
+                    "Reach",
+                    "2460",
+                    "Gate Openings",
+                    "1HOUR",
+                    tuple([2.0] * 25),
+                    gate_name="Gate1",
+                ),
+            ],
+            [("River", "Reach", "4420", 300.0)],
+            UnsteadyPlan(
+                short_id="G06IG",
+                comp_interval="30SEC",
+                theta=0.6,
+                unsteady_sf_method=2,
+                steady_sf_method=1,
+                ztol=0.001,
+                zsatol=0.001,
+                warmup_steps=60,
+                dt_ic=0.05,
+            ),
+            inline_weirs={4: iw2},
+        )
+    )
+
+    # 3. Lateral weir filling and draining a 20-acre storage area (Pond1: 14.0 -> 23.38 -> 17.34 ft)
+    q_ls = _raised_cosine_wave(500.0, 4500.0, hours=24, t_start=2, t_end=14)
+    lw = LateralWeirSpec(
+        rm="3400",
+        pos=3,
+        distance=50.0,
+        weir_width=15.0,
+        weir_coeff=2.0,
+        use_energy=False,
+        weir_type=0,
+        crest_x=(0.0, 400.0),
+        crest_y=(17.5, 17.3),
+        description="Lateral weir to Pond1",
+    )
+    sa = StorageAreaSpec(
+        name="Pond1",
+        vol_elev=((12.0, 0.0), (32.0, 400.0)),
+        initial_elev=14.0,
+    )
+    out.append(
+        write_unsteady_project(
+            "lad_G06_lateral_storage_area",
+            "G06LS",
+            make_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_ls),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+            ],
+            [("River", "Reach", "4420", 500.0)],
+            UnsteadyPlan(
+                short_id="G06LS",
+                comp_interval="30SEC",
+                theta=0.6,
+                unsteady_sf_method=2,
+                steady_sf_method=1,
+                ztol=0.001,
+                zsatol=0.001,
+                warmup_steps=60,
+                dt_ic=0.05,
+            ),
+            lateral_weirs={2: (lw, "Pond1")},
+            storage_areas=(sa,),
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
     "G02": build_G02,
     "G03": build_G03,
     "G04": build_G04,
     "G05": build_G05,
+    "G06": build_G06,
 }
 
 

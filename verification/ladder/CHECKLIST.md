@@ -65,5 +65,5 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] G03 | Downstream boundaries and flow reversal | Rating curve, tidal stage hydrograph (flow reversal), and out-of-phase stage backwater.
 - [x] G04 | Lateral inflows and unsteady junctions | Point and uniform lateral inflow hydrographs, and two-stream unsteady junction with offset peaks.
 - [x] G05 | Unsteady structures (bridge and culvert) | Flood wave through a bridge (low flow -> pressure -> weir) and a culvert (outlet -> inlet -> overtopping).
-- [ ] G06 | Unsteady inline and lateral structures with storage area | Inline weir/gates and lateral weir filling and draining a storage area.
+- [x] G06 | Unsteady inline and lateral structures with storage area | Inline weir/gates and lateral weir filling and draining a storage area.
 - [ ] G07 | Mixed-flow unsteady (LPI / Froude reduction) | Mild-steep-mild reach with moving hydraulic jump under Froude reduction.

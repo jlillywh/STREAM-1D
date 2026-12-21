@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::solvers::junction::part;
+use crate::solvers::crossing::InlineRating;
 use crate::solvers::lateral::{place, Segment};
 use crate::solvers::steady::{solve_steady, SteadyInputs, SteadyResult};
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
@@ -432,6 +433,8 @@ enum Gap {
         sides: Vec<Side>,
     },
     Structure(Crossing),
+    /// Inline weir/gate structure evaluated directly with UNET `V_total^2 / (2g)` approach head.
+    Inline(InlineRating),
     /// The reaches with these last nodes join here.
     Junction(Vec<usize>),
 }
@@ -576,7 +579,7 @@ impl Model {
                 let mut c: Vec<usize> = (2 * i..2 * i + 4).collect();
                 match gap {
                     Gap::River { sides, .. } => c.extend(sides.iter().filter_map(|s| s.storage.map(pond))),
-                    Gap::Structure(_) => {}
+                    Gap::Structure(_) | Gap::Inline(_) => {}
                     Gap::Junction(mouths) => c.extend(mouths.iter().flat_map(|j| [2 * j, 2 * j + 1])),
                 }
                 c
@@ -653,6 +656,20 @@ impl Model {
                 let forward = crossing.headwater(false, q, down) + mom - up;
                 let backward = down - (crossing.headwater(true, -q, up) - mom);
                 out.push(q.min(forward).max(backward - q.max(0.0)));
+            }
+            Block::Gap(Gap::Inline(rating), i) => {
+                let (q, up, down) = (x[2 * i], x[2 * i + 1], x[2 * i + 3]);
+                out.push(x[2 * i + 2] - q);
+                let q_calc = if up >= down {
+                    let a = self.row(x, *i).area().max(1e-6);
+                    let eg = up + q * q / (2.0 * G_METRIC * a * a);
+                    rating.flow(eg / FT_TO_M, up / FT_TO_M, down / FT_TO_M) * CFS_TO_CMS
+                } else {
+                    let a = self.row(x, *i + 1).area().max(1e-6);
+                    let eg = down + q * q / (2.0 * G_METRIC * a * a);
+                    -rating.flow(eg / FT_TO_M, down / FT_TO_M, up / FT_TO_M) * CFS_TO_CMS
+                };
+                out.push(q - q_calc);
             }
             Block::Gap(Gap::Junction(mouths), i) => {
                 out.push(x[2 * i + 2] - x[2 * i] - mouths.iter().map(|j| x[2 * j]).sum::<f64>());
@@ -1002,33 +1019,55 @@ impl Builder<'_> {
             } else if crossed {
                 let both = part(inputs, &[a, b], 0.0);
                 let is_bridge = !both.bridge_stations.as_ref().is_none_or(Vec::is_empty);
-                let low_chord = is_bridge.then(|| {
-                    let from_deck = both
-                        .bridge_deck_low_elevations
-                        .iter()
-                        .flatten()
-                        .flatten()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let from_simple = both
-                        .bridge_low_chords
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    from_deck.max(from_simple)
-                }).filter(|v| v.is_finite()).map(|v| v * length);
-                let bed = |i: usize| sections[i].y.iter().copied().fold(f64::INFINITY, f64::min) * length;
-                gaps.push(Gap::Structure(Crossing {
-                    inputs: SteadyInputs { lateral_structures: None, tributaries: None, max_spacing: None, structure_memory: Some(Default::default()), ..both },
-                    us: self.us,
-                    is_bridge,
-                    low_chord,
-                    beds: [bed(a), bed(b)],
-                    unit: (self.largest_flow / 6400.0).max(1e-6),
-                    highest: RefCell::default(),
-                    free_flow: RefCell::default(),
-                }));
+                let is_culvert = !both.culvert_stations.as_ref().is_none_or(Vec::is_empty);
+                let is_inline = !both.inline_structure_stations.as_ref().is_none_or(Vec::is_empty);
+                if is_inline && !is_bridge && !is_culvert {
+                    let units = if self.us { UnitSystem::USCustomary } else { UnitSystem::Metric };
+                    let inlet_metric = both.cross_sections.first().map(|xs| {
+                        let mut m = xs.clone();
+                        for v in &mut m.x {
+                            *v *= length;
+                        }
+                        for v in &mut m.y {
+                            *v *= length;
+                        }
+                        m
+                    });
+                    gaps.push(Gap::Inline(InlineRating::from_inputs(
+                        &both,
+                        0,
+                        units,
+                        inlet_metric.as_ref(),
+                    )));
+                } else {
+                    let low_chord = is_bridge.then(|| {
+                        let from_deck = both
+                            .bridge_deck_low_elevations
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let from_simple = both
+                            .bridge_low_chords
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        from_deck.max(from_simple)
+                    }).filter(|v| v.is_finite()).map(|v| v * length);
+                    let bed = |i: usize| sections[i].y.iter().copied().fold(f64::INFINITY, f64::min) * length;
+                    gaps.push(Gap::Structure(Crossing {
+                        inputs: SteadyInputs { lateral_structures: None, tributaries: None, max_spacing: None, structure_memory: Some(Default::default()), ..both },
+                        us: self.us,
+                        is_bridge,
+                        low_chord,
+                        beds: [bed(a), bed(b)],
+                        unit: (self.largest_flow / 6400.0).max(1e-6),
+                        highest: RefCell::default(),
+                        free_flow: RefCell::default(),
+                    }));
+                }
             } else {
                 let channel = above - below;
                 let side = |v: &Option<Vec<f64>>| {

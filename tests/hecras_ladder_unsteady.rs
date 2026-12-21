@@ -6,7 +6,8 @@
 
 use stream1d::geometry::{CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
 use stream1d::solvers::{
-    try_solve_unsteady, Hydrograph, LateralInflow, SteadyInputs, Tributary, UnsteadyInputs,
+    try_solve_unsteady, GateGroup, Hydrograph, LateralInflow, LateralStructure, SteadyInputs,
+    StorageArea, Tributary, UnsteadyInputs,
 };
 use stream1d::utils::UnitSystem;
 
@@ -786,4 +787,188 @@ fn ladder_g05_unsteady_bridge_and_culvert() {
         ],
         &[900.00, 898.18, 896.35, 894.52, 892.98, 892.98, 891.29, 889.60, 887.90, 886.21, 884.78],
     );
+}
+
+#[test]
+fn ladder_g06_inline_and_lateral_storage_area() {
+    let rms = [4420.0, 3920.0, 3420.0, 2920.0, 2500.0, 2420.0, 1920.0, 1420.0, 920.0, 420.0, 0.0];
+    let slope = 0.0005;
+    let z_down = 10.0;
+
+    let make_reach = || -> SteadyInputs {
+        let mut r = SteadyInputs::default();
+        r.cross_sections = rms
+            .iter()
+            .enumerate()
+            .map(|(idx, &rm)| {
+                let bed = z_down + rm * slope;
+                let (ce, cc) = if (3..=5).contains(&idx) { (0.3, 0.1) } else { (0.0, 0.0) };
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 50.0, 100.0, 150.0],
+                    y: vec![bed + 25.0, bed, bed, bed + 25.0],
+                    n_stations: vec![0.0, 50.0, 100.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(cc),
+                    coeff_expansion: Some(ce),
+                    unit_system: UnitSystem::USCustomary,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        r.downstream_bc_type = Some(2);
+        r.downstream_bc_slope = Some(slope);
+        r.friction_slope_method = Some(0);
+        r
+    };
+
+    let q_iw = raised_cosine_hydrograph(0, 300.0, 2500.0, 24, 2, 14);
+
+    // 1. lad_G06_inline_weir (broad-crested inline weir, crest = 16 ft)
+    let mut iw_reach = make_reach();
+    iw_reach.inline_structure_stations = Some(vec![2460.0]);
+    iw_reach.inline_structure_lengths = Some(vec![20.0]);
+    iw_reach.inline_structure_weir_coeffs = Some(vec![2.8]);
+    iw_reach.inline_structure_weir_shapes = Some(vec![0]);
+    iw_reach.inline_structure_design_heads = Some(vec![0.0]);
+    iw_reach.inline_structure_roadway_stations = Some(vec![vec![0.0, 50.0, 50.0, 100.0, 100.0, 150.0]]);
+    iw_reach.inline_structure_roadway_elevations = Some(vec![vec![30.0, 30.0, 16.0, 16.0, 30.0, 30.0]]);
+    iw_reach.inline_structure_crest_on_section = Some(vec![true]);
+    iw_reach.inline_structure_gates = Some(vec![vec![]]);
+    let g06_iw = UnsteadyInputs {
+        reach: iw_reach,
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_iw.clone()],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G06_inline_weir",
+        &g06_iw,
+        &[
+            (0, &[17.7074, 17.6903, 17.6756, 17.6628, 17.6533, 13.8674, 13.6173, 13.3672, 13.1171, 12.8671, 12.6571]),
+            (4, &[19.3471, 19.2917, 19.2429, 19.1998, 19.1675, 15.7420, 15.4657, 15.1938, 14.9274, 14.6682, 14.4571]),
+            (6, &[21.9130, 21.8165, 21.7270, 21.6440, 21.5791, 18.6521, 18.3900, 18.1305, 17.8740, 17.6209, 17.4113]),
+            (8, &[23.0472, 22.9407, 22.8399, 22.7445, 22.6685, 19.9492, 19.6970, 19.4453, 19.1942, 18.9437, 18.7338]),
+            (10, &[22.0813, 21.9895, 21.9024, 21.8197, 21.7536, 19.0449, 18.8026, 18.5586, 18.3126, 18.0645, 17.8542]),
+            (12, &[19.6103, 19.5621, 19.5169, 19.4744, 19.4409, 16.3958, 16.1705, 15.9404, 15.7049, 15.4628, 15.2535]),
+            (16, &[17.7076, 17.6905, 17.6757, 17.6629, 17.6535, 13.8680, 13.6180, 13.3680, 13.1180, 12.8680, 12.6580]),
+            (24, &[17.7076, 17.6905, 17.6757, 17.6629, 17.6535, 13.8680, 13.6180, 13.3680, 13.1180, 12.8680, 12.6580]),
+        ],
+        &[2500.00, 2496.48, 2492.97, 2489.49, 2486.56, 2486.56, 2483.21, 2479.85, 2476.49, 2473.13, 2470.31],
+    );
+
+    // 2. lad_G06_inline_gates (2 x 12 ft sluice gates @ 2.0 ft opening + 19 ft spillway)
+    let mut ig_reach = make_reach();
+    ig_reach.inline_structure_stations = Some(vec![2460.0]);
+    ig_reach.inline_structure_lengths = Some(vec![20.0]);
+    ig_reach.inline_structure_weir_coeffs = Some(vec![2.8]);
+    ig_reach.inline_structure_weir_shapes = Some(vec![0]);
+    ig_reach.inline_structure_design_heads = Some(vec![0.0]);
+    ig_reach.inline_structure_roadway_stations = Some(vec![vec![0.0, 50.0, 50.0, 100.0, 100.0, 150.0]]);
+    ig_reach.inline_structure_roadway_elevations = Some(vec![vec![30.0, 30.0, 19.0, 19.0, 30.0, 30.0]]);
+    ig_reach.inline_structure_crest_on_section = Some(vec![true]);
+    ig_reach.inline_structure_gates = Some(vec![vec![GateGroup {
+        gate_type: 0,
+        width: 12.0,
+        invert: 12.5,
+        opening: 2.0,
+        count: 2,
+        discharge_coeff: 0.6,
+        orifice_coeff: 0.8,
+        weir_coeff: Some(2.8),
+        weir_shape: 0,
+        ..Default::default()
+    }]]);
+    let g06_ig = UnsteadyInputs {
+        reach: ig_reach,
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_iw],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G06_inline_gates",
+        &g06_ig,
+        &[
+            (0, &[15.2296, 15.0814, 14.9500, 14.8365, 14.7530, 13.8684, 13.6177, 13.3683, 13.1177, 12.8683, 12.6578]),
+            (4, &[19.5680, 19.5288, 19.4973, 19.4716, 19.4534, 15.1996, 14.9080, 14.6234, 14.3473, 14.0817, 13.8688]),
+            (6, &[23.1748, 23.1149, 23.0596, 23.0086, 22.9690, 18.6322, 18.3699, 18.1103, 17.8537, 17.6006, 17.3910]),
+            (8, &[24.4034, 24.3364, 24.2734, 24.2141, 24.1671, 19.9458, 19.6936, 19.4419, 19.1908, 18.9403, 18.7304]),
+            (10, &[23.3924, 23.3358, 23.2821, 23.2314, 23.1909, 19.0565, 18.8141, 18.5701, 18.3241, 18.0760, 17.8656]),
+            (12, &[20.6364, 20.6063, 20.5777, 20.5504, 20.5283, 16.4473, 16.2209, 15.9900, 15.7538, 15.5113, 15.3019]),
+            (16, &[15.2299, 15.0810, 14.9504, 14.8361, 14.7536, 13.8675, 13.6184, 13.3677, 13.1183, 12.8678, 12.6582]),
+            (24, &[15.2299, 15.0810, 14.9504, 14.8361, 14.7536, 13.8675, 13.6184, 13.3676, 13.1183, 12.8677, 12.6582]),
+        ],
+        &[2500.00, 2496.05, 2492.09, 2488.14, 2484.82, 2484.82, 2481.47, 2478.11, 2474.74, 2471.38, 2468.55],
+    );
+
+    // 3. lad_G06_lateral_storage_area (lateral weir filling & draining Pond1)
+    let mut ls_reach = make_reach();
+    ls_reach.lateral_structures = Some(vec![LateralStructure {
+        upstream_station: 3420.0,
+        distance: 50.0,
+        side: 2,
+        weir_stations: vec![0.0, 400.0],
+        weir_elevations: vec![17.5, 17.3],
+        weir_coeff: Some(2.0),
+        weir_shape: 0,
+        use_energy: false,
+        ..Default::default()
+    }]);
+    let q_ls = raised_cosine_hydrograph(0, 500.0, 4500.0, 24, 2, 14);
+    let g06_ls = UnsteadyInputs {
+        reach: ls_reach,
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_ls],
+        storage_areas: vec![StorageArea {
+            initial_wsel: 14.0,
+            elevations: vec![12.0, 32.0],
+            volumes: vec![0.0, 400.0 * 43560.0],
+            lateral_structures: vec![(0, 0)],
+            inflow: None,
+        }],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G06_lateral_storage_area",
+        &g06_ls,
+        &[
+            (0, &[15.7784, 15.5284, 15.2784, 15.0284, 14.8184, 14.7784, 14.5284, 14.2784, 14.0284, 13.7784, 13.5684]),
+            (4, &[18.4672, 18.1459, 17.8118, 17.5934, 17.3705, 17.3282, 17.0652, 16.8048, 16.5475, 16.2937, 16.0838]),
+            (6, &[21.0867, 20.5589, 19.9569, 20.0760, 19.8397, 19.7951, 19.5194, 19.2495, 18.9865, 18.7310, 18.5228]),
+            (8, &[23.9697, 23.6937, 23.4163, 23.2129, 22.9999, 22.9593, 22.7065, 22.4544, 22.2032, 21.9529, 21.7434]),
+            (10, &[23.2572, 23.0505, 22.8455, 22.5289, 22.3246, 22.2856, 22.0409, 21.7949, 21.5473, 21.2981, 21.0874]),
+            (12, &[20.1002, 19.9736, 19.8510, 19.4837, 19.2902, 19.2531, 19.0193, 18.7819, 18.5403, 18.2942, 18.0834]),
+            (16, &[15.7941, 15.5486, 15.3043, 15.0534, 14.8437, 14.8038, 14.5542, 14.3045, 14.0548, 13.8049, 13.5950]),
+            (24, &[15.7801, 15.5306, 15.2813, 15.0311, 14.8211, 14.7811, 14.5311, 14.2811, 14.0312, 13.7812, 13.5712]),
+        ],
+        &[4500.00, 4492.05, 4483.86, 4329.40, 4322.76, 4321.49, 4313.54, 4306.77, 4309.98, 4313.18, 4315.86],
+    );
+    let ls_res = try_solve_unsteady(&g06_ls).expect("lad_G06_lateral_storage_area");
+    for &(h, expected_sa) in &[
+        (0, 14.0000), (4, 14.0633), (6, 20.0075), (8, 23.3136), (9, 23.3806),
+        (10, 22.6890), (12, 19.6727), (14, 17.5042), (18, 17.3732), (24, 17.3436),
+    ] {
+        let got = ls_res.storage_area_wsel[h][0];
+        assert!(
+            (got - expected_sa).abs() <= WSEL_LIMIT_FT,
+            "lad_G06_lateral_storage_area SA Pond1 h={h}: got {got:.4} vs HEC-RAS {expected_sa:.4} (diff {:+.4})",
+            got - expected_sa
+        );
+    }
 }

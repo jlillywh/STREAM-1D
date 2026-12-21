@@ -103,19 +103,17 @@ pub(crate) fn distances(inputs: &SteadyInputs, side: i32) -> Vec<(usize, f64)> {
 
 /// Flow (cfs) over a straight piece of crest of `length`, with the crest, the river level and the
 /// other side's level at both ends, in feet. Positive out of the river.
+///
+/// Matches HEC-RAS UNET: flow direction is governed by the segment-average water levels
+/// (`0.5*(river[0] + river[1])` vs `outside`) and submergence reduction is evaluated from the
+/// wetted-midpoint headwater/tailwater ratio rather than splitting across a zero-head crossing.
 fn piece_flow(coeff: f64, crest: Crest, length: f64, z: [f64; 2], river: [f64; 2], outside: f64) -> f64 {
-    // Where the levels cross, the flow turns.
-    let (a, b) = (river[0] - outside, river[1] - outside);
-    if a * b < 0.0 {
-        let t = a / (a - b);
-        let zm = z[0] + t * (z[1] - z[0]);
-        return piece_flow(coeff, crest, t * length, [z[0], zm], [river[0], outside], outside)
-            + piece_flow(coeff, crest, (1.0 - t) * length, [zm, z[1]], [outside, river[1]], outside);
+    let river_avg = 0.5 * (river[0] + river[1]);
+    if river_avg < outside {
+        -one_way(coeff, crest, length, z, [outside; 2], river)
+    } else {
+        one_way(coeff, crest, length, z, river, [outside; 2])
     }
-    if a + b < 0.0 {
-        return -one_way(coeff, crest, length, z, [outside; 2], river);
-    }
-    one_way(coeff, crest, length, z, river, [outside; 2])
 }
 
 /// Flow from `high` to `low` over a straight piece of crest.
@@ -129,21 +127,25 @@ fn one_way(coeff: f64, crest: Crest, length: f64, z: [f64; 2], high: [f64; 2], l
     // Dry ends are cut off.
     let cut = |dry: f64, wet: f64| if dry < 0.0 { dry / (dry - wet) } else { 0.0 };
     let (start, end) = (cut(h0, h1), 1.0 - cut(h1, h0));
-    let drowned = low[0].max(low[1]) > z[0].min(z[1]);
-    let parts = if drowned || crest.shape == 1 { 8 } else { 1 };
+    let parts = if crest.shape == 1 { 8 } else { 1 };
+    let t_mid = 0.5 * (start + end);
+    let h_mid = head(t_mid).max(0.0);
+    let submergence = if h_mid > 1e-9 {
+        ((mix(low, t_mid) - mix(z, t_mid)) / h_mid).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut q = 0.0;
     for k in 0..parts {
         let at = |k: usize| start + (end - start) * k as f64 / parts as f64;
         let (t0, t1) = (at(k), at(k + 1));
-        let (h0, h1) = (head(t0).max(0.0), head(t1).max(0.0));
-        let power = if (h1 - h0).abs() > 1e-6 {
-            0.4 * (h1.powf(2.5) - h0.powf(2.5)) / (h1 - h0)
+        let (ha, hb) = (head(t0).max(0.0), head(t1).max(0.0));
+        let power = if (hb - ha).abs() > 1e-6 {
+            0.4 * (hb.powf(2.5) - ha.powf(2.5)) / (hb - ha)
         } else {
-            (0.5 * (h0 + h1)).powf(1.5)
+            (0.5 * (ha + hb)).powf(1.5)
         };
-        let t = 0.5 * (t0 + t1);
-        let mean = 0.5 * (h0 + h1);
-        let submergence = if mean > 1e-9 { (mix(low, t) - mix(z, t)) / mean } else { 0.0 };
+        let mean = 0.5 * (ha + hb);
         q += coeff * (t1 - t0) * length * power * crest.factor(mean, submergence);
     }
     q

@@ -116,6 +116,26 @@ def evaluate_dir(folder: Path, *, skip: int = 0) -> tuple[bool, str]:
             pq = float(np.max(np.abs(s_qmax[valid_q] / h_qmax[valid_q] - 1.0)) * 100.0)
             max_pq_pct = max(max_pq_pct, pq)
 
+    if getattr(proj, "storage_order", None) and res.get("storage_area_wsel"):
+        h_sa = proj.hecras_hdf_storage(str(hdf))
+        if h_sa is not None:
+            s_sa = np.array(res["storage_area_wsel"], dtype=float)
+            n = min(len(s_sa), len(h_sa))
+            dsa = (s_sa[:n] - h_sa[:n])[skip:]
+            seen_sa = ~np.isnan(dsa).all(axis=0)
+            if seen_sa.any():
+                abs_dsa = np.abs(dsa[:, seen_sa])
+                mean_dz_sum += float(np.nanmean(abs_dsa)) * abs_dsa.size
+                mean_dz_n += abs_dsa.size
+                sa_max = float(np.nanmax(abs_dsa))
+                if sa_max > max_dz:
+                    max_dz = sa_max
+                    ti, si = np.unravel_index(int(np.nanargmax(np.nan_to_num(np.abs(dsa)))), dsa.shape)
+                    worst_desc = (
+                        f"SA {proj.storage_order[si]} h={ti + skip}: "
+                        f"dz={dsa[ti, si]:+.4f} ft (STREAM={s_sa[ti + skip, si]:.4f} HEC={h_sa[ti + skip, si]:.4f})"
+                    )
+
     mean_dz = mean_dz_sum / max(mean_dz_n, 1)
     ok = (max_dz <= LIMIT_FT) and (vol_err <= LIMIT_VOL_PCT) and (max_pq_pct <= LIMIT_PEAK_Q_PCT)
     summary = (

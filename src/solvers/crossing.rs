@@ -348,19 +348,95 @@ fn crest_above_ground(stations: &[f64], crest: &[f64], xs: &CrossSection) -> (Ve
     (ms, me)
 }
 
-/// Inline weir between two sections, with the side the water comes from as `inlet`.
-pub(crate) struct WeirCrossing<'a> {
-    inlet: Face<'a>,
-    outlet: Face<'a>,
-    /// Metric magnitude.
-    q: f64,
-    /// US customary, as the weir equations are.
+/// Crest and gate discharge curve of an inline structure (US customary units).
+pub(crate) struct InlineRating {
     coeff: f64,
     length: f64,
     crest: f64,
     profile: Option<(Vec<f64>, Vec<f64>)>,
     shape: Crest,
     gates: Vec<GateGroup>,
+}
+
+impl InlineRating {
+    pub fn from_inputs(
+        inputs: &SteadyInputs,
+        i: usize,
+        units: UnitSystem,
+        inlet_xs: Option<&CrossSection>,
+    ) -> Self {
+        let feet = |v: f64| if units == UnitSystem::Metric { v / FT_TO_M } else { v };
+        let coeff = pick(&inputs.inline_structure_weir_coeffs, i);
+        let coeff = match units {
+            UnitSystem::Metric => coeff.unwrap_or(1.44) / FT_TO_M.sqrt(),
+            UnitSystem::USCustomary => coeff.unwrap_or(2.6),
+        };
+        let length = feet(pick(&inputs.inline_structure_weir_lengths, i).unwrap_or(0.0));
+        let in_feet = |v: Vec<f64>| v.into_iter().map(feet).collect::<Vec<f64>>();
+        let mut profile = pick(&inputs.inline_structure_roadway_stations, i)
+            .zip(pick(&inputs.inline_structure_roadway_elevations, i))
+            .filter(|(s, e)| s.len() >= 2 && s.len() == e.len())
+            .map(|(s, e)| (in_feet(s), in_feet(e)));
+        if pick(&inputs.inline_structure_crest_on_section, i) == Some(true) {
+            if let (Some((s, e)), Some(xs)) = (&profile, inlet_xs) {
+                profile = Some(crest_above_ground(s, e, xs));
+            }
+        }
+        let metric = units == UnitSystem::Metric;
+        let gates: Vec<GateGroup> = pick(&inputs.inline_structure_gates, i)
+            .unwrap_or_default()
+            .iter()
+            .map(|g| g.in_feet(metric))
+            .collect();
+        let shape = Crest {
+            shape: pick(&inputs.inline_structure_weir_shapes, i).unwrap_or(0),
+            design_head: feet(pick(&inputs.inline_structure_design_heads, i).unwrap_or(0.0)),
+        };
+        let crest = match &profile {
+            Some((_, e)) => e.iter().copied().fold(f64::INFINITY, f64::min),
+            None => feet(pick(&inputs.inline_structure_crest_elevs, i).unwrap_or(0.0)),
+        };
+        let length = if length < 1e-9 && gates.is_empty() { 10.0 } else { length };
+        Self { coeff, length, crest, profile, shape, gates }
+    }
+
+    /// Flow (cfs) over the crest for an energy level and a tailwater in feet.
+    pub fn weir_flow(&self, energy: f64, tailwater: f64) -> f64 {
+        match &self.profile {
+            Some((s, e)) => profile_weir_flow(self.coeff, energy, tailwater, s, e, 0.0, self.shape),
+            None => {
+                let head = energy - self.crest;
+                if head < 1e-9 {
+                    return 0.0;
+                }
+                let submergence = (tailwater - self.crest) / head;
+                self.coeff * self.length * head.powf(1.5) * self.shape.factor(head, submergence)
+            }
+        }
+    }
+
+    /// Flow (cfs) through all open gates for upstream energy, upstream water level, and tailwater (ft).
+    pub fn gate_flow(&self, energy: f64, level: f64, tailwater: f64) -> f64 {
+        self.gates.iter().map(|g| g.flow(energy, level, tailwater)).sum()
+    }
+
+    /// Total flow (cfs) over the crest and through the gates for upstream energy, water level, and tailwater (ft).
+    pub fn flow(&self, energy: f64, level: f64, tailwater: f64) -> f64 {
+        self.weir_flow(energy, tailwater) + self.gate_flow(energy, level, tailwater)
+    }
+
+    pub fn sill(&self) -> f64 {
+        self.gates.iter().map(|g| g.invert).fold(self.crest, f64::min)
+    }
+}
+
+/// Inline weir between two sections, with the side the water comes from as `inlet`.
+pub(crate) struct WeirCrossing<'a> {
+    inlet: Face<'a>,
+    outlet: Face<'a>,
+    /// Metric magnitude.
+    q: f64,
+    rating: InlineRating,
 }
 
 /// Levels in user units and flow over one inline weir.
@@ -386,62 +462,21 @@ impl<'a> WeirCrossing<'a> {
     ) -> Self {
         inlet.full_section = true;
         outlet.full_section = true;
-        let feet = |v: f64| if units == UnitSystem::Metric { v / FT_TO_M } else { v };
-        let coeff = pick(&inputs.inline_structure_weir_coeffs, i);
-        let coeff = match units {
-            UnitSystem::Metric => coeff.unwrap_or(1.44) / FT_TO_M.sqrt(),
-            UnitSystem::USCustomary => coeff.unwrap_or(2.6),
-        };
-        let length = feet(pick(&inputs.inline_structure_weir_lengths, i).unwrap_or(0.0));
-        let in_feet = |v: Vec<f64>| v.into_iter().map(feet).collect::<Vec<f64>>();
-        let mut profile = pick(&inputs.inline_structure_roadway_stations, i)
-            .zip(pick(&inputs.inline_structure_roadway_elevations, i))
-            .filter(|(s, e)| s.len() >= 2 && s.len() == e.len())
-            .map(|(s, e)| (in_feet(s), in_feet(e)));
-        if pick(&inputs.inline_structure_crest_on_section, i) == Some(true) {
-            if let (Some((s, e)), Some(xs)) = (&profile, inlet.xs) {
-                profile = Some(crest_above_ground(s, e, xs));
-            }
-        }
-        let metric = units == UnitSystem::Metric;
-        let gates: Vec<GateGroup> = pick(&inputs.inline_structure_gates, i)
-            .unwrap_or_default()
-            .iter()
-            .map(|g| g.in_feet(metric))
-            .collect();
-        let shape = Crest {
-            shape: pick(&inputs.inline_structure_weir_shapes, i).unwrap_or(0),
-            design_head: feet(pick(&inputs.inline_structure_design_heads, i).unwrap_or(0.0)),
-        };
-        let crest = match &profile {
-            Some((_, e)) => e.iter().copied().fold(f64::INFINITY, f64::min),
-            None => feet(pick(&inputs.inline_structure_crest_elevs, i).unwrap_or(0.0)),
-        };
-        let length = if length < 1e-9 && gates.is_empty() { 10.0 } else { length };
-        Self { inlet, outlet, q, coeff, length, crest, profile, shape, gates }
+        let rating = InlineRating::from_inputs(inputs, i, units, inlet.xs);
+        Self { inlet, outlet, q, rating }
     }
 
     /// Flow (cfs) over the crest for an energy level and a tailwater in feet.
     fn weir_flow(&self, energy: f64, tailwater: f64) -> f64 {
-        match &self.profile {
-            Some((s, e)) => profile_weir_flow(self.coeff, energy, tailwater, s, e, 0.0, self.shape),
-            None => {
-                let head = energy - self.crest;
-                if head < 1e-9 {
-                    return 0.0;
-                }
-                let submergence = (tailwater - self.crest) / head;
-                self.coeff * self.length * head.powf(1.5) * self.shape.factor(head, submergence)
-            }
-        }
+        self.rating.weir_flow(energy, tailwater)
     }
 
     fn gate_flow(&self, energy: f64, tailwater: f64) -> f64 {
-        if self.gates.is_empty() {
+        if self.rating.gates.is_empty() {
             return 0.0;
         }
         let level = self.inlet.level_for_energy(energy * FT_TO_M, self.q) / FT_TO_M;
-        self.gates.iter().map(|g| g.flow(energy, level, tailwater)).sum()
+        self.rating.gate_flow(energy, level, tailwater)
     }
 
     /// Flow (cfs) over the crest and through the gates.
@@ -467,7 +502,7 @@ impl<'a> WeirCrossing<'a> {
     /// Energy level (metric) that passes the flow for a tailwater (metric).
     fn energy_needed(&self, tailwater: f64) -> f64 {
         let (q, tail) = (self.q / CFS_TO_CMS, tailwater / FT_TO_M);
-        let sill = self.gates.iter().map(|g| g.invert).fold(self.crest, f64::min);
+        let sill = self.rating.sill();
         let mut low = sill.max(tail);
         let mut rise = 1.0;
         while self.flow(low + rise, tail) < q && rise < 1e4 {
