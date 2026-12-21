@@ -65,18 +65,18 @@ Steady HEC-RAS example projects, compared in the Rust suite:
 
 | Project | Agreement |
 |---------|-----------|
-| Bald Eagle Creek: 178 sections, 10 bridges, average friction slope | 0.003 ft mean, 0.03 ft maximum; every bridge within 0.005 ft |
-| Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.001 ft mean, 0.007 ft maximum |
-| Baxter River, flood over three of the roads | 0.02 ft mean, 0.09 ft maximum |
-| Example 2, Beaver Creek, 14,000 cfs over the road (plus 0.3x to 2.2x flow sweep across Plans 1 to 4, 60 profiles) | 0.000 to 0.004 ft mean, 0.001 to 0.015 ft maximum across all 60 profiles |
-| Bogue Chitto, WSPRO contracted-opening bridge (`br_bog_p01_*`, 0.3x to 2.2x flows, 10 profiles) | 0.0002 to 0.0083 ft mean, 0.0024 to 0.0335 ft maximum across all 10 profiles (P1–P5 within 0.0083 ft, P6–P8 within 0.0188 ft with exact Schneider `L_opt`, `L_av < L_opt` water-edge parabola, and upstream persistence of Section 4 panel conveyance; P9–P10 2.2x high-flow pressure/weir within 0.0335 ft) |
-| Pine Creek, bridge scour (`br_scour_p01_*`, 0.3x to 2.2x flows, 5 profiles including 1.5x sluice pressure and 2.2x sluice + weir) | 0.001 to 0.002 ft mean, 0.002 to 0.006 ft maximum across all five flows |
-| Example 9, Putah Creek, mixed flow at a bridge (`putah_creek_mixed_flow`, HEC-RAS 7.0.2 `ex_mix9/MIXFLOW.p01.hdf`, all 20 sections, Class B Momentum) | 0.019 ft mean, 0.068 ft maximum |
-| Example 10, stream junction, energy method | within 0.01 ft |
-| Example 10, stream junction, momentum method | within 0.015 ft |
-| Example 10 with the tributary at 0 to 80 degrees, equal flows, and 400 ft lengths, momentum method (9 runs of HEC-RAS 7.0.2) | within 0.03 ft |
-| Example 10 with other flow splits, tributary 34% to 73% of the flow, momentum method (9 runs) | within 0.015 ft |
-| Example 10 with a very fast tributary (about 15 ft/s), where momentum has no subcritical balance (2 runs) | within 0.01 ft; both programs change to the energy method, which puts the tributary mouth at critical depth. Read such results with care |
+| Bald Eagle Creek: 178 sections, 10 bridges, average friction slope | 0.001 ft mean, 0.014 ft maximum; every bridge within 0.005 ft |
+| Baxter River: 173 sections, 5 bridges, two flows inside the channel | 0.000 to 0.001 ft mean, 0.001 ft maximum |
+| Baxter River, flood over three of the roads | 0.003 to 0.005 ft mean, 0.021 ft maximum |
+| Example 2, Beaver Creek, 14,000 cfs over the road (plus 0.3x to 2.2x flow sweep across Plans 1 to 4, 60 profiles) | 0.000 to 0.004 ft mean, 0.001 to 0.011 ft maximum across all 60 profiles |
+| Bogue Chitto, WSPRO contracted-opening bridge (`br_bog_p01_*`, 0.3x to 2.2x flows, 10 profiles) | 0.0000 to 0.0012 ft mean, 0.0001 to 0.0071 ft maximum across all 10 profiles (exact Schneider `L_opt`, `L_av < L_opt` water-edge parabola, Type 3 embankment-slope Tables `D-10`..`D-15` & `L_eff = L + 2*SS*h_unwet`, and upstream persistence of Section 4 panel conveyance under both WSPRO and high-flow Energy) |
+| Pine Creek, bridge scour (`br_scour_p01_*`, 0.3x to 2.2x flows, 5 profiles including 1.5x sluice pressure and 2.2x sluice + weir) | 0.0006 to 0.0011 ft mean, 0.0016 to 0.0030 ft maximum across all five flows |
+| Example 9, Putah Creek, mixed flow at a bridge (`putah_creek_mixed_flow`, HEC-RAS 7.0.2 `ex_mix9/MIXFLOW.p01.hdf`, all 20 sections, Class B Momentum) | 0.001 ft mean, 0.003 ft maximum |
+| Example 10, stream junction, energy method | within 0.005 ft |
+| Example 10, stream junction, momentum method | within 0.006 ft |
+| Example 10 with the tributary at 0 to 80 degrees, equal flows, and 400 ft lengths, momentum method (9 runs of HEC-RAS 7.0.2) | 9/9 within 0.007 ft (`ang60` 0.0055, `eqQ` 0.0036, `ang80` 0.0004 ft) |
+| Example 10 with other flow splits, tributary 34% to 73% of the flow, momentum method (9 runs) | 9/9 within 0.008 ft |
+| Example 10 with a very fast tributary (about 15 ft/s), where momentum has no subcritical balance (2 runs) | `revQb` 0.0002 ft, `revQ` 0.0110 ft (`CRIT_PAR` 0.01 ft stopping tolerance at the critical tributary mouth); both programs change to the energy method, which puts the tributary mouth at critical depth. Read such results with care |
 | Example 12, dam with 15 radial gates and an ogee spillway, seven flows (HEC-RAS 7.0.2 `NIT.p01.hdf`, all 35 sections) | 0.0002 to 0.0069 ft mean, 0.0003 to 0.0117 ft maximum; gate flow within 0.4% |
 | Example 15, lateral weir with gates, flow taken out of the river | within 0.01 ft; weir and gate flow within 0.2% |
 | Baxter River, two lateral weirs (5,279 and 5,513 ft long) | flow over each weir from the levels of HEC-RAS: equal within 0.1%; from own levels: within 6% in the flood |

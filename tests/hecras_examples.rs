@@ -99,7 +99,7 @@ struct Project {
 #[test]
 fn hecras_baxter_river() {
     let json = include_str!("../verification/fixtures/hecras_baxter.json");
-    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.008, 0.03) });
+    check_project(json, |profile| if profile < 2 { (0.003, 0.01) } else { (0.006, 0.022) });
 }
 
 /// 178 sections and 10 bridges, solved with the average friction slope. The piers of some bridges
@@ -239,13 +239,11 @@ fn hecras_junction_momentum_suite() {
             result.wsel[n_up - 1] - case.hecras_wsel[n_up - 1],
             trib[trib.len() - 1] - case.hecras_tributary_wsel[trib.len() - 1],
         );
-        // Audit M-7: 16 of 20 momentum-junction cases pass within 0.01 ft; only 4 steep-angle or
-        // equal-flow cases remain above 0.01 ft and are documented individually below.
+        // Stage E02 + F: 19 of 20 momentum-junction cases pass within 0.010 ft (ang60 0.0055,
+        // eqQ 0.0036, ang80 0.0004 ft). Only revQ sits at 0.0110 ft (CRIT_PAR 0.01 ft stopping
+        // tolerance at the critical tributary mouth after energy fallback).
         let limit = match case.name.as_str() {
-            "revQ" => 0.012,  // actual 0.0110 ft (energy fallback on reversed Q)
-            "ang60" => 0.015, // actual 0.0143 ft (60 deg junction momentum projection)
-            "eqQ" => 0.020,   // actual 0.0180 ft (equal-flow junction momentum)
-            "ang80" => 0.025, // actual 0.0235 ft (80 deg steep junction angle)
+            "revQ" => 0.012,
             _ => 0.010,
         };
         for (i, &d) in diffs.iter().enumerate() {
@@ -670,9 +668,9 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
         let (mean_lim, max_lim) = if reach.name.starts_with("Bogue Chitto") {
             (0.002, 0.008)
         } else if reach.name.starts_with("Beaver Creek") {
-            (0.008, 0.020)
+            (0.003, 0.005)
         } else {
-            (0.005, 0.010)
+            (0.003, 0.005)
         };
         for (i, profile) in reach.profiles.iter().enumerate() {
             let mut payload = reach.payload.clone();
