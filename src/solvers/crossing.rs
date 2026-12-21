@@ -9,7 +9,7 @@ use crate::solvers::culvert::{
     profile_weir_flow, CulvertSolveParams, CulvertSolveResult,
 };
 use crate::solvers::gates::{Crest, GateGroup};
-use crate::solvers::steady::{culvert_face_row, SteadyInputs};
+use crate::solvers::steady::{culvert_face_row, full_section_face_row, SteadyInputs};
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
 /// Highest velocity (m/s) used for the velocity head below a culvert.
@@ -22,11 +22,17 @@ pub(crate) struct Face<'a> {
     pub xs: Option<&'a CrossSection>,
     pub bed: f64,
     pub critical: f64,
+    pub full_section: bool,
 }
 
 impl Face<'_> {
     fn velocity(&self, level: f64, q: f64) -> f64 {
-        let area = culvert_face_row(self.table, self.xs, level).channel_area;
+        let row = if self.full_section {
+            full_section_face_row(self.table, self.xs, level)
+        } else {
+            culvert_face_row(self.table, self.xs, level)
+        };
+        let area = row.channel_area;
         if area > 1e-9 { q / area } else { 0.0 }
     }
 
@@ -374,10 +380,12 @@ impl<'a> WeirCrossing<'a> {
         inputs: &SteadyInputs,
         i: usize,
         units: UnitSystem,
-        inlet: Face<'a>,
-        outlet: Face<'a>,
+        mut inlet: Face<'a>,
+        mut outlet: Face<'a>,
         q: f64,
     ) -> Self {
+        inlet.full_section = true;
+        outlet.full_section = true;
         let feet = |v: f64| if units == UnitSystem::Metric { v / FT_TO_M } else { v };
         let coeff = pick(&inputs.inline_structure_weir_coeffs, i);
         let coeff = match units {

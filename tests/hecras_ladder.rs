@@ -6746,6 +6746,268 @@ fn ladder_c06_other_shapes() {
     }
 }
 
+/// Stage D01: Inline weir — broad-crested (level free & notched submerged) and ogee spillway
+/// (free & submerged, EM 1110-2-1603 Plate 3-5) matching HEC-RAS 7.0.2 within 0.01 ft across all
+/// 20 profiles.
+#[test]
+fn ladder_d01_inline_weir() {
+    let stations: [f64; 10] = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0];
+    let make_inputs = |q: f64,
+                       dn_type: i32,
+                       dn_val: f64,
+                       weir_coeff: f64,
+                       weir_shape: i32,
+                       design_head: f64,
+                       crest_x: Vec<f64>,
+                       crest_y: Vec<f64>|
+     -> SteadyInputs {
+        let cross_sections: Vec<CrossSection> = stations
+            .iter()
+            .map(|&rm| {
+                let z = ((10.0 + 0.0005 * rm) * 1e4).round() / 1e4;
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 80.0, 120.0, 200.0],
+                    y: vec![z + 40.0, z, z, z + 40.0],
+                    n_stations: vec![0.0, 80.0, 120.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(dn_type);
+        if dn_type == 0 {
+            inp.downstream_wsel = Some(dn_val);
+        } else if dn_type == 2 {
+            inp.downstream_bc_slope = Some(dn_val);
+        }
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.inline_structure_stations = Some(vec![1560.0]);
+        inp.inline_structure_lengths = Some(vec![40.0]);
+        inp.inline_structure_weir_coeffs = Some(vec![weir_coeff]);
+        inp.inline_structure_weir_shapes = Some(vec![weir_shape]);
+        inp.inline_structure_design_heads = Some(vec![design_head]);
+        inp.inline_structure_roadway_stations = Some(vec![crest_x]);
+        inp.inline_structure_roadway_elevations = Some(vec![crest_y]);
+        inp.inline_structure_crest_on_section = Some(vec![true]);
+        inp
+    };
+
+    let broad_free: &[(f64, [f64; 10])] = &[
+        (150.0, [20.6247, 20.6240, 20.6233, 20.6229, 12.7685, 12.7085, 12.5584, 12.4083, 12.2081, 12.0078]),
+        (400.0, [21.3733, 21.3693, 21.3656, 21.3638, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [22.2697, 22.2582, 22.2473, 22.2422, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [23.3429, 23.3180, 23.2944, 23.2831, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [24.5152, 24.4718, 24.4304, 24.4104, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+    ];
+    for &(q, expected) in broad_free {
+        let inp = make_inputs(q, 2, 0.0005, 2.6, 0, 0.0, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 broad_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let broad_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [21.5099, 21.5094, 21.5089, 21.5087, 21.5015, 21.5014, 21.5011, 21.5007, 21.5004, 21.5000]),
+        (400.0, [21.6122, 21.6086, 21.6052, 21.6036, 21.5108, 21.5098, 21.5075, 21.5053, 21.5026, 21.5000]),
+        (800.0, [22.2698, 22.2582, 22.2474, 22.2422, 21.5429, 21.5391, 21.5300, 21.5213, 21.5103, 21.5000]),
+        (1400.0, [23.3406, 23.3157, 23.2921, 23.2807, 21.6306, 21.6192, 21.5916, 21.5651, 21.5316, 21.5000]),
+        (2200.0, [24.5126, 24.4692, 24.4277, 24.4077, 21.8175, 21.7906, 21.7248, 21.6609, 21.5788, 21.5000]),
+    ];
+    for &(q, expected) in broad_sub {
+        let inp = make_inputs(
+            q, 0, 21.5, 2.6, 0, 0.0,
+            vec![0.0, 50.0, 54.0, 146.0, 150.0, 200.0],
+            vec![23.8, 23.8, 19.8, 19.8, 23.8, 23.8],
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 broad_sub Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let ogee_free: &[(f64, [f64; 10])] = &[
+        (150.0, [20.4982, 20.4975, 20.4967, 20.4964, 12.7685, 12.7085, 12.5584, 12.4083, 12.2081, 12.0078]),
+        (400.0, [21.0999, 21.0954, 21.0913, 21.0894, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [21.7902, 21.7764, 21.7636, 21.7575, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [22.6038, 22.5719, 22.5417, 22.5273, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [23.4606, 23.4001, 23.3423, 23.3144, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+    ];
+    for &(q, expected) in ogee_free {
+        let inp = make_inputs(q, 2, 0.0005, 3.9, 1, 3.5, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 ogee_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let ogee_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [21.5528, 21.5523, 21.5518, 21.5516, 21.5015, 21.5014, 21.5011, 21.5007, 21.5004, 21.5000]),
+        (400.0, [21.6550, 21.6514, 21.6481, 21.6465, 21.5108, 21.5098, 21.5075, 21.5053, 21.5026, 21.5000]),
+        (800.0, [21.9991, 21.9864, 21.9745, 21.9688, 21.5429, 21.5391, 21.5300, 21.5213, 21.5103, 21.5000]),
+        (1400.0, [22.6928, 22.6618, 22.6326, 22.6185, 21.6306, 21.6192, 21.5916, 21.5651, 21.5316, 21.5000]),
+        (2200.0, [23.5352, 23.4762, 23.4198, 23.3926, 21.8175, 21.7906, 21.7248, 21.6609, 21.5788, 21.5000]),
+    ];
+    for &(q, expected) in ogee_sub {
+        let inp = make_inputs(q, 0, 21.5, 3.9, 1, 3.5, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 ogee_sub Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+}
+
+/// Stage D02: Inline gates — single sluice, single radial (ogee sill), multi-group sluice + radial,
+/// and sluice gates with overtopping broad-crested weir across free, partial, and full submergence
+/// matching HEC-RAS 7.0.2 within 0.01 ft across all 20 profiles.
+#[test]
+fn ladder_d02_inline_gates() {
+    use stream1d::solvers::GateGroup;
+    let stations: [f64; 10] = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0];
+    let make_inputs = |q: f64, dn_type: i32, dn_val: f64, crest: f64, gates: Vec<GateGroup>| -> SteadyInputs {
+        let cross_sections: Vec<CrossSection> = stations
+            .iter()
+            .map(|&rm| {
+                let z = ((10.0 + 0.0005 * rm) * 1e4).round() / 1e4;
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 80.0, 120.0, 200.0],
+                    y: vec![z + 40.0, z, z, z + 40.0],
+                    n_stations: vec![0.0, 80.0, 120.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(dn_type);
+        if dn_type == 0 {
+            inp.downstream_wsel = Some(dn_val);
+        } else if dn_type == 2 {
+            inp.downstream_bc_slope = Some(dn_val);
+        }
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.inline_structure_stations = Some(vec![1560.0]);
+        inp.inline_structure_lengths = Some(vec![40.0]);
+        inp.inline_structure_weir_coeffs = Some(vec![2.6]);
+        inp.inline_structure_roadway_stations = Some(vec![vec![0.0, 200.0]]);
+        inp.inline_structure_roadway_elevations = Some(vec![vec![crest, crest]]);
+        inp.inline_structure_crest_on_section = Some(vec![true]);
+        inp.inline_structure_gates = Some(vec![gates]);
+        inp
+    };
+
+    let sluice = |w: f64, inv: f64, open: f64, count: i32| GateGroup {
+        gate_type: 0,
+        width: w,
+        invert: inv,
+        opening: open,
+        count,
+        discharge_coeff: 0.60,
+        orifice_coeff: 0.80,
+        weir_coeff: Some(2.60),
+        weir_shape: 0,
+        ..Default::default()
+    };
+    let radial = |w: f64, inv: f64, open: f64, count: i32| GateGroup {
+        gate_type: 1,
+        width: w,
+        invert: inv,
+        opening: open,
+        count,
+        discharge_coeff: 0.80,
+        trunnion_height: 10.0,
+        trunnion_exponent: 0.16,
+        opening_exponent: 0.72,
+        head_exponent: 0.62,
+        orifice_coeff: 0.80,
+        weir_coeff: Some(3.76),
+        weir_shape: 1,
+        design_head: 10.0,
+        ..Default::default()
+    };
+
+    let sl_cases: &[(f64, f64, f64, [f64; 10])] = &[
+        (350.0, 14.0, 6.0, [18.5784, 18.5682, 18.5589, 18.5545, 14.4320, 14.3930, 14.2992, 14.2106, 14.1006, 14.0000]),
+        (650.0, 14.0, 3.8, [19.4017, 19.3777, 19.3556, 19.3452, 15.1196, 15.0424, 14.8437, 14.6349, 14.3353, 14.0000]),
+        (950.0, 14.0, 3.0, [25.8220, 25.8165, 25.8113, 25.8088, 15.8277, 15.7278, 15.4621, 15.1654, 14.6894, 14.0000]),
+        (950.0, 21.8, 3.0, [25.8261, 25.8206, 25.8154, 25.8129, 21.8546, 21.8498, 21.8382, 21.8271, 21.8131, 21.8000]),
+        (950.0, 25.0, 4.5, [27.6420, 27.6385, 27.6352, 27.6337, 25.0208, 25.0190, 25.0147, 25.0104, 25.0051, 25.0000]),
+    ];
+    for &(q, tw, open, expected) in sl_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![sluice(20.0, 15.0, open, 1)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 sluice_single Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let rd_cases: &[(f64, f64, f64, [f64; 10])] = &[
+        (400.0, 14.0, 8.0, [18.3271, 18.3118, 18.2980, 18.2915, 14.5384, 14.4919, 14.3786, 14.2694, 14.1306, 14.0000]),
+        (800.0, 14.0, 4.8, [19.9125, 19.8835, 19.8565, 19.8438, 15.4774, 15.3874, 15.1507, 14.8930, 14.4993, 14.0000]),
+        (1200.0, 14.0, 4.0, [19.8569, 19.7885, 19.7241, 19.6932, 16.3875, 16.2763, 15.9764, 15.6337, 15.0542, 14.0000]),
+        (1200.0, 20.5, 4.0, [22.7411, 22.7188, 22.6978, 22.6877, 20.6373, 20.6252, 20.5961, 20.5682, 20.5331, 20.5000]),
+        (1200.0, 24.0, 6.0, [26.3486, 26.3410, 26.3338, 26.3303, 24.0439, 24.0401, 24.0309, 24.0220, 24.0107, 24.0000]),
+    ];
+    for &(q, tw, open, expected) in rd_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![radial(20.0, 15.0, open, 1)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 radial_single Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let gw_cases: &[(f64, [f64; 10])] = &[
+        (400.0, [16.8877, 16.8524, 16.8206, 16.8059, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [21.5828, 21.5680, 21.5541, 21.5475, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [23.2745, 23.2490, 23.2249, 23.2133, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [24.6344, 24.5925, 24.5525, 24.5332, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+        (3000.0, [25.7166, 25.6587, 25.6030, 25.5760, 21.4171, 21.3571, 21.2069, 21.0568, 20.8566, 20.6564]),
+    ];
+    for &(q, expected) in gw_cases {
+        let inp = make_inputs(q, 2, 0.0005, 21.5, vec![sluice(12.0, 14.0, 2.5, 2)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 gates_and_weir Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let mlt_cases: &[(f64, f64, (f64, i32), (f64, i32), [f64; 10])] = &[
+        (600.0, 14.0, (3.0, 1), (3.0, 2), [18.1366, 18.0981, 18.0629, 18.0464, 14.9999, 14.9279, 14.7440, 14.5538, 14.2871, 14.0000]),
+        (1100.0, 14.0, (3.0, 2), (3.0, 2), [18.4871, 18.3751, 18.2682, 18.2167, 16.1673, 16.0600, 15.7720, 15.4452, 14.9018, 14.0000]),
+        (1700.0, 14.0, (4.0, 2), (4.0, 3), [19.4288, 19.2531, 19.0794, 18.9934, 17.4264, 17.3034, 16.9698, 16.5846, 15.9204, 14.0000]),
+        (2200.0, 20.5, (4.0, 2), (4.0, 3), [22.7757, 22.6995, 22.6265, 22.5912, 20.9471, 20.9099, 20.8182, 20.7286, 20.6125, 20.5000]),
+        (2200.0, 23.0, (5.0, 2), (5.0, 3), [24.8102, 24.7704, 24.7324, 24.7141, 23.1972, 23.1803, 23.1392, 23.0995, 23.0486, 23.0000]),
+    ];
+    for &(q, tw, (so, sc), (ro, rc), expected) in mlt_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![sluice(12.0, 15.0, so, sc), radial(10.0, 15.0, ro, rc)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 multi_openings Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+}
+
 /// Stage D03: Lateral weir — water level and energy as the head, multi-section sloping/notched
 /// crest, and left-bank unequal L/Ch/R reach lengths with flow leaving the river (`<= 0.01 ft`
 /// at every section and `<= 1.0 cfs` lateral outflow vs HEC-RAS 7.0.2).

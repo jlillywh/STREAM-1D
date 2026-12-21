@@ -1738,6 +1738,19 @@ pub(crate) fn culvert_face_row(table: &GeometryTable, xs: Option<&CrossSection>,
     row
 }
 
+/// Full-section bounding face (e.g. upstream/downstream of an inline weir/gate structure),
+/// using total active flow area divided by `sqrt(alpha)` so velocity head matches
+/// `alpha * (Q / A_active)^2 / 2g`.
+pub(crate) fn full_section_face_row(
+    table: &GeometryTable,
+    xs: Option<&CrossSection>,
+    elev: f64,
+) -> GeometryRow {
+    let mut row = interpolate_step_row(table, xs, None, elev);
+    row.channel_area = flow_area_for_row(&row) / row.alpha.max(1.0).sqrt();
+    row
+}
+
 fn interpolate_step_row(
     table: &GeometryTable,
     xs: Option<&CrossSection>,
@@ -4343,6 +4356,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
         xs: densified_xs[k].as_ref(),
         bed: densified_z_mins[k],
         critical: critical_wsels[k],
+        full_section: false,
     };
     // Fast water leaves a bridge at critical depth at most, and without gaining energy.
     let below_bridge = |inlet: usize, outlet: usize, level: f64, solved_user: f64| {
@@ -4462,12 +4476,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                 .extend([i, i + 1].into_iter().filter(|j| !describes_flow_area(j)));
         }
     }
-    if let Some(ref _is_stations) = inputs.inline_structure_stations {
-        for (&i, _) in inline_structure_at_interval.iter() {
-            structure_adjacent_indices.insert(i);
-            structure_adjacent_indices.insert(i + 1);
-        }
-    }
+    // Bounding sections of an inline weir/gate structure are full cross sections (not
+    // channel-only bridge faces), so do not add them to `structure_adjacent_indices`.
     for (b_idx, interval) in bridge_face_intervals.iter().enumerate() {
         let Some(j) = *interval else { continue };
         // Sections around a four-section bridge are full cross sections, not bridge faces.

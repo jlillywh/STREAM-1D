@@ -46,8 +46,8 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
 
 ## D. Inline and lateral structures
-- [ ] D01 | Inline weir | Broad crested and ogee, free and submerged.
-- [ ] D02 | Inline gates | Sluice and radial, free, partly and fully submerged; one and more openings.
+- [x] D01 | Inline weir | Broad crested and ogee, free and submerged.
+- [x] D02 | Inline gates | Sluice and radial, free, partly and fully submerged; one and more openings.
 - [x] D03 | Lateral weir | Water level and energy as the head; flow leaving the river.
 
 ## E. Junctions
