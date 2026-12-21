@@ -1953,6 +1953,7 @@ struct StepTolerances {
     max_error_tol: f64,
     super_min_error_tol: f64,
     calc_critical_always: bool,
+    panel_overbanks1: bool,
 }
 
 impl Default for StepTolerances {
@@ -1964,11 +1965,17 @@ impl Default for StepTolerances {
             max_error_tol: HEC_MAX_ERROR_TOL,
             super_min_error_tol: HEC_SUPER_MIN_ERROR_TOL,
             calc_critical_always: false,
+            panel_overbanks1: false,
         }
     }
 }
 
 impl StepTolerances {
+    fn with_panel_overbanks1(mut self, panel_overbanks1: bool) -> Self {
+        self.panel_overbanks1 = panel_overbanks1;
+        self
+    }
+
     fn from_inputs(inputs: &SteadyInputs, unit_system: UnitSystem) -> Self {
         let scale = if unit_system == UnitSystem::USCustomary {
             FT_TO_M
@@ -1993,6 +2000,7 @@ impl StepTolerances {
             max_error_tol,
             super_min_error_tol: HEC_SUPER_MIN_ERROR_TOL.min(max_error_tol),
             calc_critical_always: inputs.calc_critical_always.unwrap_or(false),
+            panel_overbanks1: false,
         }
     }
 }
@@ -2117,7 +2125,20 @@ fn solve_step_varying_flow_outcome_with_options(
     prev_sf: Option<f64>,
     tols: StepTolerances,
 ) -> Option<StepOutcome> {
-    let row1 = interpolate_step_row(table1, xs1, ineffective1, y1);
+    let mut row1 = interpolate_step_row(table1, xs1, ineffective1, y1);
+    if tols.panel_overbanks1 {
+        if let Some(panel) = xs1.and_then(|xs| {
+            crate::solvers::bridge::wspro::wspro_section_data(xs, y1, true)
+        }) {
+            row1.conveyance = panel.conveyance;
+            row1.conveyance_left = panel.zone_k[0];
+            row1.conveyance_right = panel.zone_k[2];
+            row1.alpha = panel.alpha;
+            row1.beta = panel.beta;
+            row1.area = panel.area;
+            row1.active_area = panel.area;
+        }
+    }
     let a1 = step_flow_area(&row1, use_channel1, ineffective1);
     if a1 < 1e-6 {
         return None;
@@ -4453,6 +4474,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             }
 
             let mut wspro_approach_override: Option<(usize, f64)> = None;
+            let mut wspro_approach_indices: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
             let mut sub_prev_sf: Option<f64> = None;
             for i in (0..dm - 1).rev() {
                 if let Some((target, ws_app)) = wspro_approach_override {
@@ -4460,6 +4483,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         wspro_approach_override = None;
                         sub_wsel[i] = ws_app;
                         sub_valid[i] = ws_app > critical_wsels[i] + 1e-6;
+                        wspro_approach_indices.insert(i);
                         sub_prev_sf = None;
                         continue;
                     }
@@ -4619,7 +4643,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&(i + 1)),
                         structure_adjacent_indices.contains(&i),
                         sub_prev_sf,
-                        step_tols,
+                        step_tols
+                            .with_panel_overbanks1(wspro_approach_indices.contains(&(i + 1))),
                     )
                     .map(|outcome| {
                         if outcome.case == StandardStepCase::MinimumError {
@@ -4695,6 +4720,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
             }
 
             let mut wspro_approach_override: Option<(usize, f64)> = None;
+            let mut wspro_approach_indices: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
             let mut sub_prev_sf: Option<f64> = None;
             for i in 0..dm - 1 {
                 if let Some((target, ws_app)) = wspro_approach_override {
@@ -4702,6 +4729,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         wspro_approach_override = None;
                         sub_wsel[i + 1] = ws_app;
                         sub_valid[i + 1] = ws_app > critical_wsels[i + 1] + 1e-6;
+                        wspro_approach_indices.insert(i + 1);
                         sub_prev_sf = None;
                         continue;
                     }
@@ -4853,7 +4881,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&i),
                         structure_adjacent_indices.contains(&(i + 1)),
                         sub_prev_sf,
-                        step_tols,
+                        step_tols
+                            .with_panel_overbanks1(wspro_approach_indices.contains(&i)),
                     )
                     .map(|outcome| {
                         if outcome.case == StandardStepCase::MinimumError {

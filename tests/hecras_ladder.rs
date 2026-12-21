@@ -6889,3 +6889,76 @@ fn ladder_e02_momentum_junction() {
         }
     }
 }
+
+/// Stage F01 follow-up: WSPRO effective approach length `L_av` for short approach reaches
+/// (`L < L_opt`, water-edge parabola `y_p = min(L_opt, sqrt(L^2 + 2*L*x_edge))`) on B12 at
+/// `L = 15 ft` and `L = 50 ft` (`L_opt ~= 95 ft`), plus upstream persistence of WSPRO Section 4
+/// panel-subdivided overbank conveyance (`<= 0.01 ft` across all 100 sections vs HEC-RAS 7.0.2).
+#[test]
+fn stage_f01_wspro_lav_short_approach_and_panel_upstream() {
+    let cases: &[(&str, f64, &[(f64, [f64; 10])])] = &[
+        (
+            "probe_b12_L15",
+            15.0,
+            &[
+                (300.0, [15.4412, 15.1814, 14.9157, 14.9131, 14.8541, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.3135, 17.0562, 16.7939, 16.7811, 16.7067, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.5685, 18.3369, 18.1070, 17.9677, 17.8267, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.5539, 19.3614, 19.1767, 18.8373, 18.5709, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.4420, 20.2772, 20.1212, 19.5867, 19.1702, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+        (
+            "probe_b12_L50",
+            50.0,
+            &[
+                (300.0, [15.4550, 15.1993, 14.9389, 14.9131, 14.8541, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.3282, 17.0749, 16.8179, 16.7811, 16.7066, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.5854, 18.3586, 18.1349, 17.9684, 17.8264, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.5739, 19.3852, 19.2047, 18.8383, 18.5706, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.4640, 20.3021, 20.1491, 19.5878, 19.1699, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+    ];
+
+    let z_br = 10.936_f64;
+    let z_top = ((z_br + 33.0) * 10000.0).round() / 10000.0;
+    let z_toe = ((z_br + 5.0) * 10000.0).round() / 10000.0;
+
+    for &(name, l_app, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 4);
+            // Set approach reach length (XS 1800 -> XS 1600, index 2) to `l_app` (< L_opt ~= 95 ft)
+            // matching probe_b12_L15 / probe_b12_L50 (stations upstream shift by delta = 200 - l_app).
+            let delta = 200.0 - l_app;
+            for idx in 0..=2 {
+                inp.cross_sections[idx].station -= delta;
+            }
+            if let Some(ref mut rl) = inp.reach_lengths_left {
+                rl[2] = l_app;
+            }
+            if let Some(ref mut rr) = inp.reach_lengths_right {
+                rr[2] = l_app;
+            }
+            inp.bridge_wspro_abutment_types = Some(vec![1]);
+            inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top)]);
+            inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top)]);
+            inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+            inp.bridge_wspro_approach_centroids = Some(vec![Some(162.0)]);
+            inp.bridge_wspro_piers_continuous = Some(vec![true]);
+            inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+
+            let res = solve_steady(&inp);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}

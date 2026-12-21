@@ -668,7 +668,7 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
     let project: Project = serde_json::from_str(json).expect("fixture");
     for reach in &project.reaches {
         let (mean_lim, max_lim) = if reach.name.starts_with("Bogue Chitto") {
-            (0.012, 0.095)
+            (0.009, 0.035)
         } else if reach.name.starts_with("Beaver Creek") {
             (0.008, 0.020)
         } else {
