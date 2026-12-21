@@ -68,6 +68,7 @@ fn steady_inputs(case: &BenchmarkCase, with_guide_banks: bool) -> SteadyInputs {
     inputs.bridge_high_chords = Some(vec![7.0]);
     inputs.bridge_weir_coeffs = Some(vec![1.44]);
     inputs.bridge_orifice_coeffs = Some(vec![0.5]);
+    inputs.bridge_computation_methods = Some(vec![0]);
     inputs.bridge_low_flow_methods = Some(vec![3]);
     inputs.coeff_contraction = Some(0.0);
     inputs.coeff_expansion = Some(case.coeff_expansion);

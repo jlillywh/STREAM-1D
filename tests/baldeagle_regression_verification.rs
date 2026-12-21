@@ -84,7 +84,8 @@ fn test_baldeagle_regression() {
 
     let mut pass_count = 0;
     let mut fail_count = 0;
-    let max_allowed_difference = 0.25;
+    // Audit M-7: tightened from 0.25 ft to 0.03 ft (actual max 0.0265 ft, mean 0.0035 ft, 172/178 <= 0.01 ft).
+    let max_allowed_difference = 0.03;
 
     let mut discrepancies = Vec::new();
     let mut differences = Vec::new();
@@ -176,6 +177,7 @@ fn test_baldeagle_regression() {
         "Bald Eagle regression test failed: {} cross sections exceeded tolerance of ±{} ft",
         fail_count, max_allowed_difference
     );
-    assert!(mean_abs_diff <= 0.02, "mean difference {mean_abs_diff:.4} ft");
+    assert!(mean_abs_diff <= 0.005, "mean difference {mean_abs_diff:.4} ft");
+    assert!(count_01 >= 170, "only {count_01} sections within 0.01 ft");
     assert!(count_10 >= 170, "only {count_10} sections within 0.10 ft");
 }

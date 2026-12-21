@@ -740,6 +740,7 @@ mod tests {
         );
         has(
             warned(|i| {
+                i.bridge_computation_methods = Some(vec![0]);
                 i.bridge_stations = Some(vec![600.0]);
                 i.bridge_low_chords = Some(vec![9.0]);
                 i.bridge_high_chords = Some(vec![11.0]);

@@ -245,6 +245,46 @@ pub fn classify_low_flow(
     }
 }
 
+/// Canonical HEC-RAS Ch. 5 Eq. 5-8 Yarnell low-flow pier head loss (`H_3-2` in meters):
+/// `H = 2 K (K + 10 omega - 0.6) (alpha + 15 alpha^4) * V_2^2 / (2g)`
+/// where:
+/// - `alpha = A_p / (A_open_net + A_p)` is the obstructed pier fraction of the gross opening area,
+/// - `omega = (alpha_2 * V_2^2 / 2g) / (A_2 / T_2)` uses velocity-weighted head and hydraulic depth
+///   `A_2 / T_2` at Section 2 (falling back to `ds_max_depth_m` only when `ds_top_width_m <= 1e-6`),
+/// - the outer multiplier is plain `V_2^2 / 2g` (without `alpha_2`), verified against HEC-RAS 7.0.2
+///   on compound overbank flow (`lad_B04_yarnell_wide_k105`, `alpha_2 = 1.30..1.86`: matches within
+///   `0.002 ft`, whereas including `alpha_2` outside is +75% high and omitting it in `omega` is -30% low).
+pub(crate) fn yarnell_head_loss_eq_5_8(
+    q_metric: f64,
+    pier_area_m2: f64,
+    opening_net_area_m2: f64,
+    ds_area_m2: f64,
+    ds_top_width_m: f64,
+    ds_alpha: f64,
+    ds_max_depth_m: f64,
+    yarnell_k: f64,
+) -> f64 {
+    if q_metric <= 1e-5 || pier_area_m2 <= 1e-6 || ds_area_m2 <= 1e-5 {
+        return 0.0;
+    }
+    let gross_open = opening_net_area_m2.max(0.0) + pier_area_m2;
+    if gross_open <= 1e-6 {
+        return 0.0;
+    }
+    let ratio = (pier_area_m2 / gross_open).clamp(0.0, 0.99);
+    let velocity_head = (q_metric / ds_area_m2).powi(2) / (2.0 * G_METRIC);
+    let hyd_depth = if ds_top_width_m > 1e-6 {
+        ds_area_m2 / ds_top_width_m
+    } else {
+        ds_max_depth_m.max(1e-6)
+    };
+    let omega = (ds_alpha.max(1.0) * velocity_head) / hyd_depth;
+    2.0 * yarnell_k
+        * (yarnell_k + 10.0 * omega - 0.6)
+        * (ratio + 15.0 * ratio.powi(4))
+        * velocity_head
+}
+
 /// HEC-RAS Yarnell low-flow pier head loss (Class A): drop from section 3 to section 2.
 pub fn yarnell_pier_head_loss(
     q_metric: f64,
@@ -255,26 +295,25 @@ pub fn yarnell_pier_head_loss(
     pier_shape: PierShape,
     flow_area_m2: f64,
 ) -> f64 {
-    if q_metric <= 1e-5 || flow_area_m2 <= 1e-5 {
-        return 0.0;
-    }
-
     let depth_down = (wsel_down_metric - z_bed_down_metric).max(0.0);
-    if depth_down <= 1e-5 {
+    if q_metric <= 1e-5 || flow_area_m2 <= 1e-5 || depth_down <= 1e-5 || num_piers <= 0 {
         return 0.0;
     }
-
     let a_piers = (num_piers as f64) * pier_width_m * depth_down;
-    yarnell_pier_head_loss_from_area(
+    let open_net = (flow_area_m2 - a_piers).max(0.0);
+    yarnell_head_loss_eq_5_8(
         q_metric,
-        wsel_down_metric,
-        z_bed_down_metric,
         a_piers,
+        open_net,
         flow_area_m2,
-        pier_shape,
+        0.0,
+        1.0,
+        depth_down,
+        pier_shape.yarnell_coefficient(),
     )
 }
 
+#[cfg(test)]
 pub(crate) fn yarnell_pier_head_loss_integrated(
     q_metric: f64,
     wsel_down_metric: f64,
@@ -282,43 +321,22 @@ pub(crate) fn yarnell_pier_head_loss_integrated(
     geom: &BridgeGeometry,
     flow_area_m2: f64,
 ) -> f64 {
-    if q_metric <= 1e-5 || flow_area_m2 <= 1e-5 {
+    let depth_down = (wsel_down_metric - z_bed_down_metric).max(0.0);
+    if q_metric <= 1e-5 || flow_area_m2 <= 1e-5 || depth_down <= 1e-5 {
         return 0.0;
     }
     let a_piers = pier_submerged_area_at_wsel(geom, wsel_down_metric, z_bed_down_metric);
-    yarnell_pier_head_loss_from_area(
+    let open_net = (flow_area_m2 - a_piers).max(0.0);
+    yarnell_head_loss_eq_5_8(
         q_metric,
-        wsel_down_metric,
-        z_bed_down_metric,
         a_piers,
+        open_net,
         flow_area_m2,
-        geom.pier_shape,
+        0.0,
+        1.0,
+        depth_down,
+        geom.pier_shape.yarnell_coefficient(),
     )
-}
-
-pub(crate) fn yarnell_pier_head_loss_from_area(
-    q_metric: f64,
-    wsel_down_metric: f64,
-    z_bed_down_metric: f64,
-    a_piers: f64,
-    flow_area_m2: f64,
-    pier_shape: PierShape,
-) -> f64 {
-    let depth_down = (wsel_down_metric - z_bed_down_metric).max(0.0);
-    if depth_down <= 1e-5 || a_piers <= 1e-6 {
-        return 0.0;
-    }
-
-    let a_unobstructed = (flow_area_m2 - a_piers).max(1e-5);
-    let a_piers_clamped = a_piers.min(a_unobstructed * 0.9);
-    let alpha = a_piers_clamped / a_unobstructed;
-
-    let v_ds = q_metric / flow_area_m2;
-    let velocity_head = (v_ds * v_ds) / (2.0 * G_METRIC);
-    let omega = velocity_head / depth_down;
-    let k = pier_shape.yarnell_coefficient();
-
-    2.0 * k * (k + 10.0 * omega - 0.6) * (alpha + 15.0 * alpha.powi(4)) * velocity_head
 }
 
 pub(crate) fn gross_opening_area_at_low_chord(
@@ -447,15 +465,22 @@ pub(crate) fn solve_low_flow_class_a(
         matches!(method, LowFlowMethod::Yarnell) && !active_resolved_piers(geom).is_empty();
 
     if use_yarnell {
-        let flow_area_net = yarnell_downstream_flow_area_m2(table_down, tw_m, geom.z_down_m, geom);
-
-        if flow_area_net > 1e-5 && q_metric > 1e-5 {
-            let hl = yarnell_pier_head_loss_integrated(
+        let ineff = ineffective_for_side(geom, false);
+        let ds_row = lookup_row(table_down, section_xs(geom, false), ineff, None, tw_m);
+        let ds_area = base_flow_area(&ds_row, ineff, None);
+        let a_piers = pier_submerged_area_at_wsel(geom, tw_m, geom.z_down_m);
+        let open_gross = yarnell_downstream_flow_area_m2(table_down, tw_m, geom.z_down_m, geom);
+        let open_net = (open_gross - a_piers).max(0.0);
+        if ds_area > 1e-5 && q_metric > 1e-5 {
+            let hl = yarnell_head_loss_eq_5_8(
                 q_metric,
-                tw_m,
-                geom.z_down_m,
-                geom,
-                flow_area_net,
+                a_piers,
+                open_net,
+                ds_area,
+                ds_row.top_width,
+                ds_row.alpha.max(1.0),
+                (tw_m - geom.z_down_m).max(1e-6),
+                geom.pier_shape.yarnell_coefficient(),
             );
             return tw_m + hl;
         }

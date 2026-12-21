@@ -11,9 +11,10 @@ use crate::geometry::{
     CrossSection, GeometryTable,
 };
 use crate::solvers::steady::FrictionSlopeMethod;
-use crate::utils::G_METRIC;
+use crate::utils::{FT_TO_M, G_METRIC};
 
 use super::high_flow::{bradley_weir_submergence_factor, effective_weir_submergence};
+use super::low_flow::yarnell_head_loss_eq_5_8;
 use super::opening::wspro_expansion_loss;
 use super::wspro::{
     compute_wspro_cd, effective_approach_length, flow_weighted_length,
@@ -22,6 +23,23 @@ use super::wspro::{
 
 /// Step used to find the first water level that balances, as a share of the search range.
 const SEARCH_STEPS: usize = 400;
+
+/// HEC-RAS `B_D_M` weight-off rerun threshold (m): when `Add Weight` is enabled and any bridge
+/// momentum step (`Three -> Bd -> Bu -> Two`) shows an upstream energy drop (< 0.0 ft), HEC-RAS
+/// disables the weight term and re-runs `B_MOMENT` once. Verified on level-6 `B_D_M` logs of the
+/// B07 narrow sloping-abutment bridge (`Q=1400` keeps weight with 1 `B_MOMENT` call; `Q=1420`
+/// triggers 2 `B_MOMENT` calls and matches `Add Weight = off`).
+const HEC_MOMENTUM_WEIGHT_DROP_TOL_M: f64 = 1e-9;
+
+/// HEC-RAS `B_D_END` per-step momentum energy-drop tolerance (0.03 ft): after any weight-off
+/// rerun, HEC-RAS keeps the momentum profile if total energy does not drop across the bridge
+/// (`EG_Two >= EG_Three`) and no individual step drops by more than `0.03 ft`; otherwise it
+/// defaults to the Energy (Standard Step) solution. Verified on level-6 `B_D_M`/`B_D_END` sweeps
+/// of the B07 narrow sloping-abutment bridge with and without `Add Weight`: `Q=1750..1875`
+/// (`dEG_3 = -0.020..-0.029 ft`) keep `MOMENTUM`, while `Q=1890` (`dEG_3 <= -0.030 ft`) switches
+/// to `ENERGY` (`19.5623 ft` vs momentum `19.31 ft`).
+const HEC_MOMENTUM_STEP_DROP_TOL_FT: f64 = 0.03;
+const HEC_MOMENTUM_STEP_DROP_TOL_M: f64 = HEC_MOMENTUM_STEP_DROP_TOL_FT * FT_TO_M;
 
 /// Deck and roadway outline across one face, in cross-section stations.
 #[derive(Debug, Clone, Default)]
@@ -263,8 +281,11 @@ pub struct FourSectionBridge<'a> {
     /// Standard-step water-surface convergence tolerance (m), used to mirror HEC-RAS
     /// STDSTPBR's f32 residual tiebreak across ineffective-area branches.
     pub std_step_tol: f64,
-    /// Critical levels found so far, as (section, flow, level). Start empty.
-    pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, f64, f64)>>,
+    /// Critical levels found so far, as `(section, q.to_bits(), level)`. Start empty.
+    pub(crate) critical_levels: std::cell::RefCell<Vec<(Section, u64, f64)>>,
+    /// Warning message recorded if a bridge root finder fails to find a valid root and falls back
+    /// to critical depth (Audit H-3).
+    pub(crate) root_fallback: std::cell::Cell<Option<&'static str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -282,6 +303,9 @@ pub struct FourSectionResult {
     /// Set when the requested low-flow method could not be used and another replaced it:
     /// `(requested, used)`.
     pub replaced_method: Option<(&'static str, &'static str)>,
+    /// Set when a bridge root-finding step could not find a valid root (residual > tolerance or
+    /// bracket exhausted) and fell back to critical depth.
+    pub root_fallback_warning: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -320,7 +344,20 @@ pub(crate) fn section_force(section: &ReachSection<'_>, wsel: f64) -> Option<Sec
     (area > 1e-5 && conveyance > 1e-9).then_some(SectionForce { area, conveyance, moment: p.moment, beta: p.beta })
 }
 
+/// Maximum cached critical-level entries per `FourSectionBridge` instance (Audit M-4 / L-6).
+const MAX_CRITICAL_LEVEL_ENTRIES: usize = 1024;
+
 impl Props {
+    #[cfg(test)]
+    pub(crate) fn set_test_area(&mut self, area: f64) {
+        self.area = area;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_area(&self) -> f64 {
+        self.area
+    }
+
     pub(crate) fn mix(&self, other: &Props, t: f64) -> Props {
         let f = |a: f64, b: f64| a + t * (b - a);
         Props {
@@ -410,40 +447,114 @@ impl FourSectionBridge<'_> {
         self.face(section).0.xs.y.iter().copied().fold(f64::INFINITY, f64::min)
     }
 
+    /// Returns `true` when the 1 cm memory grid cell `[lo, hi]` contains any elevation
+    /// discontinuity for `section` (low/high deck chords, stepped pier transitions, abutment
+    /// vertices, non-permanent ineffective-area triggers, blocked-obstruction crests, or levee
+    /// crests) so `StructureMemory` evaluates exact properties instead of interpolating across
+    /// the jump (Audit M-4).
+    fn cell_crosses_discontinuity(&self, section: Section, lo: f64, hi: f64) -> bool {
+        let in_cell = |z: f64| z.is_finite() && z >= lo - 1e-6 && z <= hi + 1e-6;
+        let (reach, deck) = self.face(section);
+        if reach.table.levee_left.is_some_and(|(_, z)| z.is_some_and(in_cell))
+            || reach.table.levee_right.is_some_and(|(_, z)| z.is_some_and(in_cell))
+        {
+            return true;
+        }
+        if let Some(flags) = reach.xs.is_overbank.as_ref().filter(|f| f.len() == reach.xs.y.len()) {
+            if let Some(first) = flags.iter().position(|&ob| !ob) {
+                if in_cell(reach.xs.y[first]) {
+                    return true;
+                }
+            }
+            if let Some(last) = flags.iter().rposition(|&ob| !ob) {
+                if in_cell(reach.xs.y[last]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ineff) = reach.xs.ineffective_flow_areas.as_ref() {
+            if ineff
+                .left_blocks
+                .iter()
+                .chain(ineff.right_blocks.iter())
+                .any(|b| !b.permanent && in_cell(b.elevation))
+            {
+                return true;
+            }
+        }
+        if let Some(blocks) = reach.xs.blocked_obstructions.as_ref() {
+            if blocks.iter().any(|b| b.elevations.iter().copied().any(in_cell)) {
+                return true;
+            }
+        }
+        if !matches!(section, Section::Two | Section::Three) {
+            if deck.low.iter().copied().any(in_cell)
+                || deck.high.iter().copied().any(in_cell)
+                || self.min_weir_elevation.is_some_and(in_cell)
+            {
+                return true;
+            }
+            if self
+                .face_piers(section)
+                .iter()
+                .any(|p| p.elevations.iter().copied().any(in_cell))
+            {
+                return true;
+            }
+            if self
+                .abutments
+                .iter()
+                .any(|a| a.elevations.iter().copied().any(in_cell))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn recall(&self, section: Section, moment: bool, wsel: f64, exact: impl Fn(f64) -> Props) -> Props {
         match &self.memory {
-            Some((memory, number)) => memory.props((*number, section, moment), wsel, exact),
+            Some((memory, number)) => memory.props(
+                (*number, section, moment),
+                wsel,
+                |lo, hi| self.cell_crosses_discontinuity(section, lo, hi),
+                exact,
+            ),
             None => exact(wsel),
         }
     }
 
-    fn props(&self, section: Section, wsel: f64) -> Option<Props> {
-        let p = match section {
+    fn exact_props_raw(&self, section: Section, wsel: f64) -> Props {
+        match section {
             Section::Two | Section::Three => {
                 let (reach, _) = self.face(section);
-                let exact = |w: f64| {
-                    let row = geometry_row_at_elevation(reach.table, Some(reach.xs), w, None, None);
-                    Props {
-                        area: flow_area_for_row(&row),
-                        conveyance: row.conveyance,
-                        alpha: row.alpha,
-                        top_width: row.top_width,
-                        ..Props::default()
-                    }
-                };
-                self.recall(section, false, wsel, exact)
+                let row = geometry_row_at_elevation(reach.table, Some(reach.xs), wsel, None, None);
+                Props {
+                    area: flow_area_for_row(&row),
+                    conveyance: row.conveyance,
+                    alpha: row.alpha,
+                    top_width: row.top_width,
+                    ..Props::default()
+                }
             }
             Section::Bu | Section::Bd => {
                 let (reach, deck) = self.face(section);
-                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, false);
-                self.recall(section, false, wsel, exact)
+                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel, false)
             }
             Section::BuOpen | Section::BdOpen => {
                 let (reach, deck) = self.face(section);
-                let exact = |w: f64| integrate(reach.xs, deck, self.face_piers(section), &self.abutments, w, true);
-                self.recall(section, false, wsel, exact)
+                integrate(reach.xs, deck, self.face_piers(section), &self.abutments, wsel, true)
             }
-        };
+        }
+    }
+
+    fn exact_props(&self, section: Section, wsel: f64) -> Option<Props> {
+        let p = self.exact_props_raw(section, wsel);
+        (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
+    }
+
+    fn props(&self, section: Section, wsel: f64) -> Option<Props> {
+        let p = self.recall(section, false, wsel, |w| self.exact_props_raw(section, w));
         (p.area > 1e-5 && p.conveyance > 1e-9).then_some(p)
     }
 
@@ -466,11 +577,15 @@ impl FourSectionBridge<'_> {
     /// Seed a pre-computed critical water surface elevation (for example from the reach's
     /// parabolic critical-depth sweep at bounding sections `Two` and `Three`).
     pub(crate) fn seed_critical(&self, section: Section, q: f64, level: f64) {
+        let q_bits = q.to_bits();
         let mut levels = self.critical_levels.borrow_mut();
-        if let Some(entry) = levels.iter_mut().find(|k| k.0 == section && k.1 == q) {
+        if let Some(entry) = levels.iter_mut().find(|k| k.0 == section && k.1 == q_bits) {
             entry.2 = level;
         } else {
-            levels.push((section, q, level));
+            if levels.len() >= MAX_CRITICAL_LEVEL_ENTRIES {
+                levels.clear();
+            }
+            levels.push((section, q_bits, level));
         }
     }
 
@@ -479,10 +594,20 @@ impl FourSectionBridge<'_> {
     /// section using smooth interior minima so the low-chord lid step does not create a false
     /// cliff minimum.
     fn critical(&self, section: Section, q: f64) -> f64 {
-        let known = self.critical_levels.borrow().iter().find(|k| k.0 == section && k.1 == q).map(|k| k.2);
+        let q_bits = q.to_bits();
+        let known = self
+            .critical_levels
+            .borrow()
+            .iter()
+            .find(|k| k.0 == section && k.1 == q_bits)
+            .map(|k| k.2);
         known.unwrap_or_else(|| {
             let level = self.find_critical(section, q);
-            self.critical_levels.borrow_mut().push((section, q, level));
+            let mut levels = self.critical_levels.borrow_mut();
+            if levels.len() >= MAX_CRITICAL_LEVEL_ENTRIES {
+                levels.clear();
+            }
+            levels.push((section, q_bits, level));
             level
         })
     }
@@ -500,17 +625,47 @@ impl FourSectionBridge<'_> {
         let energy = |w: f64| {
             self.props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
         };
+        let exact_energy = |w: f64| {
+            self.exact_props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
+        };
         let refine_min = |mut low: f64, mut high: f64| -> (f64, f64) {
-            while high - low > 1e-7 {
-                let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
-                if energy(a) < energy(b) {
-                    high = b;
+            let (orig_low, orig_high) = (low, high);
+            // Narrow quickly with cached properties, then refine around the minimum using exact
+            // properties (golden-section search: 1 exact eval/step) so 1 cm grid knots never pin wc.
+            if self.memory.is_some() {
+                while high - low > 0.04 {
+                    let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+                    if energy(a) < energy(b) {
+                        high = b;
+                    } else {
+                        low = a;
+                    }
+                }
+                low = (low - 0.015).max(orig_low);
+                high = (high + 0.015).min(orig_high);
+            }
+            const INV_PHI: f64 = 0.618_033_988_749_894_9;
+            let mut c = high - (high - low) * INV_PHI;
+            let mut d = low + (high - low) * INV_PHI;
+            let mut fc = exact_energy(c);
+            let mut fd = exact_energy(d);
+            while high - low > 1e-6 {
+                if fc < fd {
+                    high = d;
+                    d = c;
+                    fd = fc;
+                    c = high - (high - low) * INV_PHI;
+                    fc = exact_energy(c);
                 } else {
-                    low = a;
+                    low = c;
+                    c = d;
+                    fc = fd;
+                    d = low + (high - low) * INV_PHI;
+                    fd = exact_energy(d);
                 }
             }
             let w = 0.5 * (low + high);
-            (w, energy(w))
+            (w, exact_energy(w))
         };
 
         // For full bridge faces (`Bu`/`Bd`), water contacting the underside of the deck creates a
@@ -594,12 +749,58 @@ impl FourSectionBridge<'_> {
         refine_min(low, high).0
     }
 
-    /// First water level going away from critical depth where `residual` changes sign.
-    fn root_from(&self, start: f64, end: f64, residual: impl Fn(f64) -> Option<f64>) -> Option<f64> {
-        let step = (end - start) / self.search_steps() as f64;
+    fn high_chord_max(&self, section: Section) -> f64 {
+        self.face(section).1.high.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    /// Geometry-sized upper bound for a subcritical search above `base` (m), ensuring tall
+    /// embankments, high chords, and large upstream energy heads are covered (Audit H-3).
+    fn subcritical_search_end(&self, section: Section, base: f64, q: f64) -> f64 {
+        let ground_top = self
+            .face(section)
+            .0
+            .xs
+            .y
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let deck_top = self.high_chord_max(section);
+        let geom_top = ground_top.max(deck_top);
+        let hv = self
+            .props(section, base)
+            .map_or(0.0, |p| p.velocity_head(q))
+            .clamp(0.0, 200.0);
+        let top = if geom_top.is_finite() { base.max(geom_top) } else { base };
+        top + 15.0 + hv
+    }
+
+    /// First water level going away from `start` toward `end` where `residual` crosses zero AND
+    /// satisfies `|residual(w*)| <= tol`. False roots at discontinuities (low chords, ineffective
+    /// triggers, dry/wet edges) are rejected so scanning continues to the next bracket (Audit H-3).
+    fn root_from_tol(
+        &self,
+        start: f64,
+        end: f64,
+        residual: impl Fn(f64) -> Option<f64>,
+        tol: f64,
+    ) -> Option<f64> {
+        let span = (end - start).abs();
+        if span <= 1e-12 {
+            return residual(start).filter(|r| r.abs() <= tol).map(|_| start);
+        }
+        let steps = self
+            .search_steps()
+            .max((span / 0.035).ceil() as usize)
+            .min(3000);
+        let step = (end - start) / steps as f64;
         let mut a = start;
         let mut ra = residual(a);
-        for i in 1..=self.search_steps() {
+        if let Some(x) = ra {
+            if x.abs() <= tol && x == 0.0 {
+                return Some(a);
+            }
+        }
+        for i in 1..=steps {
             let b = start + i as f64 * step;
             let rb = residual(b);
             if let (Some(x), Some(y)) = (ra, rb) {
@@ -607,12 +808,93 @@ impl FourSectionBridge<'_> {
                     return Some(a);
                 }
                 if x * y <= 0.0 {
-                    return Some(refine((a, x), (b, y), |w| residual(w)));
+                    let cand = refine((a, x), (b, y), |w| residual(w));
+                    if residual(cand).is_some_and(|r| r.is_finite() && r.abs() <= tol) {
+                        return Some(cand);
+                    }
                 }
             }
             (a, ra) = (b, rb);
         }
         None
+    }
+
+    /// Subcritical root search starting at `start`: tries the local `[start, start + 15 m]` window
+    /// first (avoiding unnecessary far-above-deck evaluations) and expands through `initial_end`
+    /// up to 500 m whenever the residual remains negative (large backwater > 15 m, Audit H-3).
+    fn root_from_subcritical(
+        &self,
+        start: f64,
+        initial_end: f64,
+        residual: impl Fn(f64) -> Option<f64>,
+        tol: f64,
+    ) -> Option<f64> {
+        let mut lo = start;
+        let mut hi = start + 15.0;
+        if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
+            return Some(w);
+        }
+        if initial_end > hi + 1e-6 && residual(hi).is_some_and(|r| r < 0.0) {
+            lo = hi;
+            hi = initial_end;
+            if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
+                return Some(w);
+            }
+        }
+        for _ in 0..5 {
+            let r_hi = residual(hi);
+            if !r_hi.is_some_and(|r| r < 0.0) || hi - start >= 500.0 {
+                break;
+            }
+            let span = (hi - start).max(15.0);
+            lo = hi;
+            hi = (start + (span * 2.0).min(500.0)).max(lo + 15.0);
+            if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// Finds a physical monotone upward crossing (`residual` stepping from `< 0` to `> 0`) within
+    /// `max_jump` (e.g. `0.05 m` < HEC-RAS `Max Error Tol` 0.3 ft) when a natural overbank ridge
+    /// merge or bridge deck soffit causes a tiny conveyance step with no continuous `|r| <= 1e-4`
+    /// root anywhere in the subcritical window. Never accepts downward jumps or dry/wet edges.
+    fn subcritical_step_crossing(
+        &self,
+        start: f64,
+        end: f64,
+        residual: impl Fn(f64) -> Option<f64>,
+        max_jump: f64,
+    ) -> Option<f64> {
+        let span = (end - start).abs();
+        if span <= 1e-12 {
+            return None;
+        }
+        let steps = self.search_steps().max((span / 0.035).ceil() as usize).min(3000);
+        let step = (end - start) / steps as f64;
+        let mut a = start;
+        let mut ra = residual(a);
+        for i in 1..=steps {
+            let b = start + i as f64 * step;
+            let rb = residual(b);
+            if let (Some(x), Some(y)) = (ra, rb) {
+                let (r_lo, r_hi) = if a < b { (x, y) } else { (y, x) };
+                if r_lo < 0.0 && r_hi > 0.0 {
+                    let cand = refine((a, x), (b, y), |w| residual(w));
+                    if residual(cand).is_some_and(|r| r.is_finite() && r.abs() <= max_jump) {
+                        return Some(cand);
+                    }
+                }
+            }
+            (a, ra) = (b, rb);
+        }
+        None
+    }
+
+    /// First water level going away from critical depth where `residual` crosses zero within 1e-4.
+    fn root_from(&self, start: f64, end: f64, residual: impl Fn(f64) -> Option<f64>) -> Option<f64> {
+        self.root_from_tol(start, end, residual, 1e-4)
     }
 
     fn length_between(&self, a: Section, b: Section) -> f64 {
@@ -657,7 +939,7 @@ impl FourSectionBridge<'_> {
             Some(w2 + h2 - (w1 + h1 + sign * loss))
         };
         let end = if subcritical {
-            critical.max(w1) + 15.0
+            self.subcritical_search_end(to, critical.max(w1), q2)
         } else {
             self.bed(to) + 1e-4
         };
@@ -748,7 +1030,15 @@ impl FourSectionBridge<'_> {
             match residual(critical) {
                 // More energy is needed than there is: the flow passes through critical depth.
                 Some(r) if r >= 0.0 => critical,
-                _ => self.root_from(critical, end, residual).unwrap_or(critical),
+                _ => self
+                    .root_from_subcritical(critical, end, &residual, 1e-4)
+                    .or_else(|| self.subcritical_step_crossing(critical, end, &residual, 0.05))
+                    .unwrap_or_else(|| {
+                        self.root_fallback.set(Some(
+                            "bridge energy root finder failed to converge and fell back to critical depth",
+                        ));
+                        critical
+                    }),
             }
         } else {
             // In supercritical flow, moving below critical increases velocity head h2, which can
@@ -822,7 +1112,7 @@ impl FourSectionBridge<'_> {
     /// channel bed slope calculation for the momentum weight term (`W_x`).
     fn momentum_bed_elevation(&self, section: Section, q: f64) -> f64 {
         let wc = self.critical(section, q);
-        if let Some(p) = self.props(section, wc) {
+        if let Some(p) = self.exact_props(section, wc) {
             if p.wetted_width > 1e-9 {
                 return wc - p.area / p.wetted_width;
             }
@@ -1021,11 +1311,18 @@ impl FourSectionBridge<'_> {
             let outside = 0.5 * (p1.area + p2.area) * (fric_term - bed_drop);
             Some(p2.specific_force(q) - target - outside)
         };
+        let mom_tol = 1e-4 * p1.specific_force(q).abs().max(1.0);
+        let end = self.subcritical_search_end(to, critical.max(w1), q);
         match residual(critical) {
             Some(r) if r >= 0.0 => critical,
             _ => self
-                .root_from(critical, critical.max(w1) + 15.0, residual)
-                .unwrap_or(critical),
+                .root_from_subcritical(critical, end, residual, mom_tol)
+                .unwrap_or_else(|| {
+                    self.root_fallback.set(Some(
+                        "bridge momentum root finder failed to converge and fell back to critical depth",
+                    ));
+                    critical
+                }),
         }
     }
 
@@ -1074,7 +1371,8 @@ impl FourSectionBridge<'_> {
         // Scan upward from bed toward critical depth so pier drag on Two -> Bu selects the
         // physical supercritical branch (d(residual)/dy < 0) rather than a drag-induced upper
         // root where faster approach flow would deepen the opening.
-        self.root_from(self.bed(to) + 1e-4, critical, residual)
+        let mom_tol = 1e-4 * p1.specific_force(q).abs().max(1.0);
+        self.root_from_tol(self.bed(to) + 1e-4, critical, residual, mom_tol)
     }
 
     fn momentum_step_down(&self, from: Section, w1: f64, to: Section, q: f64) -> f64 {
@@ -1095,10 +1393,18 @@ impl FourSectionBridge<'_> {
     /// Deepest water level at section 2 that carries the given energy.
     fn level_for_energy(&self, energy: f64, q: f64) -> f64 {
         let critical = self.critical(Section::Two, q);
-        self.root_from(energy.max(critical) + 1e-6, critical, |w| {
-            Some(self.energy_grade(Section::Two, w, q) - energy)
-        })
-        .unwrap_or(critical)
+        let top = energy.max(critical) + 1e-6;
+        let res = |w: f64| Some(self.energy_grade(Section::Two, w, q) - energy);
+        self.root_from_tol(top, critical, &res, 1e-4)
+            .or_else(|| self.subcritical_step_crossing(top, critical, &res, 0.05))
+            .unwrap_or_else(|| {
+                if !energy.is_finite() || self.energy_grade(Section::Two, critical, q) < energy {
+                    self.root_fallback.set(Some(
+                        "bridge energy-level root finder failed to converge and fell back to critical depth",
+                    ));
+                }
+                critical
+            })
     }
 
     /// Subcritical water level at section 2 for sluice-gate pressure flow (`B_PR_SL`), which
@@ -1159,20 +1465,17 @@ impl FourSectionBridge<'_> {
             return None;
         }
         let three = self.props(Section::Three, tailwater)?;
-        let ratio = opening.pier_area / (opening.area + opening.pier_area);
-        let velocity_head = (q_open / three.area).powi(2) / (2.0 * G_METRIC);
-        let hyd_depth = if three.top_width > 1e-6 {
-            three.area / three.top_width
-        } else {
-            (tailwater - self.bed(Section::Three)).max(1e-6)
-        };
-        let omega = three.velocity_head(q_open) / hyd_depth;
-        let k = self.yarnell_k;
-        Some(
-            tailwater
-                + 2.0 * k * (k + 10.0 * omega - 0.6) * (ratio + 15.0 * ratio.powi(4))
-                    * velocity_head,
-        )
+        let hl = yarnell_head_loss_eq_5_8(
+            q_open,
+            opening.pier_area,
+            opening.area,
+            three.area,
+            three.top_width,
+            three.alpha,
+            (tailwater - self.bed(Section::Three)).max(1e-6),
+            self.yarnell_k,
+        );
+        Some(tailwater + hl)
     }
 
     fn momentum_profile(&self, tailwater: f64, q: f64) -> (f64, f64, f64) {
@@ -1204,7 +1507,10 @@ impl FourSectionBridge<'_> {
             let eg_bd = self.energy_grade(Section::Bd, bd, q);
             let eg_bu = self.energy_grade(Section::Bu, bu, q);
             let eg_two = self.energy_grade(Section::Two, two, q);
-            if eg_bd < eg_three - 1e-9 || eg_bu < eg_bd - 1e-9 || eg_two < eg_bu - 1e-9 {
+            if eg_bd < eg_three - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+                || eg_bu < eg_bd - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+                || eg_two < eg_bu - HEC_MOMENTUM_WEIGHT_DROP_TOL_M
+            {
                 return pass(false);
             }
         }
@@ -1223,22 +1529,17 @@ impl FourSectionBridge<'_> {
             return None;
         }
         let three = self.props(Section::Three, tailwater)?;
-        let ratio = opening.pier_area / (opening.area + opening.pier_area);
-        let velocity_head = (q / three.area).powi(2) / (2.0 * G_METRIC);
-        // HEC-RAS Ch. 5 Eq. 5-8: omega is the ratio of velocity head (alpha_2 * V_2^2 / 2g) to
-        // hydraulic depth (A_2 / T_2) at Section 2 (Section::Three).
-        let hyd_depth = if three.top_width > 1e-6 {
-            three.area / three.top_width
-        } else {
-            (tailwater - self.bed(Section::Three)).max(1e-6)
-        };
-        let omega = three.velocity_head(q) / hyd_depth;
-        let k = self.yarnell_k;
-        Some(
-            tailwater
-                + 2.0 * k * (k + 10.0 * omega - 0.6) * (ratio + 15.0 * ratio.powi(4))
-                    * velocity_head,
-        )
+        let hl = yarnell_head_loss_eq_5_8(
+            q,
+            opening.pier_area,
+            opening.area,
+            three.area,
+            three.top_width,
+            three.alpha,
+            (tailwater - self.bed(Section::Three)).max(1e-6),
+            self.yarnell_k,
+        );
+        Some(tailwater + hl)
     }
 
     /// Evaluates HEC-RAS `B_D_S_MX`: when an energy or momentum bridge pass goes critical at
@@ -1580,7 +1881,7 @@ impl FourSectionBridge<'_> {
                 };
                 *w_app = self.wspro_solve_root(
                     app_nb.critical,
-                    ws_two.max(app_nb.critical) + 15.0,
+                    self.subcritical_search_end(Section::Two, ws_two.max(app_nb.critical), q),
                     &[],
                     res_init,
                 );
@@ -1710,7 +2011,7 @@ impl FourSectionBridge<'_> {
                 };
                 let w3 = self.wspro_solve_root(
                     crit_three,
-                    crit_three.max(ws_three) + 15.0,
+                    self.subcritical_search_end(Section::Three, crit_three.max(ws_three), q),
                     &triggers_three,
                     res_three,
                 );
@@ -1728,8 +2029,12 @@ impl FourSectionBridge<'_> {
                 let hv = alpha_c * q * q / (2.0 * G_METRIC * p.area * p.area);
                 Some(w + hv - (eg_three + self.lengths[2] * sf))
             };
-            let ws_bd_new =
-                self.wspro_solve_root(crit_bd, crit_bd.max(ws_three_new) + 15.0, &[], res_bd);
+            let ws_bd_new = self.wspro_solve_root(
+                crit_bd,
+                self.subcritical_search_end(Section::Bd, crit_bd.max(ws_three_new), q),
+                &[],
+                res_bd,
+            );
             let p_bd = self.props(Section::Bd, ws_bd_new)?;
             let eg_bd = ws_bd_new + alpha_c * q * q / (2.0 * G_METRIC * p_bd.area * p_bd.area);
 
@@ -1739,8 +2044,12 @@ impl FourSectionBridge<'_> {
                 let sf = self.wspro_sf(q, p_bd.conveyance, p.conveyance)?;
                 Some(w + p.velocity_head(q) - (eg_bd + self.lengths[1] * sf))
             };
-            let ws_bu_new =
-                self.wspro_solve_root(crit_bu, crit_bu.max(ws_bd_new) + 15.0, &[], res_bu);
+            let ws_bu_new = self.wspro_solve_root(
+                crit_bu,
+                self.subcritical_search_end(Section::Bu, crit_bu.max(ws_bd_new), q),
+                &[],
+                res_bu,
+            );
             let p_bu = self.props(Section::Bu, ws_bu_new)?;
             let eg_bu = ws_bu_new + p_bu.velocity_head(q);
 
@@ -1752,7 +2061,7 @@ impl FourSectionBridge<'_> {
             };
             let ws_two_new = self.wspro_solve_root(
                 crit_two,
-                crit_two.max(ws_bu_new) + 15.0,
+                self.subcritical_search_end(Section::Two, crit_two.max(ws_bu_new), q),
                 &triggers_two,
                 res_two,
             );
@@ -1784,7 +2093,7 @@ impl FourSectionBridge<'_> {
                     Some(w + hv - (eg_two + l_av * sf))
                 };
                 let start_app = app_nb.critical;
-                let end_app = ws_two_new.max(start_app) + 15.0;
+                let end_app = self.subcritical_search_end(Section::Two, ws_two_new.max(start_app), q);
                 Some(self.wspro_solve_root(start_app, end_app, &triggers_app, res_app))
             } else {
                 None
@@ -1832,27 +2141,32 @@ impl FourSectionBridge<'_> {
         ))
     }
 
-    /// Checks HEC-RAS's B_D_END momentum energy-monotonicity criterion: total energy must not
-    /// decrease across the bridge (`Two >= Three`) or drop significantly on any individual step
-    /// (`Three -> Bd -> Bu -> Two`, within HEC-RAS's ~0.03 ft / 0.0091 m step tolerance).
+    /// Checks HEC-RAS's `B_D_END` momentum energy-monotonicity criterion: total energy must not
+    /// decrease across the bridge (`Two >= Three`) or drop by more than
+    /// `HEC_MOMENTUM_STEP_DROP_TOL_FT` (`0.03 ft`) on any individual step (`Three -> Bd -> Bu -> Two`).
     fn momentum_energy_valid(&self, tailwater: f64, bd: f64, bu: f64, two: f64, q: f64) -> bool {
-        const STEP_DROP_TOL_M: f64 = 0.03 * 0.3048;
         let eg_three = self.energy_grade(Section::Three, tailwater, q);
         let eg_bd = self.energy_grade(Section::Bd, bd, q);
         let eg_bu = self.energy_grade(Section::Bu, bu, q);
         let eg_two = self.energy_grade(Section::Two, two, q);
         eg_two >= eg_three - 1e-6
-            && eg_bd >= eg_three - STEP_DROP_TOL_M
-            && eg_bu >= eg_bd - STEP_DROP_TOL_M
-            && eg_two >= eg_bu - STEP_DROP_TOL_M
+            && eg_bd >= eg_three - HEC_MOMENTUM_STEP_DROP_TOL_M
+            && eg_bu >= eg_bd - HEC_MOMENTUM_STEP_DROP_TOL_M
+            && eg_two >= eg_bu - HEC_MOMENTUM_STEP_DROP_TOL_M
     }
 
+    /// Evaluates the requested low-flow bridge method.
+    ///
+    /// Returns `(internal_faces, ws_two, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method)`.
+    /// `internal_faces` is `Some((bd, bu))` for methods that compute internal bridge-face levels
+    /// (Energy, Momentum, WSPRO) and `None` for Yarnell, matching HEC-RAS `B_YARNEL`/`.O01` where
+    /// BU/BD are left blank because Yarnell solves Section 3 -> Section 2 directly (Audit M-5).
     fn low_flow_choice_detail(
         &self,
         tailwater: f64,
         q: f64,
         mixed: bool,
-    ) -> (f64, f64, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
+    ) -> (Option<(f64, f64)>, f64, bool, bool, Option<f64>, Option<f64>, Option<(&'static str, &'static str)>) {
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
         let crit_bd = self.critical(Section::Bd, q);
@@ -1870,10 +2184,10 @@ impl FourSectionBridge<'_> {
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
                     {
-                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                        return (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
-                (bd, bu, two, false, false, None, None, None)
+                (Some((bd, bu)), two, false, false, None, None, None)
             }
             LowFlowChoice::Momentum => {
                 // Per HEC-RAS Ch. 5 (B_D_END), if the momentum balance still produces an energy
@@ -1882,9 +2196,9 @@ impl FourSectionBridge<'_> {
                 let (bd, bu, two) = self.momentum_profile_for_regime(tailwater, q, mixed);
                 if !self.momentum_energy_valid(tailwater, bd, bu, two, q) {
                     let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                    (bd_e, bu_e, two_e, false, false, None, None, Some(("momentum", "energy")))
+                    (Some((bd_e, bu_e)), two_e, false, false, None, None, Some(("momentum", "energy")))
                 } else {
-                    (bd, bu, two, true, false, None, None, None)
+                    (Some((bd, bu)), two, true, false, None, None, None)
                 }
             }
             LowFlowChoice::Yarnell => {
@@ -1900,27 +2214,27 @@ impl FourSectionBridge<'_> {
                         && eg_m < self.min_weir_elevation()
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4)
                     {
-                        return (bd_m, bu_m, two_m, true, false, None, None, None);
+                        return (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
                 if let Some(y) = self.yarnell_answer(tailwater, q) {
-                    (tailwater, tailwater, y, false, false, None, None, None)
+                    (None, y, false, false, None, None, None)
                 } else {
                     let (bd, bu, two) = self.energy_profile(tailwater, q);
-                    (bd, bu, two, false, false, None, None, Some(("Yarnell", "energy")))
+                    (Some((bd, bu)), two, false, false, None, None, Some(("Yarnell", "energy")))
                 }
             }
             LowFlowChoice::Wspro => {
                 if let Some((bd, bu, two, down, app)) = self.wspro_profile(tailwater, q) {
-                    (bd, bu, two, false, true, down, app, None)
+                    (Some((bd, bu)), two, false, true, down, app, None)
                 } else {
                     let (bd, bu, two) = self.energy_profile(tailwater, q);
-                    (bd, bu, two, false, false, None, None, Some(("WSPRO", "energy")))
+                    (Some((bd, bu)), two, false, false, None, None, Some(("WSPRO", "energy")))
                 }
             }
             LowFlowChoice::Highest { momentum, yarnell, wspro } => {
                 let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
-                let mut best = (bd_e, bu_e, two_e, false, false, None, None, None);
+                let mut best = (Some((bd_e, bu_e)), two_e, false, false, None, None, None);
                 if momentum {
                     let (bd_m, bu_m, two_m) = self.momentum_profile_for_regime(tailwater, q, mixed);
                     let valid_m = self.momentum_energy_valid(tailwater, bd_m, bu_m, two_m, q);
@@ -1930,26 +2244,27 @@ impl FourSectionBridge<'_> {
                     let class_b_m = valid_m
                         && bu_m < deck_low
                         && (bu_m <= crit_bu + 1e-4 || bd_m <= crit_bd + 1e-4);
-                    if class_b_m || (valid_m && two_m > best.2) {
-                        best = (bd_m, bu_m, two_m, true, false, None, None, None);
+                    if class_b_m || (valid_m && two_m > best.1) {
+                        best = (Some((bd_m, bu_m)), two_m, true, false, None, None, None);
                     }
                 }
-                let class_b_locked = best.3
-                    && best.1 < deck_low
-                    && (best.1 <= crit_bu + 1e-4 || best.0 <= crit_bd + 1e-4);
+                let class_b_locked = best.2
+                    && best.0.is_some_and(|(bd, bu)| {
+                        bu < deck_low && (bu <= crit_bu + 1e-4 || bd <= crit_bd + 1e-4)
+                    });
                 if yarnell && !class_b_locked {
                     if let Some(y) = self.yarnell_answer(tailwater, q) {
-                        if y > best.2 {
-                            best = (tailwater, tailwater, y, false, false, None, None, None);
+                        if y > best.1 {
+                            best = (None, y, false, false, None, None, None);
                         }
                     }
                 }
                 if wspro && !class_b_locked {
                     if let Some((bd_w, bu_w, two_w, down_w, app_w)) = self.wspro_profile(tailwater, q) {
                         let eg_w = self.energy_grade(Section::Two, two_w, q);
-                        let eg_best = self.energy_grade(Section::Two, best.2, q);
+                        let eg_best = self.energy_grade(Section::Two, best.1, q);
                         if eg_w > eg_best {
-                            best = (bd_w, bu_w, two_w, false, true, down_w, app_w, None);
+                            best = (Some((bd_w, bu_w)), two_w, false, true, down_w, app_w, None);
                         }
                     }
                 }
@@ -1959,7 +2274,7 @@ impl FourSectionBridge<'_> {
     }
 
     fn low_flow_answer(&self, tailwater: f64, q: f64) -> f64 {
-        self.low_flow_choice_detail(tailwater, q, false).2
+        self.low_flow_choice_detail(tailwater, q, false).1
     }
 
     /// Properties of the opening under the deck, full to the highest low chord. Water over the
@@ -2282,6 +2597,7 @@ impl FourSectionBridge<'_> {
                             wsel_downstream: None,
                             wsel_approach: None,
                             replaced_method: None,
+                            root_fallback_warning: self.root_fallback.get(),
                         });
                     }
                 }
@@ -2302,6 +2618,7 @@ impl FourSectionBridge<'_> {
             wsel_downstream: None,
             wsel_approach: None,
             replaced_method,
+            root_fallback_warning: self.root_fallback.get(),
         })
     }
 
@@ -2319,15 +2636,19 @@ impl FourSectionBridge<'_> {
         q: f64,
         mixed_flow: bool,
     ) -> FourSectionResult {
-        let (bd_low, bu_low, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
+        self.root_fallback.set(None);
+        let (internal_faces, low, used_momentum, used_wspro, wspro_down, wspro_app, replaced_method) =
             self.low_flow_choice_detail(tailwater, q, mixed_flow);
+        let low_fallback = self.root_fallback.get();
         let low_energy = self.energy_grade(Section::Two, low, q);
         let deck_low = self.low_chord_max(Section::Bu);
         let crit_bu = self.critical(Section::Bu, q);
         let crit_bd = self.critical(Section::Bd, q);
         let critical = crit_bd.max(crit_bu);
         let low_super_exit = if mixed_flow && !used_wspro {
-            self.mixed_downstream_exit(tailwater, q, bd_low, bu_low, used_momentum)
+            internal_faces.and_then(|(bd_low, bu_low)| {
+                self.mixed_downstream_exit(tailwater, q, bd_low, bu_low, used_momentum)
+            })
         } else {
             None
         };
@@ -2339,6 +2660,7 @@ impl FourSectionBridge<'_> {
             wsel_downstream: wspro_down,
             wsel_approach: wspro_app,
             replaced_method,
+            root_fallback_warning: low_fallback,
         };
         // HEC-RAS compares the controlling low-flow upstream energy grade line (default) or
         // upstream water surface elevation (when Use EG for Pressure Criteria is off) against
@@ -2360,12 +2682,15 @@ impl FourSectionBridge<'_> {
             // When the opening and upstream section remain below the low chord (e.g. Putah Creek
             // Class B Momentum or Bogue Chitto 1.5x P2 WSPRO), HEC-RAS keeps the low-flow answer.
             let deck_low_bd = self.low_chord_max(Section::Bd);
-            if used_momentum && bu_low < deck_low && bd_low < deck_low_bd {
-                return low_result;
+            if let Some((bd_low, bu_low)) = internal_faces {
+                if used_momentum && bu_low < deck_low && bd_low < deck_low_bd {
+                    return low_result;
+                }
+                if used_wspro && low < deck_low && bu_low < deck_low && bd_low < deck_low_bd {
+                    return low_result;
+                }
             }
-            if used_wspro && low < deck_low && bu_low < deck_low && bd_low < deck_low_bd {
-                return low_result;
-            }
+            self.root_fallback.set(None);
             let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
             return FourSectionResult {
                 wsel: two_e,
@@ -2379,9 +2704,11 @@ impl FourSectionBridge<'_> {
                 wsel_downstream: None,
                 wsel_approach: None,
                 replaced_method: None,
+                root_fallback_warning: self.root_fallback.get(),
             };
         }
         let energy_result = || {
+            self.root_fallback.set(None);
             let (bd_e, bu_e, two_e) = self.energy_profile(tailwater, q);
             FourSectionResult {
                 wsel: two_e,
@@ -2395,6 +2722,7 @@ impl FourSectionBridge<'_> {
                 wsel_downstream: None,
                 wsel_approach: None,
                 replaced_method: None,
+                root_fallback_warning: self.root_fallback.get(),
             }
         };
         let energy = self.pressure_weir_energy(tailwater, q, true);
@@ -2426,6 +2754,7 @@ impl FourSectionBridge<'_> {
         } else {
             None
         };
+        self.root_fallback.set(None);
         let wsel = if !full_down && self.inlet_coeff <= 1e-6 {
             self.level_for_energy_sluice(energy, q)
         } else {
@@ -2439,6 +2768,7 @@ impl FourSectionBridge<'_> {
             wsel_downstream: None,
             wsel_approach: None,
             replaced_method: None,
+            root_fallback_warning: self.root_fallback.get(),
         }
     }
 
@@ -2449,6 +2779,7 @@ impl FourSectionBridge<'_> {
     /// under Highest Energy), Momentum steps downstream (`Two -> Bu -> Bd -> Three`) while flow
     /// stays below the deck low chord and does not gain energy; otherwise Energy is used.
     pub fn solve_downstream(&self, headwater: f64, q: f64) -> FourSectionResult {
+        self.root_fallback.set(None);
         let energy_down = || {
             let bu = self.energy_step(Section::Two, headwater, Section::Bu, q, false);
             let bd = self.energy_step(Section::Bu, bu, Section::Bd, q, false);
@@ -2475,6 +2806,7 @@ impl FourSectionBridge<'_> {
                     three
                 } else {
                     replaced_method = Some(("momentum", "energy"));
+                    self.root_fallback.set(None);
                     energy_down()
                 }
             }
@@ -2499,6 +2831,7 @@ impl FourSectionBridge<'_> {
             wsel_downstream: None,
             wsel_approach: None,
             replaced_method,
+            root_fallback_warning: self.root_fallback.get(),
         }
     }
 
@@ -3190,6 +3523,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         }
     }
 
@@ -3350,6 +3684,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let crit_low_q = bridge.critical(Section::Bu, 200.0);
@@ -3422,6 +3757,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let q = 80.0;
@@ -3571,6 +3907,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let c_a = 0.461 * 40.0;
@@ -3648,6 +3985,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let q = 100.0;
@@ -3839,6 +4177,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let q = 90.0;
@@ -3950,6 +4289,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         let w_with = build(true).momentum_answer(5.0, 80.0);
@@ -4017,6 +4357,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: std::cell::RefCell::new(Vec::new()),
+            root_fallback: std::cell::Cell::new(None),
         };
 
         // Case A: tailwater 2.8 m < low chord 3.0 m, high Q so standard-step BD rises above 3.0 m.
@@ -4221,6 +4562,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
 
         let (bd, bu, two) = bridge.momentum_profile(tw, q);
@@ -4276,6 +4618,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
         let p_with = build_adv(true, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
         let p_without = build_adv(false, LowFlowChoice::Momentum).momentum_profile(4.2, 35.0);
@@ -4353,6 +4696,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
 
         let br_eg = build(true, None);
@@ -4491,6 +4835,7 @@ mod tests {
             }),
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
 
         let r_wspro = build(LowFlowChoice::Wspro).solve_upstream(3.0, 150.0);
@@ -4625,6 +4970,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
         let yc = br.critical(Section::Bd, 350.0);
         assert!(
@@ -4699,6 +5045,7 @@ mod tests {
             wspro_approach: None,
             std_step_tol: 0.003048,
             critical_levels: Default::default(),
+            root_fallback: Default::default(),
         };
         let q = 140.0;
         let eg_target = 6.15;
@@ -4709,6 +5056,294 @@ mod tests {
         assert!(
             (br.energy_grade(Section::Two, w_sluice, q) - eg_target).abs() < 1e-3,
             "sluice root must balance target energy"
+        );
+    }
+
+    /// Audit H-3 verification 1: a momentum step with the low chord only 0.3 ft (0.0914 m) above
+    /// the subcritical root must produce identical answers in both memory and non-memory mode.
+    #[test]
+    fn audit_h3_low_chord_close_root_matches_memory_and_non_memory() {
+        let make_xs = |station: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 20.0, 20.0],
+                y: vec![15.0, 0.0, 0.0, 15.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.03],
+                unit_system: UnitSystem::Metric,
+                is_overbank: None,
+                blocked_obstructions: None,
+                coeff_contraction: None,
+                coeff_expansion: None,
+                ineffective_flow_areas: None,
+                guide_banks: None,
+            };
+            let table = xs.generate_lookup_table(40);
+            (xs, table)
+        };
+        let (xs_u, tab_u) = make_xs(100.0);
+        let (xs_d, tab_d) = make_xs(0.0);
+        let build = |low_chord: f64, mem: Option<std::sync::Arc<StructureMemory>>| {
+            let deck = FaceDeck {
+                stations: vec![0.0, 20.0],
+                low: vec![low_chord; 2],
+                high: vec![low_chord + 1.5; 2],
+            };
+            FourSectionBridge {
+                upstream: ReachSection { xs: &xs_u, table: &tab_u },
+                downstream: ReachSection { xs: &xs_d, table: &tab_d },
+                deck_up: deck.clone(),
+                deck_down: deck,
+                piers: vec![FacePier {
+                    station: 10.0,
+                    elevations: vec![0.0, 15.0],
+                    widths: vec![2.0, 2.0],
+                }],
+                piers_down: None,
+                abutments: vec![],
+                lengths: [10.0, 15.0, 10.0],
+                contraction: 0.3,
+                expansion: 0.5,
+                friction: FrictionSlopeMethod::AverageConveyance,
+                memory: mem.map(|m| (m, 0)),
+                low_flow: LowFlowChoice::Momentum,
+                high_flow_energy: false,
+                pressure_flow_use_energy: false,
+                momentum_add_friction: true,
+                momentum_add_weight: false,
+                inlet_coeff: 0.5,
+                orifice_coeff: 0.8,
+                weir_coeff: 1.44,
+                drag_coeff: 2.0,
+                yarnell_k: 1.25,
+                max_submergence: 0.95,
+                min_weir_elevation: None,
+                wspro: WsproParams::default(),
+                wspro_exit: None,
+                wspro_approach: None,
+                std_step_tol: 0.0001,
+                critical_levels: Default::default(),
+                root_fallback: Default::default(),
+            }
+        };
+        let q = 80.0;
+        let tw = 3.0;
+        // First find the exact BU momentum root with a high deck, then place low chord 0.3 ft above it.
+        let (_, bu_high, _) = build(10.0, None).momentum_profile(tw, q);
+        let low_chord = bu_high + 0.3 * 0.3048;
+        let no_mem = build(low_chord, None);
+        let with_mem = build(low_chord, Some(std::sync::Arc::new(StructureMemory::default())));
+        let (bd1, bu1, two1) = no_mem.momentum_profile(tw, q);
+        let (bd2, bu2, two2) = with_mem.momentum_profile(tw, q);
+        assert!(
+            (bd1 - bd2).abs() < 1e-3 && (bu1 - bu2).abs() < 1e-3 && (two1 - two2).abs() < 1e-3,
+            "H-3 low-chord close root mismatch: no_mem=({bd1:.5},{bu1:.5},{two1:.5}) vs mem=({bd2:.5},{bu2:.5},{two2:.5})"
+        );
+        assert!(no_mem.root_fallback.get().is_none() && with_mem.root_fallback.get().is_none());
+    }
+
+    /// Audit H-3 verification 2: a synthetic bridge with >20 m of backwater above `max(critical, w1)`
+    /// must expand its search window and find the true subcritical root rather than falling back to
+    /// critical depth.
+    #[test]
+    fn audit_h3_large_20m_backwater_does_not_fall_back_to_critical() {
+        let make_xs = |station: f64| {
+            let xs = CrossSection {
+                station,
+                x: vec![0.0, 0.0, 10.0, 10.0],
+                y: vec![60.0, 0.0, 0.0, 60.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.08],
+                unit_system: UnitSystem::Metric,
+                is_overbank: None,
+                blocked_obstructions: None,
+                coeff_contraction: None,
+                coeff_expansion: None,
+                ineffective_flow_areas: None,
+                guide_banks: None,
+            };
+            let table = xs.generate_lookup_table(60);
+            (xs, table)
+        };
+        let (xs_u, tab_u) = make_xs(1200.0);
+        let (xs_d, tab_d) = make_xs(0.0);
+        // Very narrow 1.0 m opening under a 50 m high deck over a long steep-loss reach produces >20 m backwater.
+        let deck = FaceDeck {
+            stations: vec![0.0, 4.5, 4.5, 5.5, 5.5, 10.0],
+            low: vec![-1.0, -1.0, 50.0, 50.0, -1.0, -1.0],
+            high: vec![55.0; 6],
+        };
+        let br = FourSectionBridge {
+            upstream: ReachSection { xs: &xs_u, table: &tab_u },
+            downstream: ReachSection { xs: &xs_d, table: &tab_d },
+            deck_up: deck.clone(),
+            deck_down: deck,
+            piers: vec![],
+            piers_down: None,
+            abutments: vec![],
+            lengths: [400.0, 400.0, 400.0],
+            contraction: 0.3,
+            expansion: 0.5,
+            friction: FrictionSlopeMethod::AverageConveyance,
+            memory: None,
+            low_flow: LowFlowChoice::Energy,
+            high_flow_energy: true,
+            pressure_flow_use_energy: true,
+            momentum_add_friction: true,
+            momentum_add_weight: false,
+            inlet_coeff: 0.5,
+            orifice_coeff: 0.8,
+            weir_coeff: 1.44,
+            drag_coeff: 2.0,
+            yarnell_k: 1.25,
+            max_submergence: 0.95,
+            min_weir_elevation: None,
+            wspro: WsproParams::default(),
+            wspro_exit: None,
+            wspro_approach: None,
+            std_step_tol: 0.0001,
+            critical_levels: Default::default(),
+            root_fallback: Default::default(),
+        };
+        let q = 80.0;
+        let tw = 4.0;
+        let crit_bu = br.critical(Section::Bu, q);
+        let res = br.solve_upstream(tw, q);
+        assert!(
+            res.wsel > crit_bu.max(tw) + 20.0,
+            "expected >20 m backwater above max(crit={crit_bu:.2}, tw={tw:.2}), got {:.2}",
+            res.wsel
+        );
+        assert!(
+            res.root_fallback_warning.is_none(),
+            "converged 20 m backwater must not emit fallback warning: {:?}",
+            res.root_fallback_warning
+        );
+    }
+
+    /// Audit H-3 verification 3: `root_from_tol` must reject a jump discontinuity (`|r| > tol`) and
+    /// continue to the true continuous root, and an unsolvable step must record a fallback warning.
+    #[test]
+    fn audit_h3_false_discontinuity_rejected_and_fallback_reports_warning() {
+        let (xs_u, tab_u) = make_sloping_roadway_xs(100.0, None);
+        let (xs_d, tab_d) = make_sloping_roadway_xs(0.0, None);
+        let br = make_bridge(
+            ReachSection { xs: &xs_u, table: &tab_u },
+            ReachSection { xs: &xs_d, table: &tab_d },
+            LowFlowChoice::Energy,
+            false,
+        );
+        // Piecewise residual with a jump discontinuity across 0 at w = 3.0 (jumps from -1.0 to +1.0,
+        // never near 0!) and a true continuous root at w = 7.25.
+        let res_with_jump = |w: f64| -> Option<f64> {
+            if w < 3.0 {
+                Some(-1.0)
+            } else if w < 5.0 {
+                Some(1.0)
+            } else {
+                Some(7.25 - w)
+            }
+        };
+        let r = br.root_from_tol(1.0, 10.0, res_with_jump, 1e-4);
+        assert!(
+            r.is_some_and(|w| (w - 7.25).abs() < 1e-4),
+            "H-3 root_from_tol must skip jump at 3.0 and find true root 7.25, got {r:?}"
+        );
+        // Pure jump discontinuity with NO continuous root must return None (never a false root).
+        let pure_jump = |w: f64| -> Option<f64> { Some(if w < 4.0 { -0.5 } else { 0.5 }) };
+        assert!(
+            br.root_from_tol(1.0, 10.0, pure_jump, 1e-4).is_none(),
+            "H-3 root_from_tol must reject pure jump discontinuity"
+        );
+        // Fallback warning recording check on level_for_energy when target energy exceeds search.
+        let br_warn = br;
+        br_warn.root_fallback.set(None);
+        let crit = br_warn.critical(Section::Two, 10.0);
+        // NaN energy causes root_from_tol to fail and fall back to critical with a recorded warning.
+        let w = br_warn.level_for_energy(f64::INFINITY, 10.0);
+        assert!((w - crit).abs() < 1e-9);
+        assert!(
+            br_warn.root_fallback.get().is_some(),
+            "expected fallback warning when level_for_energy falls back to critical depth"
+        );
+    }
+
+    /// Audit M-5: Yarnell solves Section 3 -> Section 2 directly without fabricating internal
+    /// BU/BD levels (`internal_faces == None`, matching HEC-RAS `B_YARNEL` / `.O01` BLANK BU/BD).
+    #[test]
+    fn audit_m5_yarnell_returns_blank_internal_faces() {
+        let (xs_u, tab_u) = make_sloping_roadway_xs(100.0, None);
+        let (xs_d, tab_d) = make_sloping_roadway_xs(0.0, None);
+        let mut br = make_bridge(
+            ReachSection { xs: &xs_u, table: &tab_u },
+            ReachSection { xs: &xs_d, table: &tab_d },
+            LowFlowChoice::Yarnell,
+            false,
+        );
+        br.piers = vec![FacePier {
+            station: 15.0,
+            elevations: vec![0.0, 10.0],
+            widths: vec![1.0, 1.0],
+        }];
+        let detail = br.low_flow_choice_detail(4.0, 20.0, false);
+        assert!(
+            detail.0.is_none(),
+            "Yarnell must leave internal BU/BD faces blank (None), got {:?}",
+            detail.0
+        );
+        assert!(detail.1 > 4.0, "Yarnell upstream WSEL must exceed tailwater, got {}", detail.1);
+    }
+
+    /// Regression test (Wailupe `new_w0_68` RM 0.12 P2): a flat horizontal overbank shelf creates
+    /// a real upward step in `EG(w) = w + alpha * V^2 / (2g)` where wetted perimeter turns on
+    /// instantaneously (`eg(shelf-) < target < eg(shelf+)`). `level_for_energy` must resolve the
+    /// shelf elevation via `subcritical_step_crossing` instead of falling back to critical depth.
+    #[test]
+    fn audit_h3_level_for_energy_handles_horizontal_overbank_bench_step() {
+        let shelf = 2.4384; // 8.00 ft
+        let x = vec![0.0, 100.0, 200.0, 210.0, 230.0, 240.0, 245.0, 345.0, 450.0];
+        let y = vec![5.0, 2.1, shelf, 1.5, 0.0, 1.5, shelf, shelf, 5.0];
+        let xs_u = CrossSection {
+            station: 100.0,
+            x,
+            y,
+            n_stations: vec![0.0, 210.0, 240.0],
+            n_values: vec![0.12, 0.037, 0.12],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, false, true, true, true]),
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let tab_u = xs_u.generate_lookup_table(200);
+        let (xs_d, tab_d) = make_sloping_roadway_xs(0.0, None);
+        let br = make_bridge(
+            ReachSection { xs: &xs_u, table: &tab_u },
+            ReachSection { xs: &xs_d, table: &tab_d },
+            LowFlowChoice::Energy,
+            false,
+        );
+        let q = 100.0;
+        let eg_lo = br.energy_grade(Section::Two, shelf - 1e-4, q);
+        let eg_hi = br.energy_grade(Section::Two, shelf + 1e-4, q);
+        assert!(
+            eg_hi > eg_lo + 5e-4,
+            "expected flat-shelf Manning upward EG jump across {shelf}: lo={eg_lo:.6}, hi={eg_hi:.6}"
+        );
+        let target_eg = 0.5 * (eg_lo + eg_hi);
+        br.root_fallback.set(None);
+        let w = br.level_for_energy(target_eg, q);
+        assert!(
+            (w - shelf).abs() < 1e-3,
+            "level_for_energy must resolve horizontal bench at {shelf:.4} m, got {w:.4} m (crit={:.4})",
+            br.critical(Section::Two, q)
+        );
+        assert!(
+            br.root_fallback.get().is_none(),
+            "resolved bench crossing must not emit fallback warning: {:?}",
+            br.root_fallback.get()
         );
     }
 }

@@ -178,9 +178,9 @@ export interface BridgeArrays {
   bridge_abutment_right_top_profile_stations?: number[][];
   bridge_abutment_right_top_profile_elevations?: number[][];
   /**
-   * 0 = STREAM-1D opening method (default). 1 = HEC-RAS four-section method: the bridge is solved
-   * between the cross sections on each side of it, and deck, pier and abutment stations are
-   * cross-section stations. See equations.md §A2.
+   * 1 = HEC-RAS four-section method (default): the bridge is solved between the cross sections
+   * on each side of it, and deck, pier and abutment stations are cross-section stations.
+   * 0 = legacy STREAM-1D opening method (deprecated opt-in; emits a warning). See equations.md §A2.
    */
   bridge_computation_methods?: number[];
   /** Four-section method: distance from the upstream cross section to the deck (default: centred). */

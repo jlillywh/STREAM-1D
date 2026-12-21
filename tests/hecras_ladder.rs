@@ -5469,3 +5469,654 @@ fn ladder_b13_skewed_bridge() {
         }
     }
 }
+
+/// Audit H-1 regression: omitting `bridge_computation_methods` (`None`) must use the
+/// ladder-verified four-section bridge engine and match HEC-RAS 7.0.2 within 0.01 ft on B02,
+/// B04, and B06. Explicit opt-in to legacy opening method `0` must emit a deprecation warning.
+#[test]
+fn audit_h1_default_bridge_engine_matches_b02_b04_b06() {
+    // B02 center pier (Energy) with bridge_computation_methods = None
+    let b02_exp = [22.2838, 22.1762, 22.0743, 20.8632, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687];
+    let mut b02 = stage_b_a05_bridge_inputs(3000.0, 140.0, 184.0, 3);
+    b02.bridge_computation_methods = None;
+    b02.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b02.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b02.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b02.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    let res_b02 = solve_steady(&b02);
+    for (i, (&got, &exp)) in res_b02.wsel.iter().zip(b02_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B02 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // B04 Yarnell (K = 0.90) with bridge_computation_methods = None
+    let b04_exp = [21.1861, 21.0450, 20.9108, 19.8298, 19.5798, 19.6858, 19.4952, 19.3015, 19.1152, 18.9237];
+    let mut b04 = stage_b_a05_bridge_inputs(2500.0, 140.0, 184.0, 1);
+    b04.bridge_computation_methods = None;
+    b04.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b04.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b04.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b04.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    b04.bridge_yarnell_coeffs = Some(vec![0.90]);
+    let res_b04 = solve_steady(&b04);
+    for (i, (&got, &exp)) in res_b04.wsel.iter().zip(b04_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B04 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // B06 stepped piers (Highest Energy) with bridge_computation_methods = None
+    let b06_exp = [19.8519, 19.6607, 19.4757, 19.1619, 18.9382, 18.8248, 18.6339, 18.4408, 18.2547, 18.0632];
+    let mut b06 = stage_b_a05_bridge_inputs(1800.0, 100.0, 234.0, 7);
+    b06.bridge_computation_methods = None;
+    b06.bridge_pier_drag_coeffs = Some(vec![2.0]);
+    b06.bridge_yarnell_coeffs = Some(vec![1.05]);
+    b06.bridge_pier_stations = Some(vec![vec![124.0, 162.0, 204.0]]);
+    b06.bridge_pier_stations_downstream = Some(vec![vec![124.0, 162.0, 204.0]]);
+    b06.bridge_pier_width_elevations = Some(vec![vec![
+        vec![8.0, 18.0, 18.5, 45.0],
+        vec![8.0, 14.0, 14.5, 20.0, 20.5, 45.0],
+        vec![8.0, 20.0, 45.0],
+    ]]);
+    b06.bridge_pier_width_values = Some(vec![vec![
+        vec![5.0, 5.0, 3.0, 3.0],
+        vec![7.0, 7.0, 5.0, 5.0, 3.0, 3.0],
+        vec![6.0, 3.5, 3.5],
+    ]]);
+    let res_b06 = solve_steady(&b06);
+    for (i, (&got, &exp)) in res_b06.wsel.iter().zip(b06_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B06 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // Explicit legacy opt-in (0) must warn that it is deprecated and unverified by the ladder
+    let mut legacy = b02.clone();
+    legacy.bridge_computation_methods = Some(vec![0]);
+    let res_legacy = solve_steady(&legacy);
+    assert!(
+        res_legacy.warnings.iter().any(|w| w.contains("legacy opening computation method (0)")),
+        "expected legacy method (0) deprecation warning, got {:?}",
+        res_legacy.warnings
+    );
+}
+
+/// Audit H-2 regression: four-section Yarnell and legacy opening Yarnell share one canonical
+/// HEC-RAS Eq. 5-8 implementation (hydraulic depth A/T and gross-area alpha) and agree to 1e-6 ft
+/// on a trapezoidal channel bridge.
+#[test]
+fn audit_h2_yarnell_engines_agree_on_b04_trapezoid() {
+    let make_xs = |station: f64, z0: f64| CrossSection {
+        station,
+        x: vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0],
+        y: vec![z0 + 60.0, z0 + 6.5, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 7.0, z0 + 60.0],
+        n_stations: vec![0.0, 140.0, 184.0],
+        n_values: vec![0.080, 0.032, 0.060],
+        unit_system: UnitSystem::USCustomary,
+        is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+        ..Default::default()
+    };
+    let mut four_sec = SteadyInputs::default();
+    four_sec.cross_sections = vec![make_xs(1600.0, 10.912), make_xs(1520.0, 10.912)];
+    four_sec.flow_rate = 600.0;
+    four_sec.downstream_wsel = Some(15.6); // Class A subcritical inside trapezoid (below bank 15.912)
+    four_sec.bridge_stations = Some(vec![1560.0]);
+    four_sec.bridge_low_chords = Some(vec![40.936]);
+    four_sec.bridge_high_chords = Some(vec![43.936]);
+    four_sec.bridge_low_flow_methods = Some(vec![1]); // Yarnell
+    four_sec.bridge_pier_shapes = Some(vec![0]); // Square K = 1.25
+    four_sec.bridge_pier_widths = Some(vec![4.0]);
+    four_sec.bridge_num_piers = Some(vec![1]);
+    four_sec.bridge_computation_methods = None; // default four-section
+
+    let mut legacy = four_sec.clone();
+    legacy.bridge_computation_methods = Some(vec![0]);
+
+    let w_four = solve_steady(&four_sec).wsel[0];
+    let w_legacy = solve_steady(&legacy).wsel[0];
+    assert!(
+        (w_four - w_legacy).abs() < 1e-6,
+        "H-2 Yarnell engines must match to 1e-6 ft on trapezoid: four_sec={w_four:.8}, legacy={w_legacy:.8}"
+    );
+}
+
+/// Audit H-4 regression: verify HEC-RAS 7.0.2 parity within 0.01 ft under HEC-RAS factory default
+/// tolerances (`Std Step Tol = 0.01 ft`, `Critical Tol = 0.01 ft`, `Max Trials = 20`, i.e., all
+/// tolerance fields omitted / `None`), including:
+/// 1. A02 deep normal-depth boundary (`y_n = 25.5..34.8 ft >= 25 ft`),
+/// 2. A13 supercritical flow with slope breaks and C&E (supercritical secant switch at iter 10),
+/// 3. A14 mixed-flow hydraulic jump,
+/// 4. Stage B bridges (B01, B04, B06, B13) using default four-section engine (`None`).
+#[test]
+fn audit_h4_default_tolerances_a02_deep_a13_a14_and_stage_b() {
+    // 1. A02 deep normal-depth boundary (>= 25 ft depth) at default tolerances
+    let deep_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let dist = (10 - k) as f64 * 500.0;
+            let z0 = ((10.0 + 0.0002 * dist) * 10000.0).round() / 10000.0;
+            CrossSection {
+                station: dist,
+                x: vec![0.0, 100.0, 160.0, 260.0],
+                y: vec![z0 + 50.0, z0, z0, z0 + 50.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.030],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let deep_cases: &[(f64, [f64; 11])] = &[
+        (18000.0, [41.2721, 41.1720, 41.0719, 40.9719, 40.8718, 40.7717, 40.6716, 40.5715, 40.4715, 40.3714, 40.2713]),
+        (24000.0, [45.8068, 45.7067, 45.6067, 45.5066, 45.4065, 45.3065, 45.2064, 45.1063, 45.0062, 44.9062, 44.8061]),
+        (30000.0, [49.7203, 49.6203, 49.5203, 49.4202, 49.3202, 49.2201, 49.1201, 49.0201, 48.9200, 48.8200, 48.7199]),
+        (36000.0, [53.1866, 53.0865, 52.9864, 52.8862, 52.7861, 52.6860, 52.5859, 52.4858, 52.3857, 52.2856, 52.1854]),
+    ];
+    for (p_idx, &(q, exp)) in deep_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = deep_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 11]);
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0002);
+        // Factory defaults: std_step_tol = None (0.01 ft), critical_tol = None (0.01 ft), max_std_step_trials = None (20)
+        let res = solve_steady(&inp);
+        assert!(res.wsel[10] - 10.0 >= 25.0, "deep A02 depth must be >= 25 ft");
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A02 deep P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+
+    // 2. A13 supercritical slope & C&E at default tolerances
+    let reach_slopes = [0.015, 0.015, 0.015, 0.030, 0.030, 0.030, 0.030, 0.012, 0.012, 0.012];
+    let reach_lens = [100.0, 100.0, 80.0, 80.0, 100.0, 120.0, 120.0, 100.0, 100.0, 100.0];
+    let widths = [24.0, 24.0, 20.0, 16.0, 14.0, 16.0, 20.0, 24.0, 26.0, 24.0, 22.0];
+    let ns = [0.015, 0.015, 0.016, 0.016, 0.015, 0.015, 0.017, 0.018, 0.018, 0.017, 0.016];
+    let ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ];
+    let mut dists = [0.0_f64; 11];
+    let mut inverts = [10.0_f64; 11];
+    for k in (0..10).rev() {
+        dists[k] = dists[k + 1] + reach_lens[k];
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k];
+    }
+    let a13_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let z0 = (inverts[k] * 10000.0).round() / 10000.0;
+            let bw = widths[k];
+            let ws = 1.5 * 25.0;
+            let (exp, contr) = ec[k];
+            CrossSection {
+                station: dists[k],
+                x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![ns[k]],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(contr),
+                coeff_expansion: Some(exp),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let a13_cases: &[(f64, [f64; 11])] = &[
+        (300.0, [31.4131, 29.9131, 28.6371, 27.6718, 25.1320, 21.8704, 18.1166, 14.4939, 13.5449, 12.4253, 11.2592]),
+        (800.0, [32.2134, 30.7136, 29.6143, 28.8752, 26.3719, 22.8940, 18.8880, 15.1432, 14.2054, 13.3412, 12.2740]),
+        (3500.0, [34.6764, 33.1780, 32.4250, 32.1609, 29.8539, 26.1186, 21.6489, 17.4573, 16.3369, 15.6596, 14.8959]),
+        (6500.0, [36.4558, 34.9574, 34.3491, 34.2357, 32.0357, 28.2657, 23.6439, 19.2678, 18.0347, 17.4013, 16.7098]),
+        (10000.0, [38.0651, 36.5651, 36.0578, 36.0297, 33.8977, 30.1175, 25.4107, 20.9208, 19.6107, 19.0076, 18.3581]),
+    ];
+    for (p_idx, &(q, exp)) in a13_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a13_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 11]);
+        inp.regime = 1;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.015);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A13 default-tol P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+    // Documented Audit H-4 stopping-band case: on A13 P3 (Q=1800) RS 720, HEC-RAS default-tol
+    // stops at iter 9 (30.4304, ERROR=0.0078 ft <= 0.01 ft), 0.0092 ft below the exact root 30.4396,
+    // while STREAM-1D converges to 30.4408 (within 0.002 ft of the exact root; logged in ROADMAP.md).
+    {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a13_secs.clone();
+        inp.flow_rate = 1800.0;
+        inp.flow_rates = Some(vec![1800.0; 11]);
+        inp.regime = 1;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.015);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        let p3_exp = [33.3169, 31.8169, 30.9036, 30.4304, 28.0145, 24.3672, 20.1021, 16.1187, 15.1084, 14.3739, 13.5011];
+        for (i, (&got, &e)) in res.wsel.iter().zip(p3_exp.iter()).enumerate() {
+            if i == 3 {
+                assert!((got - 30.4396).abs() <= 0.002, "H-4 A13 P3 RS 720 vs exact root: got {got:.4}");
+            } else {
+                assert!((got - e).abs() <= 0.01, "H-4 A13 P3 sec {i}: got {got:.4}, exp {e:.4}");
+            }
+        }
+    }
+
+    // 3. A14 mixed-flow hydraulic jump at default tolerances
+    let mut trap_slopes = vec![0.0005; 4];
+    trap_slopes.extend(std::iter::repeat_n(0.030, 6));
+    trap_slopes.extend(std::iter::repeat_n(0.0010, 10));
+    let mut trap_lens = vec![150.0; 4];
+    trap_lens.extend(std::iter::repeat_n(80.0, 6));
+    trap_lens.extend(std::iter::repeat_n(60.0, 10));
+    let mut trap_dists = vec![0.0; 21];
+    let mut trap_invs = vec![0.0_f64; 21];
+    for k in (0..20).rev() {
+        trap_dists[k] = trap_dists[k + 1] + trap_lens[k];
+        trap_invs[k] = trap_invs[k + 1] + trap_slopes[k] * trap_lens[k];
+    }
+    let a14_secs: Vec<CrossSection> = (0..21)
+        .map(|k| {
+            let z0 = (trap_invs[k] * 10000.0).round() / 10000.0;
+            let n_val = if (4..=10).contains(&k) { 0.015 } else { 0.018 };
+            let ws = 50.0;
+            CrossSection {
+                station: trap_dists[k],
+                x: vec![0.0, ws, ws + 20.0, 2.0 * ws + 20.0],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![n_val],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let a14_cases: &[(f64, [f64; 21])] = &[
+        (600.0, [19.3366, 19.1512, 18.9300, 18.6330, 17.7564, 14.2172, 11.6803, 9.2231, 6.7960, 4.3829, 1.9763, 2.2952, 4.4721, 4.4121, 4.3521, 4.2921, 4.2321, 4.1721, 4.1122, 4.0522, 3.9915]),
+        (5000.0, [26.7139, 26.4231, 26.0725, 25.5992, 24.2049, 19.4996, 16.4586, 13.6723, 11.0052, 8.4072, 5.8548, 6.0677, 6.3494, 6.6484, 6.9689, 12.1644, 12.1045, 12.0446, 11.9847, 11.9248, 11.8594]),
+        (8000.0, [29.4972, 29.1818, 28.8017, 28.2881, 26.7411, 21.7255, 18.5445, 15.6585, 12.9117, 10.2487, 7.6413, 7.8408, 8.1046, 8.3796, 8.6719, 8.9901, 15.0514, 14.9915, 14.9316, 14.8717, 14.8063]),
+    ];
+    for (p_idx, &(q, exp)) in a14_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a14_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 21]);
+        inp.regime = 2;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.0005);
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0010);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A14 default-tol P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+
+    // 4. Stage B bridges (B01, B04, B06, B13) at default tolerances & default four-section engine
+    let strip_tols = |mut inp: SteadyInputs| -> SteadyInputs {
+        inp.std_step_tol = None;
+        inp.critical_tol = None;
+        inp.max_std_step_trials = None;
+        inp.bridge_computation_methods = None;
+        inp
+    };
+    let b01 = strip_tols(stage_b_a05_bridge_inputs(6500.0, 140.0, 184.0, 3));
+    let b01_exp = [26.9882, 26.9085, 26.8309, 23.4251, 21.9944, 23.2574, 23.0676, 22.8733, 22.6872, 22.4962];
+    for (i, (&got, &e)) in solve_steady(&b01).wsel.iter().zip(b01_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B01 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+
+    let mut b04 = strip_tols(stage_b_a05_bridge_inputs(4000.0, 140.0, 184.0, 1));
+    b04.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b04.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b04.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b04.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    b04.bridge_yarnell_coeffs = Some(vec![0.90]);
+    let b04_exp = [23.5584, 23.4538, 23.3534, 21.4636, 20.7431, 21.2045, 21.0141, 20.8200, 20.6336, 20.4422];
+    for (i, (&got, &e)) in solve_steady(&b04).wsel.iter().zip(b04_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B04 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+
+    let cos20 = 20.0_f64.to_radians().cos();
+    let mut b13 = strip_tols(stage_b_a05_bridge_inputs_ex(
+        8500.0, 134.0, 190.0, 7, 0.0006, 10.0, 1.0, 0.032, 80.0, 28.0, 24.0, 30.0, 33.0, 0,
+    ));
+    for k in [3, 4] {
+        if let Some(ref mut ineff) = b13.cross_sections[k].ineffective_flow_areas {
+            ineff.left_blocks[0].station = 162.0 - 28.0 * cos20;
+            ineff.left_blocks[1].start = Some(162.0 + 28.0 * cos20);
+        }
+    }
+    b13.bridge_pier_drag_coeffs = Some(vec![2.0]);
+    b13.bridge_pier_shapes = Some(vec![2]);
+    b13.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+    b13.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+    b13.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+    b13.bridge_pier_width_values = Some(vec![vec![vec![2.5, 2.5], vec![2.5, 2.5]]]);
+    b13.bridge_skew_angles = Some(vec![20.0]);
+    b13.bridge_pier_skew_angles = Some(vec![vec![10.0, 10.0]]);
+    let b13_exp = [32.1757, 32.1382, 32.1014, 30.2138, 23.0225, 24.6650, 24.4753, 24.2809, 24.0948, 23.9038];
+    for (i, (&got, &e)) in solve_steady(&b13).wsel.iter().zip(b13_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B13 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+}
+
+/// Audit M-1: Verify HEC-RAS 7.0.2 `B_D_M` weight-off rerun (0.0 ft drop) and `B_D_END`
+/// momentum-to-energy fallback (`HEC_MOMENTUM_STEP_DROP_TOL_FT = 0.03 ft`) on the B07 narrow
+/// sloping-abutment bridge across the exact transition sweep (`Q = 1300..2050 cfs`), both with
+/// and without `Add Weight`.
+#[test]
+fn audit_m1_momentum_weight_rerun_and_b_d_end_threshold() {
+    let run_case = |q: f64, add_weight: bool| {
+        let mut inp = stage_b_a05_bridge_inputs(q, 116.0, 208.0, 2);
+        inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+        inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+        inp.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+        inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+        inp.bridge_abutment_left_top_profile_stations = Some(vec![vec![116.0, 140.0]]);
+        inp.bridge_abutment_left_top_profile_elevations = Some(vec![vec![41.0, 15.9]]);
+        inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![184.0, 208.0]]);
+        inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![15.9, 41.0]]);
+        inp.bridge_pier_drag_coeffs = Some(vec![2.0]);
+        inp.bridge_momentum_add_friction = Some(vec![true]);
+        inp.bridge_momentum_add_weight = Some(vec![add_weight]);
+        solve_steady(&inp)
+    };
+    // Verified against HEC-RAS 7.0.2 level-6 `probe_m1_wt` / `probe_m1_nowt` (RS 1600 = idx 3):
+    // - Q=1300: Add Weight kept (18.3721 vs 18.4234 without weight).
+    // - Q=1450: Add Weight triggers B_D_M weight-off rerun -> both match 18.6684 (MOMENTUM).
+    // - Q=1600, 1750: dEG_3 = -0.01..-0.02 ft -> MOMENTUM kept (18.8988, 19.1174).
+    // - Q=1900, 2050: dEG_3 <= -0.03 ft -> B_D_END falls back to ENERGY (19.5789, 19.8255).
+    let expected_wt: &[(f64, f64, bool)] = &[
+        (1300.0, 18.3721, false),
+        (1450.0, 18.6684, false),
+        (1600.0, 18.8988, false),
+        (1750.0, 19.1174, false),
+        (1900.0, 19.5789, true),
+        (2050.0, 19.8255, true),
+    ];
+    let expected_nowt: &[(f64, f64, bool)] = &[
+        (1300.0, 18.4234, false),
+        (1450.0, 18.6684, false),
+        (1600.0, 18.8988, false),
+        (1750.0, 19.1174, false),
+        (1900.0, 19.5789, true),
+        (2050.0, 19.8255, true),
+    ];
+    for &(q, exp_w2, expect_fallback) in expected_wt {
+        let res = run_case(q, true);
+        let diff = (res.wsel[3] - exp_w2).abs();
+        assert!(diff <= 0.01, "M-1 wt=true Q={q}: got {:.4}, exp {exp_w2:.4} (diff {diff:.4})", res.wsel[3]);
+        let warned = res.warnings.iter().any(|w| w.contains("momentum") && w.contains("energy"));
+        assert_eq!(warned, expect_fallback, "M-1 wt=true Q={q}: fallback warning={warned}, exp={expect_fallback}");
+    }
+    for &(q, exp_w2, expect_fallback) in expected_nowt {
+        let res = run_case(q, false);
+        let diff = (res.wsel[3] - exp_w2).abs();
+        assert!(diff <= 0.01, "M-1 wt=false Q={q}: got {:.4}, exp {exp_w2:.4} (diff {diff:.4})", res.wsel[3]);
+        let warned = res.warnings.iter().any(|w| w.contains("momentum") && w.contains("energy"));
+        assert_eq!(warned, expect_fallback, "M-1 wt=false Q={q}: fallback warning={warned}, exp={expect_fallback}");
+    }
+}
+
+/// Audit M-2: A 2 ft bed rise over 50 ft at low flow into a section with ineffective areas
+/// (both standard cross-section ineffective areas and legacy bridge-adjacent ineffective overrides)
+/// must never place a subcritical water level below critical depth (`wsel >= ws_crit`), matching
+/// HEC-RAS 7.0.2 (`probe_m2_nonperm` and `probe_m2_perm`) within 0.01 ft.
+#[test]
+fn audit_m2_ineffective_bed_rise_never_below_critical() {
+    let make_xs = |sta: f64, z0: f64, ineff: Option<IneffectiveFlowAreas>| CrossSection {
+        station: sta,
+        x: vec![0.0, 20.0, 120.0, 220.0, 230.0, 260.0, 270.0, 370.0, 470.0, 490.0],
+        y: vec![
+            z0 + 50.0, z0 + 7.5, z0 + 6.0, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 6.0, z0 + 7.5, z0 + 50.0,
+        ],
+        n_stations: vec![0.0, 220.0, 270.0],
+        n_values: vec![0.06, 0.03, 0.06],
+        unit_system: UnitSystem::USCustomary,
+        is_overbank: Some(vec![true, true, true, false, false, false, false, true, true, true]),
+        blocked_obstructions: None,
+        coeff_contraction: Some(0.1),
+        coeff_expansion: Some(0.3),
+        ineffective_flow_areas: ineff,
+        guide_banks: None,
+    };
+    let cases: &[(bool, &[(f64, f64, f64)])] = &[
+        // (permanent, &[(Q, HEC-RAS RS 1050 WSEL, HEC-RAS RS 1050 crit)])
+        (false, &[
+            (50.0, 102.4377, 102.4377),
+            (150.0, 102.9032, 102.9032),
+            (400.0, 103.7014, 103.7014),
+            (1000.0, 105.0321, 105.0321),
+            (2500.0, 107.2681, 107.2681),
+        ]),
+        (true, &[
+            (50.0, 102.4367, 102.4367),
+            (150.0, 102.8993, 102.8993),
+            (400.0, 103.6971, 103.6971),
+            (1000.0, 105.0300, 105.0300),
+            (2500.0, 107.2626, 107.2626),
+        ]),
+    ];
+    for &(permanent, profiles) in cases {
+        let ineff = IneffectiveFlowAreas {
+            left_blocks: vec![
+                IneffectiveBlock {
+                    station: 220.0,
+                    elevation: 112.0,
+                    start: None,
+                    permanent,
+                },
+                IneffectiveBlock {
+                    station: 490.0,
+                    elevation: 112.0,
+                    start: Some(270.0),
+                    permanent,
+                },
+            ],
+            right_blocks: vec![],
+        };
+        let secs = vec![
+            make_xs(1200.0, 102.2, None),
+            make_xs(1100.0, 102.1, None),
+            make_xs(1050.0, 102.0, Some(ineff)),
+            make_xs(1000.0, 100.0, None),
+            make_xs(800.0, 99.8, None),
+        ];
+        for &(q, exp_ws, exp_crit) in profiles {
+            let mut inp = SteadyInputs::default();
+            inp.flow_rate = q;
+            inp.downstream_wsel = Some(101.0);
+            inp.cross_sections = secs.clone();
+            inp.std_step_tol = Some(0.0001);
+            inp.critical_tol = Some(0.0001);
+            inp.max_std_step_trials = Some(40);
+            let res = solve_steady(&inp);
+            assert!(
+                res.wsel[2] >= res.critical_wsel[2] - 1e-4,
+                "M-2 perm={permanent} Q={q}: RS 1050 wsel {:.4} < crit {:.4}",
+                res.wsel[2], res.critical_wsel[2]
+            );
+            assert!(
+                (res.wsel[2] - exp_ws).abs() <= 0.01,
+                "M-2 perm={permanent} Q={q}: RS 1050 got {:.4}, HEC-RAS {exp_ws:.4} (crit {exp_crit:.4})",
+                res.wsel[2]
+            );
+        }
+    }
+    // Also verify legacy bridge-adjacent `structure_ineffective` override (`has_ineff_override`)
+    // on a 2 ft bed rise never places a subcritical water level below critical depth.
+    let mut legacy = SteadyInputs::default();
+    legacy.flow_rate = 150.0;
+    legacy.downstream_wsel = Some(101.0);
+    legacy.cross_sections = vec![
+        make_xs(1200.0, 102.2, None),
+        make_xs(1100.0, 102.1, None),
+        make_xs(1050.0, 102.0, None),
+        make_xs(1000.0, 100.0, None),
+        make_xs(800.0, 99.8, None),
+    ];
+    legacy.bridge_stations = Some(vec![1150.0]);
+    legacy.bridge_lengths = Some(vec![20.0]);
+    legacy.bridge_high_chords = Some(vec![125.0]);
+    legacy.bridge_low_chords = Some(vec![122.0]);
+    legacy.bridge_computation_methods = Some(vec![0]);
+    legacy.bridge_ineffective_left_stations = Some(vec![vec![220.0]]);
+    legacy.bridge_ineffective_left_elevations = Some(vec![vec![112.0]]);
+    legacy.bridge_ineffective_right_stations = Some(vec![vec![270.0]]);
+    legacy.bridge_ineffective_right_elevations = Some(vec![vec![112.0]]);
+    let res_legacy = solve_steady(&legacy);
+    for i in 0..res_legacy.wsel.len() {
+        assert!(
+            res_legacy.wsel[i] >= res_legacy.critical_wsel[i] - 1e-3,
+            "M-2 legacy ineff override sec {i}: wsel {:.4} < crit {:.4}",
+            res_legacy.wsel[i], res_legacy.critical_wsel[i]
+        );
+    }
+}
+
+/// Audit M-5: Verify Yarnell Eq. 5-8 on compound overbank flow with `alpha_2 = 1.30..1.86`
+/// (`lad_B04_yarnell_wide_k105` P2–P5) matches HEC-RAS 7.0.2 within `0.005 ft` (confirming
+/// `alpha_2` enters `omega` while the outer multiplier is plain `V_2^2 / 2g`).
+#[test]
+fn audit_m5_yarnell_overbank_alpha_matches_hecras() {
+    // HEC-RAS 7.0.2 `lad_B04_yarnell_wide_k105` (RS 1520 alpha = 1.300, 1.860, 1.817, 1.736):
+    let cases: &[(f64, f64, f64)] = &[
+        // (Q, HEC-RAS RS 1600 WSEL, HEC-RAS RS 1520 WSEL)
+        (600.0, 16.5861, 16.5430),
+        (1800.0, 18.9751, 18.9382),
+        (4500.0, 21.7158, 21.6337),
+        (9000.0, 24.9173, 24.7594),
+    ];
+    for &(q, exp_w2, exp_w3) in cases {
+        let mut inp = stage_b_a05_bridge_inputs(q, 100.0, 234.0, 1);
+        inp.bridge_pier_stations = Some(vec![vec![156.0]]);
+        inp.bridge_pier_stations_downstream = Some(vec![vec![156.0]]);
+        inp.bridge_pier_width_elevations = Some(vec![vec![vec![5.0, 45.0]]]);
+        inp.bridge_pier_width_values = Some(vec![vec![vec![6.0, 6.0]]]);
+        inp.bridge_yarnell_coeffs = Some(vec![1.05]);
+        let res = solve_steady(&inp);
+        assert!(
+            (res.wsel[4] - exp_w3).abs() <= 0.005,
+            "M-5 Yarnell overbank Q={q} RS 1520: got {:.4}, exp {exp_w3:.4}",
+            res.wsel[4]
+        );
+        assert!(
+            (res.wsel[3] - exp_w2).abs() <= 0.005,
+            "M-5 Yarnell overbank Q={q} RS 1600 (alpha>1.3): got {:.4}, exp {exp_w2:.4}",
+            res.wsel[3]
+        );
+    }
+}
+
+/// Audit M-6: Restore the high-elevation (`z_down = 100.0 ft`) A12 two-energy-minima coverage
+/// across all 8 profiles (`600..10000 cfs`) for both Secant (`critical_depth_method = 2`) and
+/// Parabolic (`critical_depth_method = 0`) critical depth, including the single-profile `Q=3000`
+/// RS 0 check (`111.3163 ± 0.001 ft`) and an explicit bound capturing HEC-RAS 7.0.2's REAL*4 ULP
+/// and multi-profile `DCH` carry jitter band on RS 0.
+#[test]
+fn audit_m6_a12_high_elevation_real4_jitter_band() {
+    let solve_a12 = |sections: &[CrossSection], q: f64, dn_slope: f64, crit_method: u8| {
+        let mut inputs = SteadyInputs::default();
+        inputs.cross_sections = sections.to_vec();
+        inputs.flow_rate = q;
+        inputs.downstream_bc_type = Some(2);
+        inputs.downstream_bc_slope = Some(dn_slope);
+        inputs.critical_depth_method = Some(crit_method);
+        inputs.std_step_tol = Some(0.0001);
+        inputs.critical_tol = Some(0.0001);
+        inputs.max_std_step_trials = Some(40);
+        solve_steady(&inputs)
+    };
+    let twomin_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let dist = (10 - k) as f64 * 250.0;
+            let z0 = 100.0 + 0.025 * dist;
+            CrossSection {
+                station: dist,
+                x: vec![0.0, 20.0, 520.0, 525.0, 539.0, 544.0, 1044.0, 1064.0],
+                y: vec![z0 + 60.0, z0 + 10.1, z0 + 10.0, z0, z0, z0 + 10.0, z0 + 10.1, z0 + 60.0],
+                n_stations: vec![0.0, 520.0, 544.0],
+                n_values: vec![0.080, 0.022, 0.080],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    // 1. All 8 Secant profiles (88 sections) at high elevation z_down = 100 ft match within 0.01 ft.
+    let twomin_sec_profiles: &[(f64, [f64; 11])] = &[
+        (600.0, [166.1808, 159.9308, 153.6808, 147.4308, 141.1808, 134.9308, 128.6850, 122.4290, 116.1790, 109.9290, 103.6790]),
+        (1800.0, [169.8103, 163.5603, 157.3103, 151.0603, 144.8103, 138.5603, 132.3103, 126.0511, 119.8086, 113.5586, 107.3086]),
+        (2100.0, [170.5204, 164.2704, 158.0204, 151.7704, 145.5204, 139.2704, 133.0204, 126.7704, 120.5296, 114.2796, 108.0296]),
+        (2400.0, [171.2006, 164.9506, 158.7006, 152.4506, 146.2006, 139.9506, 133.7006, 127.4454, 121.1987, 114.9487, 108.6987]),
+        (2700.0, [173.7410, 167.4910, 161.2410, 154.9910, 148.7410, 142.4910, 136.2410, 129.9910, 123.7400, 117.4900, 111.2400]),
+        (3000.0, [173.8682, 167.6182, 161.3682, 155.1182, 148.8682, 142.6182, 136.3682, 130.1182, 123.8700, 117.6200, 111.3700]),
+        (5000.0, [174.5334, 168.2834, 162.0334, 155.7834, 149.5334, 143.2834, 137.0334, 130.7834, 124.5336, 118.2836, 112.0336]),
+        (10000.0, [175.5862, 169.3362, 163.0862, 156.8362, 150.5862, 144.3362, 138.0862, 131.8362, 125.5900, 119.3400, 113.0900]),
+    ];
+    for &(q, expected) in twomin_sec_profiles {
+        let res = solve_a12(&twomin_secs, q, 0.025, 2);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "M-6 high-elev Secant Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})"
+            );
+        }
+    }
+
+    // 2. All 8 Parabolic profiles at high elevation z_down = 100 ft:
+    //    - All 10 interior sections (0..10) on every profile and RS 0 on clean profiles
+    //      (600, 1800, 2400, 10000 cfs) match HEC-RAS 7.0.2 within 0.01 ft.
+    //    - On multi-profile runs at Q=2100, 2700, 3000, 5000 cfs, HEC-RAS carries the previous
+    //      profile's upstream DCH into RS 0 STRWSE and hits REAL*4 energy ULP jitter (up to
+    //      0.046 ft at Q=3000: 111.3615 multi-profile vs 111.3163 1-profile vs STREAM-1D 111.3162).
+    let twomin_par_profiles: &[(f64, bool, f64, [f64; 11])] = &[
+        (600.0, true, 0.01, [166.1768, 159.9267, 153.6758, 147.4267, 141.1758, 134.9267, 128.6758, 122.4247, 116.1788, 109.9251, 103.6684]),
+        (1800.0, true, 0.01, [169.7986, 163.5503, 157.2994, 151.0486, 144.8003, 138.5494, 132.2986, 126.0491, 119.8003, 113.5524, 107.3028]),
+        (2100.0, false, 0.025, [170.5148, 164.2693, 158.0141, 151.7699, 145.5141, 139.2699, 133.0141, 126.7699, 120.5215, 114.2633, 108.0034]),
+        (2400.0, true, 0.01, [171.1913, 164.9432, 158.6876, 152.4415, 146.1913, 139.9432, 133.6909, 127.4356, 121.1909, 114.9447, 108.6915]),
+        (2700.0, false, 0.025, [171.8287, 165.5787, 159.3287, 153.0787, 146.8287, 140.5787, 134.3287, 128.0787, 121.8264, 115.5764, 109.3262]),
+        (3000.0, false, 0.050, [173.8618, 167.6118, 161.3618, 155.1118, 148.8618, 142.6118, 136.3618, 130.1118, 123.8623, 117.6123, 111.3615]),
+        (5000.0, false, 0.020, [174.4832, 168.2332, 161.9832, 155.7332, 149.4832, 143.2332, 136.9832, 130.7331, 124.4831, 118.2331, 111.9832]),
+        (10000.0, true, 0.01, [175.5505, 169.3005, 163.0505, 156.8005, 150.5505, 144.3005, 138.0505, 131.8003, 125.5505, 119.3005, 113.0505]),
+    ];
+    for &(q, clean_rs0, rs0_band, expected) in twomin_par_profiles {
+        let res = solve_a12(&twomin_secs, q, 0.025, 0);
+        for i in 0..10 {
+            let diff = (res.wsel[i] - expected[i]).abs();
+            assert!(
+                diff <= 0.01,
+                "M-6 high-elev Parabolic Q={q} sec {i}: got {:.4}, exp {:.4} (diff {diff:.4})",
+                res.wsel[i], expected[i]
+            );
+        }
+        let rs0_diff = (res.wsel[10] - expected[10]).abs();
+        let limit = if clean_rs0 { 0.01 } else { rs0_band };
+        assert!(
+            rs0_diff <= limit,
+            "M-6 high-elev Parabolic Q={q} RS 0: got {:.4}, multi-profile HEC-RAS {:.4} (diff {rs0_diff:.4} > band {limit:.3})",
+            res.wsel[10], expected[10]
+        );
+        if (q - 3000.0).abs() < 1e-6 {
+            // Exact 1-profile HEC-RAS 7.0.2 Q=3000 RS 0 = 111.3163 ft (without cross-profile DCH carry).
+            assert!(
+                (res.wsel[10] - 111.3163).abs() <= 0.001,
+                "M-6 single-profile Q=3000 RS 0: got {:.4} vs HEC-RAS 1-profile 111.3163",
+                res.wsel[10]
+            );
+        }
+    }
+}

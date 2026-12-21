@@ -101,6 +101,7 @@ fn yarnell_reach_inputs(
     inputs.regime = 0;
     inputs.downstream_wsel = Some(3.0);
     inputs.bridge_stations = Some(vec![50.0]);
+    inputs.bridge_computation_methods = Some(vec![0]);
     inputs.bridge_low_chords = Some(vec![5.0]);
     inputs.bridge_high_chords = Some(vec![7.0]);
     inputs.bridge_pier_widths = Some(vec![0.5]);

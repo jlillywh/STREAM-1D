@@ -301,9 +301,10 @@ pub struct SteadyInputs {
     /// Roadway ice lowering weir crest per bridge (user units).
     #[serde(default)]
     pub bridge_deck_ice_thicknesses: Option<Vec<f64>>,
-    /// Bridge computation per bridge: 0 = single interval between the faces (default),
-    /// 1 = HEC-RAS four-section method between the cross sections above and below the bridge.
-    /// With 1, deck and pier stations are cross-section stations.
+    /// Bridge computation per bridge: 1 = HEC-RAS four-section method between the cross sections
+    /// above and below the bridge (default when omitted), 0 = legacy single-interval opening
+    /// method (deprecated opt-in; emits a warning). With 1, deck and pier stations are
+    /// cross-section stations.
     #[serde(default)]
     pub bridge_computation_methods: Option<Vec<i32>>,
     /// Distance from the cross section above the bridge to the upstream deck face (method 1).
@@ -901,11 +902,9 @@ fn parabolic_critical_depth(
 
             // Converged when |W_new - W1| < 2*crit_tol (Y) and |E_new - E1| < energy_tol (X),
             // verified on Critical Creek (0.01 ft) and A00/A16 tight (0.0001 ft) logs.
-            // Level-6 logs (lad_A12_rectangular P6 and velocity-head probe) also show HEC-RAS
-            // rejects CRIT_PAR and falls back to CRIT_SEC when velocity head exceeds 15.0 ft
-            // (14.916 ft converges; 15.052 ft falls back to CRIT_SEC).
+            // Reject and fall back to CRIT_SEC when velocity head exceeds HEC_CRIT_PAR_MAX_HV_FT.
             if (w_new - w1).abs() < wsel_tol_m && (e_new - e1).abs() < energy_tol_m {
-                if e_new - w_new > 15.0 * FT_TO_M {
+                if e_new - w_new > HEC_CRIT_PAR_MAX_HV_M {
                     return None;
                 }
                 return Some((w_new - z_min).max(0.0));
@@ -1125,12 +1124,8 @@ fn smooth_minimum_energy_depth(
 
     let cliff_h = 0.01 * FT_TO_M;
     let cliff_tol = 4.0 * crit_tol_m;
-    let multi_min_energy_margin = 1.0 * FT_TO_M;
-    // Verified against HEC-RAS 7.0.2 CRIT_SEC on depressed-overbank levee sweeps: a dry-overbank
-    // levee-crest cliff minimum is considered against an earlier confined minimum only when the
-    // energy rise from the confined minimum up to the levee crest is under 0.50 ft (0.457 ft
-    // switches to the levee crest; 0.498 ft stays on the confined minimum).
-    let levee_cliff_barrier_max = 0.50 * FT_TO_M;
+    let multi_min_energy_margin = HEC_CRIT_SEC_MULTI_MIN_MARGIN_M;
+    let levee_cliff_barrier_max = HEC_CRIT_SEC_LEVEE_CLIFF_BARRIER_M;
     let mut valid_minima: Vec<(f64, f64, Option<f64>)> = Vec::new();
     let mut cliff_fallback: Option<(f64, f64)> = None;
 
@@ -1236,23 +1231,13 @@ fn smooth_minimum_energy_depth(
 }
 
 /// HEC-RAS `CRIT_PAR` flow-based floor on bank height used to cap the carried starting depth
-/// (`0.9 * max(bank_height, floor(Q))`), verified against level-6 `CRIT_PAR` logs at each
-/// discharge breakpoint (1k, 10k, 50k, 100k, 500k cfs).
+/// (`0.9 * max(bank_height, floor(Q))`), driven by `HEC_CRIT_PAR_BANK_FLOOR_TABLE`.
 fn crit_par_bank_floor_m(q_cms: f64) -> f64 {
     let q_cfs = q_cms.abs() / CFS_TO_CMS;
-    let floor_ft = if q_cfs <= 1_000.0 {
-        1.5
-    } else if q_cfs <= 10_000.0 {
-        2.5
-    } else if q_cfs <= 50_000.0 {
-        5.0
-    } else if q_cfs <= 100_000.0 {
-        12.5
-    } else if q_cfs <= 500_000.0 {
-        25.0
-    } else {
-        100.0
-    };
+    let floor_ft = HEC_CRIT_PAR_BANK_FLOOR_TABLE
+        .iter()
+        .find(|&&(q_max, _)| q_cfs <= q_max)
+        .map_or(HEC_CRIT_PAR_BANK_FLOOR_MAX_FT, |&(_, floor)| floor);
     floor_ft * FT_TO_M
 }
 
@@ -1899,14 +1884,59 @@ const HEC_DEFAULT_MAX_TRIALS: usize = 20;
 /// > has an associated error that is greater than the predefined tolerance, or it is on the
 /// > wrong side of critical depth, the program will use critical depth as the final answer for
 /// > the cross section and set a warning message that it has done so."
-const HEC_MAX_ERROR_TOL: f64 = 0.3 * FT_TO_M;
+// ============================================================================
+// Centralized HEC-RAS 7.0.2 CRIT_PAR / CRIT_SEC / WSCHECK / STD_REAL Constants
+// (Audit M-3: every log-derived threshold documented in feet with its source
+// level-6 log evidence and converted to SI meters in one place.)
+// ============================================================================
+
+/// `CRIT_PAR` velocity-head rejection threshold (15.0 ft): level-6 logs (`lad_A12_rectangular` P6
+/// and velocity-head sweep) show HEC-RAS rejects `CRIT_PAR` and falls back to `CRIT_SEC` when
+/// critical velocity head exceeds 15.0 ft (`14.916 ft` converges; `15.052 ft` falls back).
+const HEC_CRIT_PAR_MAX_HV_FT: f64 = 15.0;
+const HEC_CRIT_PAR_MAX_HV_M: f64 = HEC_CRIT_PAR_MAX_HV_FT * FT_TO_M;
+
+/// `CRIT_PAR` flow-based bank-height floor breakpoints `(Q_max_cfs, floor_ft)` used to cap the
+/// carried starting depth `0.9 * max(bank_height, floor(Q))`, verified against level-6 `CRIT_PAR`
+/// logs across `lad_A05_drawdown_vary` / `A12` / `A16` at 1k, 10k, 50k, 100k, and 500k cfs.
+const HEC_CRIT_PAR_BANK_FLOOR_TABLE: &[(f64, f64)] = &[
+    (1_000.0, 1.5),
+    (10_000.0, 2.5),
+    (50_000.0, 5.0),
+    (100_000.0, 12.5),
+    (500_000.0, 25.0),
+];
+/// `CRIT_PAR` bank-height floor (ft) above `500,000 cfs`.
+const HEC_CRIT_PAR_BANK_FLOOR_MAX_FT: f64 = 100.0;
+
+/// `CRIT_SEC` multi-minimum energy reduction margin (1.0 ft): HEC-RAS retains the lowest-elevation
+/// valid minimum unless a higher valid minimum lowers total energy by > 1.0 ft (`lad_A12_two_minima`
+/// sweep: `Q=2640` `dE=0.996 ft` stays on lower min; `Q=2660` `dE=1.042 ft` switches to upper min).
+const HEC_CRIT_SEC_MULTI_MIN_MARGIN_FT: f64 = 1.0;
+const HEC_CRIT_SEC_MULTI_MIN_MARGIN_M: f64 = HEC_CRIT_SEC_MULTI_MIN_MARGIN_FT * FT_TO_M;
+
+/// `CRIT_SEC` dry-overbank levee-crest cliff energy barrier cap (0.50 ft): verified on depressed-
+/// overbank levee sweeps (`0.457 ft` switches to levee crest; `0.498 ft` stays on confined min).
+const HEC_CRIT_SEC_LEVEE_CLIFF_BARRIER_FT: f64 = 0.50;
+const HEC_CRIT_SEC_LEVEE_CLIFF_BARRIER_M: f64 = HEC_CRIT_SEC_LEVEE_CLIFF_BARRIER_FT * FT_TO_M;
+
+/// `STD_REAL` secant denominator guard (0.01 ft): verified in both default (`0.01 ft`) and tight
+/// (`0.0001 ft`) HEC-RAS 7.0.2 level-6 logs; falls back to 70% damping when `|de| < 0.01 ft` for `iter < 10`.
+const HEC_SECANT_DE_GUARD_FT: f64 = 0.01;
+const HEC_SECANT_DE_GUARD_M: f64 = HEC_SECANT_DE_GUARD_FT * FT_TO_M;
+
+/// `WSCHECK` default maximum error tolerance (0.30 ft) and subcritical minimum-error clearance
+/// above critical depth (`ws_comp > ws_crit + max_error_tol`; HEC-RAS Hydraulic Reference Manual Ch. 2).
+const HEC_MAX_ERROR_TOL_FT: f64 = 0.30;
+const HEC_MAX_ERROR_TOL: f64 = HEC_MAX_ERROR_TOL_FT * FT_TO_M;
 
 /// HEC-RAS 7.0.2 supercritical WSCHECK limit on minimum-error acceptance (0.10 ft):
 /// across all 31 supercritical N=20 events in the 12 Critical Creek Level-6 logs (plus mx_q75
 /// RS 7.8), all 18 events with error <= 0.0842 ft keep ws_comp (proven by logged supercritical
 /// momentum matching SF(ws_comp)), while all 14 events with error >= 0.1016 ft default to
 /// critical depth (logged supercritical momentum matching SF(ws_crit)).
-const HEC_SUPER_MIN_ERROR_TOL: f64 = 0.10 * FT_TO_M;
+const HEC_SUPER_MIN_ERROR_TOL_FT: f64 = 0.10;
+const HEC_SUPER_MIN_ERROR_TOL: f64 = HEC_SUPER_MIN_ERROR_TOL_FT * FT_TO_M;
 
 /// Half-width (m) used to probe on both sides of a discontinuity in `solve_step_varying_flow`,
 /// wider than `geometry::processor::JUMP_WIDTH` (`1e-6 m`) so both samples sit strictly outside
@@ -2146,8 +2176,11 @@ fn solve_step_varying_flow_outcome_with_options(
     let d_prev = (y1 - z1_min).max(0.0);
 
     let has_ineff_override = ineffective2.is_some_and(|i| i.is_configured());
+    // Audit M-2: subcritical floor must never drop below `ws_crit` onto the supercritical branch
+    // even when a legacy bridge ineffective-area override is active (`y1.max(ws_crit)` prevents
+    // dropping below critical depth on bed rises while preserving legacy contraction overrides).
     let subcritical_floor = if has_ineff_override {
-        y1.max(z2_min + 1e-5)
+        y1.max(ws_crit).max(z2_min + 1e-5)
     } else {
         ws_crit
     };
@@ -2249,7 +2282,7 @@ fn solve_step_varying_flow_outcome_with_options(
         let yc_b = (ws_crit_b - z2_min).max(0.0);
         // Hardcoded 0.01 ft secant denominator guard verified in both default (0.01 ft) and tight
         // (0.0001 ft) HEC-RAS 7.0.2 level-6 logs.
-        const SECANT_DE_GUARD: f64 = 0.01 * FT_TO_M;
+        const SECANT_DE_GUARD: f64 = HEC_SECANT_DE_GUARD_M;
 
         let mut w = w_start;
         let mut prev_trial: Option<(f64, f64)> = None;
@@ -3171,9 +3204,79 @@ fn bridge_coupling_for(
     crate::solvers::bridge::reach_coupling::coupling_for(&bridge_reach_fields(inputs), b_idx)
 }
 
-/// Whether bridge `b_idx` uses the HEC-RAS four-section method.
+/// Returns true when bridge `b_idx` specifies an opening-method-only geometry feature that
+/// `FourSectionBridge` does not model (deck vents, unified roadway embankment profiles, explicit
+/// BU/BD internal cross sections, or scalar left/right abutment block widths without sloping
+/// abutment elevation profiles).
+fn bridge_has_opening_only_features(inputs: &SteadyInputs, b_idx: usize) -> bool {
+    let has_vents = inputs
+        .bridge_deck_vent_widths
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(|v| !v.is_empty())
+        || inputs
+            .bridge_deck_vent_left_stations
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|v| !v.is_empty());
+    let has_embankment = inputs
+        .bridge_roadway_embankments
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(Option::is_some);
+    let has_explicit_cuts = inputs
+        .bridge_upstream_cross_sections
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(Option::is_some)
+        || inputs
+            .bridge_downstream_cross_sections
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(Option::is_some);
+    let has_profile_abut = inputs
+        .bridge_abutment_left_top_profile_stations
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(|v| v.len() >= 2)
+        || inputs
+            .bridge_abutment_right_top_profile_stations
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|v| v.len() >= 2);
+    let has_scalar_abut = !has_profile_abut
+        && (inputs
+            .bridge_abutment_left_widths
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|&w| w > 0.0)
+            || inputs
+                .bridge_abutment_right_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .is_some_and(|&w| w > 0.0)
+            || inputs
+                .bridge_abutment_block_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .is_some_and(|&w| w > 0.0));
+    has_vents || has_embankment || has_explicit_cuts || has_scalar_abut
+}
+
+/// Whether bridge `b_idx` uses the HEC-RAS four-section method (default unless explicitly opted
+/// into the legacy single-interval opening method `0`, or omitted while specifying opening-only
+/// features such as deck vents, embankment profiles, explicit cuts, or scalar abutment widths).
 pub(crate) fn bridge_uses_four_sections(inputs: &SteadyInputs, b_idx: usize) -> bool {
-    inputs.bridge_computation_methods.as_ref().and_then(|v| v.get(b_idx)) == Some(&1)
+    match inputs
+        .bridge_computation_methods
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .copied()
+    {
+        Some(0) => false,
+        Some(_) => true,
+        None => !bridge_has_opening_only_features(inputs, b_idx),
+    }
 }
 
 /// Bridge `b_idx` between two metric cross sections, listed in the direction of flow.
@@ -3254,7 +3357,30 @@ fn four_section_bridge<'a>(
         })
         .collect()
     };
-    let mut piers = piers_at(pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default());
+    let mut raw_pier_stations = pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default();
+    if raw_pier_stations.is_empty() && width > 0.0 {
+        let n_piers = pick(&inputs.bridge_num_piers, b_idx).unwrap_or(0).max(0) as usize;
+        if n_piers > 0 {
+            let (span_l, span_r) = upstream
+                .xs
+                .is_overbank
+                .as_ref()
+                .filter(|f| f.len() == upstream.xs.x.len())
+                .and_then(|flags| {
+                    let first = flags.iter().position(|&f| !f)?;
+                    let last = flags.iter().rposition(|&f| !f)?;
+                    Some((upstream.xs.x[first] / scale, upstream.xs.x[last] / scale))
+                })
+                .unwrap_or((
+                    upstream.xs.x[0] / scale,
+                    upstream.xs.x[upstream.xs.x.len() - 1] / scale,
+                ));
+            raw_pier_stations = (1..=n_piers)
+                .map(|k| span_l + (span_r - span_l) * (k as f64) / ((n_piers + 1) as f64))
+                .collect();
+        }
+    }
+    let mut piers = piers_at(raw_pier_stations);
     let mut piers_down = pick(&inputs.bridge_pier_stations_downstream, b_idx)
         .filter(|s| s.len() == piers.len() && !s.is_empty())
         .map(piers_at);
@@ -3506,6 +3632,7 @@ fn four_section_bridge<'a>(
             .map(|v| v * scale)
             .unwrap_or(HEC_STD_STEP_TOL),
         critical_levels: Default::default(),
+        root_fallback: Default::default(),
     }
 }
 
@@ -4150,10 +4277,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     };
 
     let bridge_count = inputs.bridge_stations.as_ref().map_or(0, |s| s.len());
-    let uses_four_sections = inputs
-        .bridge_computation_methods
-        .as_ref()
-        .is_some_and(|v| v.iter().take(bridge_count).any(|&m| m == 1));
+    let uses_four_sections = (0..bridge_count).any(|b| bridge_uses_four_sections(inputs, b));
     let mut sub_bridge_results = vec![None; bridge_count];
     let mut super_bridge_results = vec![None; bridge_count];
     let has_structure_at = |intv: usize| {
@@ -5502,9 +5626,13 @@ fn bridge_method_warnings(
             .and_then(|v| v.get(b_idx))
             .copied();
         if let Some(m) = comp {
-            if m != 0 && m != 1 {
+            if m == 0 {
                 out.push(format!(
-                    "Bridge at station {st:.2}: unknown computation method {m}; used opening method."
+                    "Bridge at station {st:.2}: legacy opening computation method (0) is deprecated and not verified by the HEC-RAS parity ladder; omit bridge_computation_methods or set 1 for the four-section method."
+                ));
+            } else if m != 1 {
+                out.push(format!(
+                    "Bridge at station {st:.2}: unknown computation method {m}; used four-section method."
                 ));
             }
         }
@@ -5554,6 +5682,13 @@ fn bridge_method_warnings(
             out.push(format!(
                 "Bridge at station {st:.2}: requested {requested} low-flow method could not be used; used {used}."
             ));
+        }
+        if let Some(msg) = bridge_results
+            .get(b_idx)
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.root_fallback_warning)
+        {
+            out.push(format!("Bridge at station {st:.2}: {msg}."));
         }
         let has_debris = inputs
             .bridge_pier_debris_widths
@@ -6945,6 +7080,7 @@ mod tests {
             bridge_pier_widths: Some(vec![0.5]),
             bridge_num_piers: Some(vec![2]),
             bridge_pier_shapes: Some(vec![0]),
+            bridge_low_flow_methods: Some(vec![1]),
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
             ..Default::default()
@@ -6955,10 +7091,10 @@ mod tests {
         // Verification
         // WSEL at station 0 (index 2) should be 3.0 (downstream boundary)
         assert_eq!(result.wsel[2], 3.0);
-        // WSEL at station 100 (index 1) — bridge Yarnell low-flow backwater
+        // WSEL at station 100 (index 1) — default four-section Yarnell Eq. 5-8 backwater (3.002240)
         assert!(
-            (result.wsel[1] - 3.00247).abs() < 0.001,
-            "Bridge upstream WSEL should match HEC-RAS Yarnell, got {}",
+            (result.wsel[1] - 3.002240).abs() < 0.0005,
+            "Bridge upstream WSEL should match HEC-RAS Yarnell Eq. 5-8, got {}",
             result.wsel[1]
         );
     }
@@ -11647,5 +11783,236 @@ mod tests {
             cc_dn03_up01 > cc_dn01_up03 + 0.005,
             "larger downstream C_c=0.3 must raise accelerating supercritical WSEL vs C_c=0.1: {cc_dn03_up01:.4} vs {cc_dn01_up03:.4}"
         );
+    }
+
+    /// Audit M-3: Verify every boundary of the centralized HEC-RAS level-6 log-derived constants
+    /// (`CRIT_PAR` bank-floor table at 999..1M cfs, `CRIT_PAR` 15 ft velocity-head rejection,
+    /// `CRIT_SEC` 1.0 ft / 0.50 ft margins, and `WSCHECK` 0.30 ft / 0.10 ft bounds).
+    #[test]
+    fn audit_m3_log_derived_crit_par_and_wscheck_boundaries() {
+        let floor_ft = |q_cfs: f64| crit_par_bank_floor_m(q_cfs * CFS_TO_CMS) / FT_TO_M;
+        let expected_breaks: &[(f64, f64)] = &[
+            (10.0, 1.5),
+            (999.0, 1.5),
+            (1_000.0, 1.5),
+            (1_001.0, 2.5),
+            (9_999.0, 2.5),
+            (10_000.0, 2.5),
+            (10_001.0, 5.0),
+            (49_999.0, 5.0),
+            (50_000.0, 5.0),
+            (50_001.0, 12.5),
+            (99_999.0, 12.5),
+            (100_000.0, 12.5),
+            (100_001.0, 25.0),
+            (499_999.0, 25.0),
+            (500_000.0, 25.0),
+            (500_001.0, 100.0),
+            (2_000_000.0, 100.0),
+        ];
+        for &(q_cfs, exp_ft) in expected_breaks {
+            assert!(
+                (floor_ft(q_cfs) - exp_ft).abs() < 1e-9,
+                "M-3 Q={q_cfs} cfs floor: got {}, exp {exp_ft}",
+                floor_ft(q_cfs)
+            );
+        }
+
+        // CRIT_PAR 15.0 ft velocity-head guard: narrow rectangular channel where hv_c = yc / 2.
+        // At yc = 29.8 ft (hv = 14.9 ft < 15.0 ft) parabolic_critical_depth accepts;
+        // at yc = 30.2 ft (hv = 15.1 ft > 15.0 ft) parabolic_critical_depth returns None (falls back to CRIT_SEC).
+        let rect_energy = |b_ft: f64, q_cfs: f64| {
+            let b = b_ft * FT_TO_M;
+            let q = q_cfs * CFS_TO_CMS;
+            move |w: f64| {
+                if w <= 1e-6 {
+                    f64::INFINITY
+                } else {
+                    let v = q / (b * w);
+                    w + v * v / (2.0 * G_METRIC)
+                }
+            }
+        };
+        let q_below = (29.8_f64.powi(3) * 32.174 * 100.0).sqrt(); // b = 10 ft -> yc = 29.8 ft, hv = 14.9 ft
+        let q_above = (30.2_f64.powi(3) * 32.174 * 100.0).sqrt(); // b = 10 ft -> yc = 30.2 ft, hv = 15.1 ft
+        assert!(
+            parabolic_critical_depth(rect_energy(10.0, q_below), 0.0, 25.0 * FT_TO_M, 0.0001 * FT_TO_M).is_some(),
+            "M-3 CRIT_PAR must accept hv = 14.9 ft <= 15.0 ft"
+        );
+        assert!(
+            parabolic_critical_depth(rect_energy(10.0, q_above), 0.0, 25.0 * FT_TO_M, 0.0001 * FT_TO_M).is_none(),
+            "M-3 CRIT_PAR must reject hv = 15.1 ft > 15.0 ft and fall back to CRIT_SEC"
+        );
+
+        // Centralized SI/US consistency checks.
+        assert!((HEC_CRIT_PAR_MAX_HV_M / FT_TO_M - 15.0).abs() < 1e-12);
+        assert!((HEC_CRIT_SEC_MULTI_MIN_MARGIN_M / FT_TO_M - 1.0).abs() < 1e-12);
+        assert!((HEC_CRIT_SEC_LEVEE_CLIFF_BARRIER_M / FT_TO_M - 0.50).abs() < 1e-12);
+        assert!((HEC_SECANT_DE_GUARD_M / FT_TO_M - 0.01).abs() < 1e-12);
+        assert!((HEC_MAX_ERROR_TOL / FT_TO_M - 0.30).abs() < 1e-12);
+        assert!((HEC_SUPER_MIN_ERROR_TOL / FT_TO_M - 0.10).abs() < 1e-12);
+    }
+
+    /// Audit M-4 verification: Run the full B06 stepped-piers geometry steady, once with
+    /// `StructureMemory` and once without. Every section across all 6 flows (150..15000 cfs,
+    /// spanning the stepped pier transitions at 14.5/15.0 ft and overbank ineffective triggers)
+    /// must agree within `0.001 ft`, and cache sizes must stay bounded.
+    #[test]
+    fn audit_m4_b06_steady_with_and_without_memory_agree_and_cache_is_bounded() {
+        let rms: [f64; 10] = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1270.0, 950.0, 630.0, 320.0, 0.0];
+        let lens: [(f64, f64, f64); 10] = [
+            (460.0, 400.0, 350.0),
+            (450.0, 400.0, 340.0),
+            (230.0, 200.0, 175.0),
+            (80.0, 80.0, 80.0),
+            (290.0, 250.0, 215.0),
+            (370.0, 320.0, 280.0),
+            (360.0, 320.0, 275.0),
+            (350.0, 310.0, 270.0),
+            (370.0, 320.0, 280.0),
+            (0.0, 0.0, 0.0),
+        ];
+        let secs: Vec<CrossSection> = rms
+            .iter()
+            .enumerate()
+            .map(|(k, &rm)| {
+                let z0 = 10.0 + 0.0006 * rm;
+                let ineff = if k == 3 || k == 4 {
+                    Some(IneffectiveFlowAreas {
+                        left_blocks: vec![
+                            crate::geometry::IneffectiveBlock {
+                                station: 100.0,
+                                elevation: z0 + 30.0,
+                                start: None,
+                                permanent: false,
+                            },
+                            crate::geometry::IneffectiveBlock {
+                                station: 334.0,
+                                elevation: z0 + 30.0,
+                                start: Some(234.0),
+                                permanent: false,
+                            },
+                        ],
+                        right_blocks: vec![],
+                    })
+                } else {
+                    None
+                };
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 10.0, 140.0, 148.0, 176.0, 184.0, 324.0, 334.0],
+                    y: vec![z0 + 50.0, z0 + 7.5, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 7.0, z0 + 50.0],
+                    n_stations: vec![0.0, 140.0, 184.0],
+                    n_values: vec![0.065, 0.032, 0.055],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                    blocked_obstructions: None,
+                    coeff_contraction: Some(if k == 3 || k == 4 { 0.3 } else { 0.1 }),
+                    coeff_expansion: Some(if k == 3 || k == 4 { 0.5 } else { 0.3 }),
+                    ineffective_flow_areas: ineff,
+                    guide_banks: None,
+                }
+            })
+            .collect();
+        let make_inputs = |q: f64, mem: Option<std::sync::Arc<crate::solvers::memory::StructureMemory>>| {
+            let z_br = 10.0 + 0.0006 * 1560.0;
+            SteadyInputs {
+                cross_sections: secs.clone(),
+                flow_rate: q,
+                downstream_bc_type: Some(2),
+                downstream_bc_slope: Some(0.0006),
+                reach_lengths_left: Some(lens.iter().map(|v| v.0).collect()),
+                reach_lengths_right: Some(lens.iter().map(|v| v.2).collect()),
+                bridge_stations: Some(vec![1560.0]),
+                bridge_upstream_distances: Some(vec![20.0]),
+                bridge_lengths: Some(vec![40.0]),
+                bridge_deck_stations: Some(vec![vec![0.0, 100.0, 100.0, 234.0, 234.0, 334.0]]),
+                bridge_deck_high_elevations: Some(vec![vec![z_br + 33.0; 6]]),
+                bridge_deck_low_elevations: Some(vec![vec![0.0, 0.0, z_br + 30.0, z_br + 30.0, 0.0, 0.0]]),
+                bridge_low_flow_methods: Some(vec![7]),
+                bridge_high_flow_methods: Some(vec![1]),
+                bridge_pier_drag_coeffs: Some(vec![2.0]),
+                bridge_yarnell_coeffs: Some(vec![1.05]),
+                bridge_pier_stations: Some(vec![vec![130.0, 162.0, 196.0]]),
+                bridge_pier_stations_downstream: Some(vec![vec![130.0, 162.0, 196.0]]),
+                bridge_pier_width_elevations: Some(vec![vec![
+                    vec![10.0, 16.0, 16.5, 45.0],
+                    vec![8.0, 14.5, 15.0, 45.0],
+                    vec![10.0, 16.0, 16.5, 45.0],
+                ]]),
+                bridge_pier_width_values: Some(vec![vec![
+                    vec![5.0, 5.0, 3.0, 3.0],
+                    vec![6.0, 6.0, 4.0, 4.0],
+                    vec![5.0, 5.0, 3.0, 3.0],
+                ]]),
+                std_step_tol: Some(0.0001),
+                critical_tol: Some(0.0001),
+                max_std_step_trials: Some(40),
+                structure_memory: mem,
+                ..Default::default()
+            }
+        };
+        let shared_mem = std::sync::Arc::new(crate::solvers::memory::StructureMemory::default());
+        for &q in &[150.0, 600.0, 1800.0, 4500.0, 9000.0, 15000.0] {
+            let exact = solve_steady(&make_inputs(q, None));
+            let cached = solve_steady(&make_inputs(q, Some(shared_mem.clone())));
+            for (i, (&w_ex, &w_mem)) in exact.wsel.iter().zip(cached.wsel.iter()).enumerate() {
+                let diff = (w_ex - w_mem).abs();
+                assert!(
+                    diff <= 0.001,
+                    "M-4 B06 Q={q} sec {i}: exact={w_ex:.5}, memory={w_mem:.5} (diff {diff:.5} > 0.001 ft)"
+                );
+            }
+        }
+        // Also verify every individual low-flow method (Yarnell, Momentum, Energy, Highest) agrees
+        // within 0.001 ft at Q=1800 (where critical depth sits near the stepped pier & bank break).
+        for &m in &[1, 2, 3, 7] {
+            let mut i_ex = make_inputs(1800.0, None);
+            let mut i_cm = make_inputs(1800.0, Some(shared_mem.clone()));
+            i_ex.bridge_low_flow_methods = Some(vec![m]);
+            i_cm.bridge_low_flow_methods = Some(vec![m]);
+            let r_ex = solve_steady(&i_ex);
+            let r_cm = solve_steady(&i_cm);
+            assert!(
+                (r_ex.wsel[3] - r_cm.wsel[3]).abs() <= 0.001,
+                "M-4 B06 Q=1800 method={m}: exact={:.5}, memory={:.5}",
+                r_ex.wsel[3], r_cm.wsel[3]
+            );
+        }
+        let (props_len, crit_len) = shared_mem.cache_sizes();
+        assert!(props_len > 0 && props_len <= crate::solvers::memory::StructureMemory::MAX_PROPS_ENTRIES);
+        assert!(crit_len <= crate::solvers::memory::StructureMemory::MAX_CRITICAL_ENTRIES);
+    }
+
+    /// Audit H-1: Standard bridges without `bridge_computation_methods` default to the four-section
+    /// engine, while legacy workspace bridges specifying opening-only features (deck vents,
+    /// embankment profiles, explicit cuts, or scalar abutment widths without elevation profiles)
+    /// route to the opening method so geometry is never silently dropped.
+    #[test]
+    fn audit_h1_opening_only_features_route_without_dropping_geometry() {
+        let mut standard = SteadyInputs::default();
+        standard.bridge_stations = Some(vec![50.0]);
+        standard.bridge_low_chords = Some(vec![5.0]);
+        standard.bridge_high_chords = Some(vec![7.0]);
+        assert!(bridge_uses_four_sections(&standard, 0));
+
+        let mut with_scalar_abut = standard.clone();
+        with_scalar_abut.bridge_abutment_left_widths = Some(vec![10.0]);
+        assert!(!bridge_uses_four_sections(&with_scalar_abut, 0));
+
+        // Sloping profile abutments ARE modeled by FourSectionBridge -> still defaults to four-section.
+        let mut with_profile_abut = with_scalar_abut.clone();
+        with_profile_abut.bridge_abutment_left_top_profile_stations = Some(vec![vec![0.0, 10.0]]);
+        with_profile_abut.bridge_abutment_left_top_profile_elevations = Some(vec![vec![7.0, 2.0]]);
+        assert!(bridge_uses_four_sections(&with_profile_abut, 0));
+
+        // Explicit `Some(1)` overrides even when scalar abutment widths are present.
+        let mut explicit_four = with_scalar_abut.clone();
+        explicit_four.bridge_computation_methods = Some(vec![1]);
+        assert!(bridge_uses_four_sections(&explicit_four, 0));
+
+        let mut with_vents = standard.clone();
+        with_vents.bridge_deck_vent_widths = Some(vec![vec![2.0]]);
+        assert!(!bridge_uses_four_sections(&with_vents, 0));
     }
 }
