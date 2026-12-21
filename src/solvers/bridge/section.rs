@@ -98,10 +98,11 @@ impl BridgeFlowDirection {
     }
 }
 
-/// Mirror approach/departure and face ineffective for reverse-flow hydraulics (BU/BD reach labels unchanged).
+/// Mirror approach/departure, face sections, and face ineffective for reverse-flow hydraulics.
 pub fn mirror_bridge_section_context(ctx: &BridgeSectionContext) -> BridgeSectionContext {
     let mut mirrored = ctx.clone();
     std::mem::swap(&mut mirrored.ineffective_up, &mut mirrored.ineffective_down);
+    std::mem::swap(&mut mirrored.xs_up, &mut mirrored.xs_down);
     std::mem::swap(&mut mirrored.xs_approach, &mut mirrored.xs_departure);
     std::mem::swap(
         &mut mirrored.guide_banks_approach,

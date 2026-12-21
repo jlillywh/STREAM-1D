@@ -91,7 +91,8 @@ def read_bridge(g, i):
         if line.startswith("Deck Dist"):
             f = g.lines[i + 1].split(",")
             b.update(distance=float(f[0]), width=float(f[1]), weir=float(f[2]), skew=number(f[3], 0.0),
-                     min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98))
+                     min_weir=number(f[6], 0.0), submergence=number(f[8], 0.98),
+                     weir_shape=1 if len(f) > 9 and number(f[9], 0.0) != 0.0 else 0)
             at = i + 2
             for side, count in (("up", int(f[4])), ("down", int(f[5]))):
                 x, at = g.values(at, count)
@@ -110,9 +111,28 @@ def read_bridge(g, i):
             b["abutments"].append((x, z))
         elif line.startswith("BR Coef="):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
+        elif line.startswith("WSPro="):
+            f = [number(v) for v in line.split("=")[1].split(",")] + [None] * 24
+            ent_type = int(f[8]) if f[8] is not None else 0
+            b["wspro"] = {
+                "top_left": f[0],
+                "top_right": f[1],
+                "toe_left": f[2],
+                "toe_right": f[3],
+                "abutment_type": int(f[4]) if f[4] is not None else 1,
+                "slope": f[5] if f[5] is not None else 1.0,
+                "abut_width": f[6],
+                "centroid": f[7],
+                "wingwall_angle": f[10] if ent_type == 1 else None,
+                "piers_continuous": bool(f[16]) if f[16] is not None else False,
+                "use_geom_mean_sf": bool(f[17]) if f[17] is not None else True,
+                "use_tables": bool(f[18]) if f[18] is not None else True,
+            }
         elif line.startswith("Bridge Culvert-"):
             f = line[len("Bridge Culvert-"):].split(",")
+            b["add_friction"] = bool(number(f[0], 1)) if len(f) > 0 else True
             b["add_weight"] = bool(number(f[1], 1)) if len(f) > 1 else True
+            b["pressure_use_energy"] = bool(number(f[2], -1)) if len(f) > 2 else True
     return b
 
 
@@ -244,6 +264,66 @@ def read_gate_openings(path):
     return out
 
 
+def read_boundaries(path):
+    """`{(river, reach, profile_1based): {"up_type": int, ...}}` from a steady flow file."""
+    g, out = Lines(path), {}
+    for i, line in enumerate(g.lines):
+        if line.startswith("Boundary for River Rch & Prof#="):
+            f = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            key = (f[0], f[1], int(number(f[2], 0)))
+            bc = {}
+            j = i + 1
+            while j < len(g.lines) and not g.lines[j].startswith((
+                "Boundary for River", "DSS Import", "Observed WS", "Gate Openings",
+                "Storage Area", "River Rch & RM",
+            )):
+                k, _, rest = g.lines[j].partition("=")
+                k = k.strip()
+                if k == "Up Type":
+                    bc["up_type"] = int(number(rest, 0))
+                elif k == "Up Known WS":
+                    bc["up_ws"] = number(rest)
+                elif k == "Up Slope":
+                    bc["up_slope"] = number(rest)
+                elif k == "Dn Type":
+                    bc["dn_type"] = int(number(rest, 0))
+                elif k == "Dn Known WS":
+                    bc["dn_ws"] = number(rest)
+                elif k == "Dn Slope":
+                    bc["dn_slope"] = number(rest)
+                j += 1
+            out[key] = bc
+    return out
+
+
+def apply_flow_boundary(p, bc, regime):
+    """Apply HEC-RAS steady flow file boundary conditions (1=Known WS, 2=Critical, 3=Normal)."""
+    dn_type = bc.get("dn_type", 0)
+    if dn_type == 1 and bc.get("dn_ws") is not None:
+        p["downstream_bc_type"] = 0
+        p["downstream_wsel"] = bc["dn_ws"]
+    elif dn_type == 2:
+        p["downstream_bc_type"] = 1
+        p.pop("downstream_wsel", None)
+    elif dn_type == 3 and bc.get("dn_slope") is not None:
+        p["downstream_bc_type"] = 2
+        p["downstream_bc_slope"] = bc["dn_slope"]
+        p.pop("downstream_wsel", None)
+
+    if regime in (1, 2):
+        up_type = bc.get("up_type", 0)
+        if up_type == 1 and bc.get("up_ws") is not None:
+            p["upstream_bc_type"] = 0
+            p["upstream_wsel"] = bc["up_ws"]
+        elif up_type == 2:
+            p["upstream_bc_type"] = 1
+            p.pop("upstream_wsel", None)
+        elif up_type == 3 and bc.get("up_slope") is not None:
+            p["upstream_bc_type"] = 2
+            p["upstream_bc_slope"] = bc["up_slope"]
+            p.pop("upstream_wsel", None)
+
+
 def inline_fields(structures, station, openings, profile):
     b = [w for _, w in structures]
     gates = []
@@ -296,23 +376,64 @@ def read_geometry(path):
 def bridge_fields(bridges, station):
     """Four-section bridge inputs; `station` gives the position of a bridge on the reach."""
     c = [[v or 0 for v in b["coef"]] for _, b in bridges]
-    # Momentum and Yarnell are computed whenever their flag is non-zero (1 or -1 in HEC-RAS).
-    method = lambda c: {0: 4 + (1 if c[1] else 0) + (2 if c[2] else 0), 1: 3, 2: 2, 3: 1}[int(c[10])]
+    # Momentum, Yarnell, and WSPRO are computed whenever their flag is non-zero (1 or -1 in HEC-RAS).
+    # HEC-RAS method 3 is WSPRO (4 in engine); method 2 is left as momentum (2) without saved proof.
+    def method(v):
+        code = int(v[10])
+        if code == 0:
+            en = bool(v[0])
+            bits = (1 if v[1] else 0) + (2 if v[2] else 0) + (4 if v[4] else 0)
+            if not en:
+                if bits == 1:
+                    return 2
+                if bits == 2:
+                    return 1
+                if bits == 4:
+                    return 4
+            return 3 if bits == 0 else 4 + bits
+        return {1: 3, 2: 2, 3: 4}[code]
     out = {
         "bridge_stations": [station(k, b) for k, b in bridges],
         "bridge_computation_methods": [1] * len(bridges),
-        "bridge_low_flow_methods": [3 if method(v) == 4 else method(v) for v in c],
+        "bridge_low_flow_methods": [method(v) for v in c],
         "bridge_high_flow_methods": [0 if v[8] == 0 else 1 for v in c],
+        "bridge_pressure_flow_use_energy": [x.get("pressure_use_energy", True) for _, x in bridges],
+        "bridge_momentum_add_friction": [x.get("add_friction", True) for _, x in bridges],
         "bridge_momentum_add_weight": [x.get("add_weight", True) for _, x in bridges],
         "bridge_pressure_flow_coeffs_inlet": [v[6] for v in c],
         "bridge_orifice_coeffs": [v[7] for v in c],
         "bridge_pier_drag_coeffs": [v[9] for v in c],
         "bridge_yarnell_coeffs": [v[3] for v in c],
+        "bridge_wspro_coeffs": [
+            0.0 if x.get("wspro", {}).get("use_tables", True) else v[5]
+            for (_, x), v in zip(bridges, c)
+        ],
     }
     b = [b for _, b in bridges]
+    if any(x.get("weir_shape", 0) != 0 for x in b):
+        out["bridge_weir_shapes"] = [x.get("weir_shape", 0) for x in b]
+    if any("wspro" in x for x in b):
+        ws = [x.get("wspro", {}) for x in b]
+        out["bridge_wspro_abutment_types"] = [w.get("abutment_type", 1) for w in ws]
+        out["bridge_wspro_embankment_slopes"] = [w.get("slope", 1.0) for w in ws]
+        out["bridge_wspro_piers_continuous"] = [w.get("piers_continuous", False) for w in ws]
+        out["bridge_wspro_use_geom_mean_sf"] = [w.get("use_geom_mean_sf", True) for w in ws]
+        for field, key in (
+            ("bridge_wspro_top_elevations_left", "top_left"),
+            ("bridge_wspro_top_elevations_right", "top_right"),
+            ("bridge_wspro_toe_elevations_left", "toe_left"),
+            ("bridge_wspro_toe_elevations_right", "toe_right"),
+            ("bridge_wspro_abutment_widths", "abut_width"),
+            ("bridge_wspro_wingwall_angles", "wingwall_angle"),
+            ("bridge_wspro_approach_centroids", "centroid"),
+        ):
+            if any(w.get(key) is not None for w in ws):
+                out[field] = [w.get(key) for w in ws]
+    # Note: HEC-RAS `.g01` files store deck, abutment, and pier coordinates already projected
+    # perpendicular to flow by the Geometry Editor (`Skew Bridge/Culvert`), and `RasSteady` ignores
+    # `.g01` Skew metadata at solve time; do not pass `.g01` skew to avoid double-projecting.
     for name, key in (("upstream_distances", "distance"), ("lengths", "width"), ("weir_coeffs", "weir"),
-                      ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir"),
-                      ("skew_angles", "skew")):
+                      ("max_weir_submergence", "submergence"), ("min_weir_elevations", "min_weir")):
         out["bridge_" + name] = [x[key] for x in b]
     for side, tail in (("up", ""), ("down", "_downstream")):
         for k, name in enumerate(("stations", "high_elevations", "low_elevations")):
@@ -340,18 +461,37 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
     out, levees = [], []
     for xs, s in zip(sections, at):
         left, right = xs["banks"]
-        # A blank end, or one left of the start, means the end of the section.
-        blocks = [{"station": b[1] if (b[1] or 0.0) > (b[0] or 0.0) else xs["x"][-1],
-                   "elevation": b[2] if b[2] is not None else 1e6, "start": b[0] or 0.0, "permanent": b[3]}
-                  for b in xs["ineffective"] if b[0] or b[1]]
+        # A blank start means the left end of the section; a blank end, or one not right of the
+        # start, means the right end of the section.
+        blocks = []
+        for b in xs["ineffective"]:
+            if b[0] is None and b[1] is None:
+                continue
+            if b[0] is None:
+                start, end = None, b[1]
+            elif b[1] is None or b[1] <= b[0]:
+                start, end = b[0], xs["x"][-1]
+            else:
+                start, end = b[0], b[1]
+            blk = {"station": end, "elevation": b[2] if b[2] is not None else 1e6, "permanent": b[3]}
+            if start is not None:
+                blk["start"] = start
+            blocks.append(blk)
+        blocked = []
+        for b in xs.get("blocked", []):
+            if (b[0] is None and b[1] is None) or b[2] is None:
+                continue
+            start = xs["x"][0] if b[0] is None else b[0]
+            end = xs["x"][-1] if b[1] is None else b[1]
+            if end > start:
+                blocked.append({"stations": [start, end], "elevations": [b[2], b[2]]})
         out.append({
             "station": s, "x": xs["x"], "y": xs["y"], "unit_system": units,
             "n_stations": xs["n_stations"], "n_values": xs["n_values"],
             "is_overbank": [not left <= x <= right for x in xs["x"]],
             "coeff_contraction": xs["contraction"], "coeff_expansion": xs["expansion"],
             "ineffective_flow_areas": {"left_blocks": blocks, "right_blocks": []} if blocks else None,
-            "blocked_obstructions": [{"stations": [b[0] or xs["x"][0], b[1]], "elevations": [b[2], b[2]]}
-                                     for b in xs.get("blocked", [])] or None,
+            "blocked_obstructions": blocked or None,
         })
         levees.append(xs.get("levee", [0.0] * 6))
     p = {
@@ -374,10 +514,16 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
 
 
 def friction_method(path):
-    """Engine value of the friction slope method in a plan file; its numbers are one higher."""
+    """Engine value of the friction slope method in a plan file.
+
+    HEC-RAS plan codes: 0 = Program Selects Appropriate Method (engine 4),
+    1 = Average Conveyance (0), 2 = Average Friction Slope (1),
+    3 = Geometric Mean (2), 4 = Harmonic Mean (3).
+    """
     for line in Lines(path).lines:
         if line.startswith("Friction Slope Method="):
-            return max(int(line.split("=")[1]) - 1, 0)
+            code = int(line.split("=")[1])
+            return 4 if code == 0 else max(code - 1, 0)
     return 0
 
 
@@ -392,6 +538,33 @@ def flow_regime(path):
         if s == "Mixed Flow":
             return 2
     return 0
+
+
+def plan_tolerances(path):
+    """Steady standard-step and critical-depth tolerances from a HEC-RAS plan file."""
+    out = {}
+    keys = {
+        "Std Step Tol": ("std_step_tol", float),
+        "Critical Tol": ("critical_tol", float),
+        "Num of Std Step Trials": ("max_std_step_trials", lambda v: int(round(v))),
+        "Max Error Tol": ("max_error_tol", float),
+    }
+    for line in Lines(path).lines:
+        stripped = line.strip()
+        if stripped == "Calc Critical at every XS":
+            out["calc_critical_always"] = True
+            continue
+        if stripped == "Secant Critical Depth":
+            out["critical_depth_method"] = 2
+            continue
+        key, _, rest = line.partition("=")
+        if key not in keys:
+            continue
+        val = number(rest)
+        if val is not None:
+            field, conv = keys[key]
+            out[field] = conv(val)
+    return out
 
 
 def hecras_results(path):
@@ -425,9 +598,11 @@ def main():
     reaches = read_geometry(args.geometry)
     names, ras = hecras_results(args.results)
     openings = read_gate_openings(args.flow) if args.flow else None
+    boundaries = read_boundaries(args.flow) if args.flow else {}
     plan = args.results.removesuffix(".hdf")
     friction = friction_method(plan) if os.path.exists(plan) else 0
     regime = flow_regime(plan) if os.path.exists(plan) else 0
+    tolerances = plan_tolerances(plan) if os.path.exists(plan) else {}
     cases = []
     for (river, name), reach in reaches.items():
         rows = []
@@ -440,8 +615,12 @@ def main():
             p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
             p["friction_slope_method"] = friction
             p["regime"] = regime
+            p.update(tolerances)
             if regime in (1, 2):
                 p["upstream_wsel"] = float(levels[0])
+            bc = boundaries.get((river, name, profile + 1)) or boundaries.get((river, name, 0))
+            if bc:
+                apply_flow_boundary(p, bc, regime)
             r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
             d = np.array(r["wsel"]) - levels
             critical = np.array(r["critical_wsel"]) - get("critical") if "critical" in ras else d * 0

@@ -600,8 +600,12 @@ pub(crate) fn reconcile_low_flow_with_high_flow(
     table_up: &GeometryTable,
     table_down: &GeometryTable,
 ) -> BridgeHeadwaterSolve {
-    let egl = upstream_energy_grade(wsel_low, q_metric, geom, table_up, geom.z_up_m, true);
-    if egl <= geom.low_chord_max_m {
+    let criterion = if geom.pressure_flow_use_energy {
+        upstream_energy_grade(wsel_low, q_metric, geom, table_up, geom.z_up_m, true)
+    } else {
+        wsel_low
+    };
+    if criterion <= geom.low_chord_max_m {
         return BridgeHeadwaterSolve {
             wsel_m: wsel_low,
             regime: low_class.flow_regime(),

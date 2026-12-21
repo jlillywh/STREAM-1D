@@ -361,6 +361,72 @@ def test_compute_bridge_rating_curve_per_side_abutments():
     })
     assert abs(asymmetric['wsel'][0] - symmetric['wsel'][0]) > 0.01
 
+def test_bridge_pressure_flow_use_energy():
+    xs_up = st.CrossSection(20.0, [0.0, 0.0, 10.0, 10.0], [12.0, 0.0, 0.0, 12.0], [0.0], [0.025], 'Metric')
+    xs_dn = st.CrossSection(0.0, [0.0, 0.0, 10.0, 10.0], [12.0, 0.0, 0.0, 12.0], [0.0], [0.025], 'Metric')
+    common = dict(
+        cross_sections=[xs_up, xs_dn],
+        flow_rate=110.0,
+        downstream_wsel=3.5,
+        bridge_stations=[10.0],
+        bridge_low_chords=[4.0],
+        bridge_high_chords=[6.0],
+        bridge_low_flow_methods=[3],
+        bridge_high_flow_methods=[0],
+        bridge_pressure_flow_coeffs_inlet=[0.34],
+        bridge_orifice_coeffs=[0.8],
+        bridge_deck_stations=[[0.0, 10.0]],
+        bridge_deck_low_elevations=[[4.0, 4.0]],
+        bridge_deck_high_elevations=[[6.0, 6.0]],
+    )
+    eg_inputs = st.SteadyInputs(
+        **common,
+        bridge_computation_methods=[1],
+        bridge_upstream_distances=[2.0],
+        bridge_lengths=[16.0],
+        bridge_pressure_flow_use_energy=[True],
+    )
+    ws_inputs = st.SteadyInputs(
+        **common,
+        bridge_computation_methods=[1],
+        bridge_upstream_distances=[2.0],
+        bridge_lengths=[16.0],
+        bridge_pressure_flow_use_energy=[False],
+    )
+    assert eg_inputs.to_dict()['bridge_pressure_flow_use_energy'] == [True]
+    assert ws_inputs.to_dict()['bridge_pressure_flow_use_energy'] == [False]
+    r_eg = st.solve_steady(eg_inputs)
+    r_ws = st.solve_steady(ws_inputs)
+    assert r_eg['bridge_flow_types'] == ['pressure']
+    assert r_ws['bridge_flow_types'] == ['low_a']
+    assert r_eg['wsel'][0] > r_ws['wsel'][0] + 0.3
+
+    # Also works on single-interval bridges (method 0).
+    r0_eg = st.solve_steady(st.SteadyInputs(**common, bridge_pressure_flow_use_energy=[True]))
+    r0_ws = st.solve_steady(st.SteadyInputs(**common, bridge_pressure_flow_use_energy=[False]))
+    assert r0_eg['wsel'][0] > r0_ws['wsel'][0] + 0.3
+
+    curve_base = {
+        'q_values': [110.0],
+        'low_chord': 4.0,
+        'high_chord': 6.0,
+        'z_down': 0.0,
+        'z_up': 0.0,
+        'tw_wsel': 3.5,
+        'units': 'Metric',
+        'low_flow_method': 3,
+        'high_flow_method': 0,
+        'pressure_coeff_inlet': 0.34,
+        'orifice_coeff': 0.8,
+        'channel_width': 10.0,
+        'manning_n': 0.025,
+    }
+    c_eg = st.compute_bridge_rating_curve(curve_base)
+    c_ws = st.compute_bridge_rating_curve({**curve_base, 'pressure_flow_use_energy': False})
+    assert c_eg['flow_regimes'] == ['pressure']
+    assert c_ws['flow_regimes'] == ['low_a']
+    assert c_eg['wsel'][0] > c_ws['wsel'][0] + 0.3
+
 def test_steady_inputs_tapered_inlet_serialization():
     xs = st.CrossSection(100.0, [0.0, 10.0], [1.0, 1.0], [0.0], [0.035], "USCustomary")
     inputs = st.SteadyInputs(
@@ -480,3 +546,59 @@ def test_lateral_weir_takes_flow_out_of_the_river():
     out = res["lateral_structures"][0]["q_weir"]
     assert out > 1.0
     assert res["section_flow_rates"] == pytest.approx([300.0, 300.0 - out, 300.0 - out], rel=1e-4)
+
+
+def test_four_section_wspro_and_warnings():
+    def rect100(station, ineff=False):
+        ineff_arg = (
+            {
+                "left_blocks": [
+                    {"station": 40.0, "elevation": 8.0, "start": 0.0, "permanent": False},
+                    {"station": 100.0, "elevation": 8.0, "start": 60.0, "permanent": False},
+                ],
+                "right_blocks": [],
+            }
+            if ineff
+            else None
+        )
+        return st.CrossSection(
+            station, [0.0, 0.0, 100.0, 100.0], [10.0, 0.0, 0.0, 10.0], [0.0], [0.03], "Metric",
+            ineffective_flow_areas=ineff_arg,
+        )
+
+    base = dict(
+        cross_sections=[rect100(70.0), rect100(45.0, True), rect100(25.0, True), rect100(0.0)],
+        flow_rate=150.0,
+        downstream_wsel=3.0,
+        bridge_stations=[35.0],
+        bridge_computation_methods=[1],
+        bridge_low_flow_methods=[4],
+        bridge_high_flow_methods=[0],
+        bridge_upstream_distances=[5.0],
+        bridge_lengths=[10.0],
+        bridge_deck_stations=[[0.0, 40.0, 40.0, 60.0, 60.0, 100.0]],
+        bridge_deck_low_elevations=[[0.0, 0.0, 6.0, 6.0, 0.0, 0.0]],
+        bridge_deck_high_elevations=[[8.0, 8.0, 8.0, 8.0, 8.0, 8.0]],
+        bridge_pier_stations=[[50.0]],
+        bridge_pier_width_elevations=[[[0.0, 6.0]]],
+        bridge_pier_width_values=[[[1.0, 1.0]]],
+        bridge_wspro_abutment_types=[1],
+        bridge_wspro_piers_continuous=[True],
+        bridge_wspro_use_geom_mean_sf=[True],
+    )
+    r_wspro = st.solve_steady(st.SteadyInputs(**base))
+    assert r_wspro["bridge_flow_types"] == ["low_a"]
+    assert r_wspro["wsel"][0] == pytest.approx(3.69005, abs=5e-4)
+    assert r_wspro["wsel"][1] == pytest.approx(3.45146, abs=5e-4)
+    assert r_wspro["wsel"][2] == pytest.approx(2.97279, abs=5e-4)
+
+    # Highest energy with WSPRO ticked (11) matches WSPRO here.
+    r_hi = st.solve_steady(st.SteadyInputs(**{**base, "bridge_low_flow_methods": [11]}))
+    assert r_hi["wsel"] == pytest.approx(r_wspro["wsel"], abs=1e-6)
+
+    # Deck skew is active in four-section bridges (constricts opening and raises upstream WSEL
+    # without emitting an inactive warning); ogee weir shape still emits an inactive warning.
+    r_warn = st.solve_steady(st.SteadyInputs(**{**base, "bridge_skew_angles": [15.0], "bridge_weir_shapes": [1]}))
+    assert not any("skew" in w for w in r_warn["warnings"])
+    assert any("35.00" in w and "ogee" in w for w in r_warn["warnings"])
+    assert r_warn["wsel"][1] > r_wspro["wsel"][1] + 0.01

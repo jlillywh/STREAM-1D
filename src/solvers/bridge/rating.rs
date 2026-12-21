@@ -67,6 +67,7 @@ pub(crate) fn coupling_from_params(params: &BridgeSolveParams) -> BridgeCoupling
         abutment: abutment_input_from_params(params),
         low_flow_method: params.low_flow_method,
         high_flow_method: params.high_flow_method,
+        pressure_flow_use_energy: params.pressure_flow_use_energy,
         length: params.length,
         wspro_coeff: params.wspro_coeff,
         coeff_contraction: params.coeff_contraction,

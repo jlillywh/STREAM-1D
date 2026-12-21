@@ -197,11 +197,23 @@ export interface BridgeArrays {
   /**
    * Low-flow method: 0 = auto, 1 = Yarnell, 2 = momentum, 3 = energy, 4 = WSPRO.
    * Four-section method only: 5 = highest of energy and momentum, 6 = highest of energy and
-   * Yarnell, 7 = highest of all three. There, 0 and 4 use energy.
+   * Yarnell, 4 = WSPRO, 5..11 = highest energy over energy plus ticked subset of
+   * momentum (+1), Yarnell (+2), and WSPRO (+4).
    */
   bridge_low_flow_methods?: number[];
   /** High-flow method: 0 = pressure/weir, 1 = energy. */
   bridge_high_flow_methods?: number[];
+  /** Include channel friction in bridge momentum balance (default true). */
+  bridge_momentum_add_friction?: boolean[];
+  /** Include bed weight in bridge momentum balance (default true). */
+  bridge_momentum_add_weight?: boolean[];
+  /**
+   * Pressure flow trigger criterion per bridge (HEC-RAS "Use EG for Pressure Criteria"):
+   * `true` (default) compares the controlling low-flow upstream energy grade line against the
+   * maximum upstream low chord; `false` compares the upstream water surface elevation. Weir
+   * overtopping checks always use upstream energy.
+   */
+  bridge_pressure_flow_use_energy?: boolean[];
   /**
    * Reach length through each bridge for friction (user units) when BU/BD faces coincide (legacy).
    * When explicit BU/BD `CrossSection.station` values differ, friction uses their spacing
@@ -241,8 +253,30 @@ export interface BridgeArrays {
   bridge_ice_modes?: number[];
   /** Roadway ice lowering weir crest per bridge (user units). */
   bridge_deck_ice_thicknesses?: number[];
-  /** WSPRO contracted-opening discharge coefficient C per bridge (typical 0.7–0.9). */
+  /** WSPRO contracted-opening discharge coefficient C per bridge (typical 0.7-0.9; 0 = auto from tables). */
   bridge_wspro_coeffs?: number[];
+  /** WSPRO abutment opening type per bridge (1..4). */
+  bridge_wspro_abutment_types?: number[];
+  /** WSPRO embankment side slope H:V per bridge (default 1.0). */
+  bridge_wspro_embankment_slopes?: number[];
+  /** WSPRO approach cross-section centroid station per bridge (user units). */
+  bridge_wspro_approach_centroids?: number[];
+  /** WSPRO continuous piers (true) vs pile bents (false, default). */
+  bridge_wspro_piers_continuous?: boolean[];
+  /** WSPRO geometric mean friction slope flag per bridge (default true). */
+  bridge_wspro_use_geom_mean_sf?: boolean[];
+  /** WSPRO left/right embankment top elevations per bridge (user units). */
+  bridge_wspro_top_elevations_left?: number[];
+  bridge_wspro_top_elevations_right?: number[];
+  /** WSPRO left/right abutment toe elevations per bridge (user units). */
+  bridge_wspro_toe_elevations_left?: number[];
+  bridge_wspro_toe_elevations_right?: number[];
+  /** WSPRO abutment width L (flow direction) per bridge (user units). */
+  bridge_wspro_abutment_widths?: (number | null)[];
+  /** WSPRO Type 4 wingwall angle per bridge (degrees, 30-60). */
+  bridge_wspro_wingwall_angles?: (number | null)[];
+  /** Bridge roadway weir shape per bridge: 0 = broad-crested (default), 1 = ogee. */
+  bridge_weir_shapes?: number[];
   /** Sluice-gate pressure coefficient when only upstream is submerged. 0 = auto (HEC-RAS Y3/Z). */
   bridge_pressure_flow_coeffs_inlet?: number[];
   /** Max weir submergence ratio before switching to energy method (default 0.98). */
@@ -273,6 +307,8 @@ export interface BridgeArrays {
   bridge_ineffective_right_elevations_downstream?: number[] | number[][];
   /** Skew from normal to flow, degrees per bridge (0–59°). */
   bridge_skew_angles?: number[];
+  /** Per-pier skew angle relative to flow direction, degrees `[bridge][pier]` (0–59°). */
+  bridge_pier_skew_angles?: number[][];
   /** Pier centerline stations across opening per bridge `[bridge][pier]`. */
   bridge_pier_stations?: number[][];
   /** Four-section bridges: the same piers at the downstream face, where their stations differ. */
@@ -566,8 +602,20 @@ export interface SteadyInputs extends CulvertArrays, BridgeArrays {
   reach_lengths_left?: number[];
   /** Right overbank distance from each cross section to the next one downstream. */
   reach_lengths_right?: number[];
-  /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean. */
+  /** Friction slope averaging between sections: 0 = average conveyance (default), 1 = average friction slope, 2 = geometric mean, 3 = harmonic mean, 4 = program selected (HEC-RAS automatic). */
   friction_slope_method?: number;
+  /** Critical depth search method: 0 = HEC-RAS parabolic search with secant fallback (default), 1 = global minimum energy table scan, 2 = HEC-RAS Multiple Critical Depth Search (Secant Critical Depth). */
+  critical_depth_method?: number;
+  /** Water surface calculation tolerance (`Std Step Tol`, in user units; default 0.01 ft). */
+  std_step_tol?: number;
+  /** Critical depth calculation tolerance (`Critical Tol`, in user units; default 0.01 ft). */
+  critical_tol?: number;
+  /** Maximum number of standard-step trial levels per section (`Num of Std Step Trials`; default 20, max 500). */
+  max_std_step_trials?: number;
+  /** Maximum water surface error tolerance for minimum-error acceptance (`Max Error Tol`, in user units; default 0.30 ft). */
+  max_error_tol?: number;
+  /** Always calculate critical depth at every cross section (`Calc Critical at every XS`; default false). */
+  calc_critical_always?: boolean;
 }
 
 /** Non-fatal issues from `validateSteadyInputs` (parse errors still throw). */
@@ -728,6 +776,8 @@ export interface BridgeRatingCurveInputs {
   coeff_expansion?: number;
   pressure_coeff_inlet?: number;
   max_weir_submergence?: number;
+  /** Pressure flow trigger criterion: `true` (default) = upstream energy grade line; `false` = upstream water surface elevation. */
+  pressure_flow_use_energy?: boolean;
   skew_deg?: number;
   pier_stations?: number[];
   /** Tapered pier widths per pier (rating curve / standalone solve; no `bridge_` prefix). */

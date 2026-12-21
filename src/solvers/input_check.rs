@@ -8,6 +8,7 @@ use crate::solvers::steady::SteadyInputs;
 /// Interpolated sections a reach may be split into.
 const MAX_NODES: f64 = 100_000.0;
 const MAX_SLICES: usize = 10_000;
+const MAX_STD_STEP_TRIALS: usize = 500;
 const MAX_COUNT: i32 = 1000;
 /// Levels of tributaries that join tributaries.
 const MAX_DEPTH: usize = 20;
@@ -221,6 +222,9 @@ impl Errors {
         });
         self.require(inputs.num_slices.unwrap_or(0) <= MAX_SLICES, || {
             format!("num_slices is above {MAX_SLICES}.")
+        });
+        self.require(inputs.max_std_step_trials.unwrap_or(0) <= MAX_STD_STEP_TRIALS, || {
+            format!("max_std_step_trials is above {MAX_STD_STEP_TRIALS}.")
         });
         self.coefficient(inputs.coeff_contraction, "The contraction coefficient");
         self.coefficient(inputs.coeff_expansion, "The expansion coefficient");
@@ -786,5 +790,17 @@ mod tests {
         for (x, y) in a.wsel.iter().zip(&b.wsel) {
             assert!((x - y).abs() < 1e-6, "{:?} {:?}", a.wsel, b.wsel);
         }
+    }
+
+    #[test]
+    fn rejects_excessive_max_std_step_trials() {
+        let mut ok = reach();
+        ok.max_std_step_trials = Some(MAX_STD_STEP_TRIALS);
+        assert!(check_steady_inputs(&ok).is_ok());
+
+        let mut bad = reach();
+        bad.max_std_step_trials = Some(MAX_STD_STEP_TRIALS + 1);
+        let errs = check_steady_inputs(&bad).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("max_std_step_trials")), "{errs:?}");
     }
 }

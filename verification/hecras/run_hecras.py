@@ -23,6 +23,7 @@ import csv
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -117,6 +118,7 @@ def _run_powershell_file(
     return subprocess.run(
         cmd,
         cwd=str(POWERSHELL_CWD),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=False,
@@ -279,6 +281,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     since_ticks = _get_windows_utc_ticks()
     cleanup_notes: list[str] = []
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    def _on_term(_signum: int, _frame: object) -> None:
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, _on_term)
     try:
         proc = _run_powershell_file(
             "run2.ps1",
@@ -286,6 +292,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             timeout_sec=timeout_sec,
         )
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         cleanup_notes = _cleanup_own_ras_processes(since_ticks)
 
     after_sig = _file_signature(hdf_path)

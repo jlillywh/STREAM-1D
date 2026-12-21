@@ -82,9 +82,9 @@ print("Diagnostics:", results.get("culvert_wsel_inlet"), results.get("culvert_q_
 
 `SteadyInputs` uses the same culvert field names as the JSON schema. Shape constants: `st.CULVERT_SHAPE_CIRCULAR` (0) through `st.CULVERT_SHAPE_HORSESHOE` (6).
 
-## Bridge abutments
+## Bridge abutments and pressure flow criteria
 
-Per-side abutment fields (`bridge_abutment_left_*`, `bridge_abutment_right_*`). See [`docs/reference/equations.md`](../reference/equations.md) §6.D.
+Per-side abutment fields (`bridge_abutment_left_*`, `bridge_abutment_right_*`) and `bridge_pressure_flow_use_energy` (default `True` = upstream energy grade line; `False` = upstream water surface elevation, matching HEC-RAS "Use EG for Pressure Criteria"). See [`docs/reference/equations.md`](../reference/equations.md) §6.D-§6.E.
 
 ```python
 inputs = st.SteadyInputs(

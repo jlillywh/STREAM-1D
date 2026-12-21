@@ -183,6 +183,9 @@ pub struct BridgeCouplingParams {
     pub low_flow_method: i32,
     /// High-flow method: 0 = pressure/weir, 1 = energy.
     pub high_flow_method: i32,
+    /// Pressure flow trigger criterion: true = upstream energy grade line (default),
+    /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
+    pub pressure_flow_use_energy: bool,
     /// Reach length through the bridge for friction (user units). 0 uses interval length or 10 m.
     pub length: f64,
     /// WSPRO contracted-opening discharge coefficient C (typical 0.7–0.9).
@@ -211,6 +214,7 @@ impl Default for BridgeCouplingParams {
             abutment: BridgeAbutmentUserInput::default(),
             low_flow_method: 0,
             high_flow_method: 0,
+            pressure_flow_use_energy: true,
             length: 0.0,
             wspro_coeff: 0.8,
             coeff_contraction: 0.1,
@@ -287,6 +291,10 @@ pub struct BridgeSolveParams {
     /// High-flow method: 0 = pressure/weir, 1 = energy.
     #[serde(default)]
     pub high_flow_method: i32,
+    /// Pressure flow trigger criterion: true = upstream energy grade line (default),
+    /// false = upstream water surface elevation (HEC-RAS "Use EG for Pressure Criteria").
+    #[serde(default = "default_pressure_flow_use_energy")]
+    pub pressure_flow_use_energy: bool,
     /// Reach length through bridge for friction (user units). 0 uses 50 ft or 15 m.
     #[serde(default)]
     pub length: f64,
@@ -467,6 +475,10 @@ fn default_max_weir_submergence() -> f64 {
     0.98
 }
 
+fn default_pressure_flow_use_energy() -> bool {
+    true
+}
+
 fn default_opening_blockage_factor() -> f64 {
     1.0
 }
@@ -508,6 +520,7 @@ impl Default for BridgeSolveParams {
             abutment_right_top_profile_elevations: None,
             low_flow_method: 0,
             high_flow_method: 0,
+            pressure_flow_use_energy: default_pressure_flow_use_energy(),
             length: 0.0,
             friction_weighting: 0,
             approach_friction_length: 0.0,
