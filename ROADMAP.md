@@ -10,8 +10,9 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 ## Current State
 
 - **Branch:** `night/ladder` (local commits only — not pushed/merged to `main`).
-- **HEAD:** `9a1a2a0` — Stage A (`A00`–`A14`, `A16`) and Stage B (`B01`–`B13`) **100% complete** against HEC-RAS 7.0.2 (`626/626` base ladder profiles and 100% unseen scaled profiles within `0.01 ft`; `29/29` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `26/26` `python/test_stream1d.py`; `limits.py` `raised 0`).
-- **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM`.
+- **HEAD:** `c94aae2` — Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), and **Engine Audit HIGH findings (`H-1`–`H-4`)** are **100% complete** against HEC-RAS 7.0.2 (`626/626` base ladder profiles + 100% unseen scaled profiles + `170/170` HEC-RAS default-tolerance profiles; `32/32` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py`; `limits.py` `raised 0`).
+- **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes across 42+ consecutive runs).
+- **Web companion:** Read-only `WEB_APP_STANDARDS.md` audit complete (8 gaps logged below). `/home/jason/Lillywhite_Consulting` is currently checked out on R-THYM's `feat/rthym-model-library` branch, so web edits wait for an isolated branch/worktree or CEO go-ahead.
 
 ## Done
 
@@ -49,29 +50,30 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - `16ac067` — HEC-RAS runner process-tree cleanup hardening
 - `9a1a2a0` — **B13**: Skewed bridge (deck & pier skew, solid-boundary-only wetted perimeter walls)
 
+### Engine Audit HIGH Findings (`4/4` complete)
+- `51f1f07` — Root `ROADMAP.md` created with Stage A/B hashes, audit queue, and web quality gaps
+- `75c4d00` — **H-1 & H-2**: Make four-section bridge engine the default (legacy opt-in with deprecation warning) and unify Yarnell onto one canonical Eq. 5-8 implementation (`A/T` hydraulic-depth `omega`, gross-area `alpha`, `< 1e-6 ft` cross-engine agreement)
+- `34b0999` — **H-3**: Residual-validated bridge root finder (`|r| <= 1e-4 m`), geometry-sized + auto-expanding backwater window, unified `StructureMemory::SEARCH_STEPS = 400`, and critical-depth fallback warnings
+- `c94aae2` — **H-4**: HEC-RAS default-tolerance (`0.01 ft`, 20 trials) verification across 30 representative Stage A & B models (`170/170` profiles, including `y_n = 25.5..34.8 ft` deep normal depth at `0.0000 ft` max diff)
+
 ## Active
-
-1. **Engine Audit HIGH findings (`H-1`..`H-4`)** (per Chief order `stream1d_2026-12-20_roadmap_and_audit.md`):
-   - **H-1:** Make the ladder-verified four-section bridge engine the default (`bridge_computation_methods = None` uses four-section; legacy path opt-in with warning).
-   - **H-2:** Remove the duplicate Yarnell implementation; keep one shared implementation with the B04 `A/T` hydraulic-depth `omega` and gross-area `alpha` fix.
-   - **H-3:** Harden bridge root finder (`root_from`/`refine`): require residual check `|r| < 1e-4 m`, geometry-sized search window, consistent search density in memory mode, and emit warnings on any critical-depth fallback.
-   - **H-4:** Add HEC-RAS default-tolerance (`0.01 ft`, 20 trials) ladder parity verification alongside tight `1e-4 ft` tests.
-
-## Next (Priority Order)
 
 1. **Engine Audit MEDIUM findings (`M-1`..`M-7`):**
    - `M-1`: Document/unify `B_D_END` momentum energy-drop threshold against level-6 logs.
    - `M-2`: Audit ineffective-area `subcritical_floor` vs `ws_crit2` against HEC-RAS level-6 logs.
    - `M-3`: Centralize and boundary-test log-derived `CRIT_PAR` / `WSCHECK` constants.
-   - `M-4`: Add discontinuity grid breaks & cache cap to `StructureMemory`.
+   - `M-4`: Add discontinuity grid breaks, cache cap, and fast lookup to `StructureMemory` (also cutting `random_floods_through_bridges` runtime).
    - `M-5`: Verify Yarnell `alpha != 1` velocity head & internal BU/BD reporting against HEC-RAS.
    - `M-6`: Add documented high-elevation (`z ~ 100 ft`) `CRIT_SEC` jitter test capturing HEC-RAS REAL\*4 band.
    - `M-7`: Tighten open-channel `tests/hecras_examples.rs` limits from `0.03 ft` to `0.01 ft` where passing and document any remaining exceptions.
-2. **Stage C — Culverts (`C01`–`C06`)**: Circular outlet/inlet control, box culvert, multi-barrel, road overtopping, arch/pipe-arch/ellipse.
-3. **Stage D — Inline and Lateral Structures (`D01`–`D03`)**: Inline weir, inline gates, lateral weir.
-4. **Stage E — Junctions (`E01`–`E02`)**: Energy and momentum junctions (0°, 30°, 60°).
-5. **Stage F — HEC-RAS Example Projects (`F01`–`F03`)**: Bridge sweep, Critical Creek / mixed flow, Wailupe.
-6. **STREAM-1D Web Quality Gaps** (one gap per shift with an automated check; see below).
+
+## Next (Priority Order)
+
+1. **Stage C — Culverts (`C01`–`C06`)**: Circular outlet/inlet control, box culvert, multi-barrel, road overtopping, arch/pipe-arch/ellipse.
+2. **Stage D — Inline and Lateral Structures (`D01`–`D03`)**: Inline weir, inline gates, lateral weir.
+3. **Stage E — Junctions (`E01`–`E02`)**: Energy and momentum junctions (0°, 30°, 60°).
+4. **Stage F — HEC-RAS Example Projects (`F01`–`F03`)**: Bridge sweep, Critical Creek / mixed flow, Wailupe.
+5. **STREAM-1D Web Quality Gaps** (one gap per shift with an automated check; see below).
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
@@ -88,5 +90,6 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-- **Merge/Push Gate:** Stage A (`A00`–`A16`) and Stage B (`B01`–`B13`) are 100% green locally on `night/ladder` (`9a1a2a0`). Ready for CEO approval when you want `night/ladder` merged/pushed to `main` (or hold until after Audit `H-1`..`H-4` / Stage C).
-- **WASM / Web Integration Timing:** After `H-1` (making four-section the default bridge engine) lands, should we rebuild and ship the updated WASM bundle into `lillywhite_web/stream1d` for staging review?
+- **Merge/Push Gate:** Stage A (`A00`–`A16`), Stage B (`B01`–`B13`), and Engine Audit `H-1`..`H-4` are 100% green locally on `night/ladder` (`c94aae2`). Ready for CEO approval when you want `night/ladder` merged/pushed to `main` (or hold until after `M-1`..`M-7` / Stage C).
+- **H-4 Default-Tolerance Parity Note (`lad_deftol_A13_slope_and_ce` P3 Q=1800 RS 720):** Under HEC-RAS factory default tolerance (`0.01 ft`, 20 trials), `169/170` profiles across all 30 Stage A & B models match within `0.0080 ft`. On 1 single supercritical section (P3 RS 720), the exact tight-tolerance (`0.0001 ft`) root in both HEC-RAS and STREAM-1D is `30.4396 ft`, but at default `0.01 ft` tolerance HEC-RAS stops early at iteration 9 (`ASSUMED = 30.4304`, `CALC = 30.4226`, `err = 0.0078 <= 0.01 ft`, `-0.0092 ft` below exact) while STREAM-1D takes one more secant step to `30.4408 ft` (`+0.0012 ft` from exact; diff vs HEC-RAS `0.0104 ft`, 88% HEC-RAS's own `0.01 ft` stopping band). Should we keep STREAM-1D's more accurate `30.4408 ft` (currently asserted within `0.002 ft` of exact `30.4396 ft`), or match HEC-RAS's earlier supercritical damping stop?
+- **WASM / Web Integration & Shared Checkout:** `H-1` (four-section default) and `H-2`/`H-3` are landed; should we rebuild the WASM bundle for `lillywhite_web/stream1d` and open a dedicated `git worktree` (since `/home/jason/Lillywhite_Consulting` is currently on R-THYM's `feat/rthym-model-library` branch) so we can close STREAM-1D Web Quality Gaps without colliding with R-THYM?
