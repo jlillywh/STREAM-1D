@@ -14,6 +14,7 @@ use crate::solvers::steady::FrictionSlopeMethod;
 use crate::utils::G_METRIC;
 
 use super::high_flow::{bradley_weir_submergence_factor, effective_weir_submergence};
+use super::low_flow::yarnell_head_loss_eq_5_8;
 use super::opening::wspro_expansion_loss;
 use super::wspro::{
     compute_wspro_cd, effective_approach_length, flow_weighted_length,
@@ -1159,20 +1160,17 @@ impl FourSectionBridge<'_> {
             return None;
         }
         let three = self.props(Section::Three, tailwater)?;
-        let ratio = opening.pier_area / (opening.area + opening.pier_area);
-        let velocity_head = (q_open / three.area).powi(2) / (2.0 * G_METRIC);
-        let hyd_depth = if three.top_width > 1e-6 {
-            three.area / three.top_width
-        } else {
-            (tailwater - self.bed(Section::Three)).max(1e-6)
-        };
-        let omega = three.velocity_head(q_open) / hyd_depth;
-        let k = self.yarnell_k;
-        Some(
-            tailwater
-                + 2.0 * k * (k + 10.0 * omega - 0.6) * (ratio + 15.0 * ratio.powi(4))
-                    * velocity_head,
-        )
+        let hl = yarnell_head_loss_eq_5_8(
+            q_open,
+            opening.pier_area,
+            opening.area,
+            three.area,
+            three.top_width,
+            three.alpha,
+            (tailwater - self.bed(Section::Three)).max(1e-6),
+            self.yarnell_k,
+        );
+        Some(tailwater + hl)
     }
 
     fn momentum_profile(&self, tailwater: f64, q: f64) -> (f64, f64, f64) {
@@ -1223,22 +1221,17 @@ impl FourSectionBridge<'_> {
             return None;
         }
         let three = self.props(Section::Three, tailwater)?;
-        let ratio = opening.pier_area / (opening.area + opening.pier_area);
-        let velocity_head = (q / three.area).powi(2) / (2.0 * G_METRIC);
-        // HEC-RAS Ch. 5 Eq. 5-8: omega is the ratio of velocity head (alpha_2 * V_2^2 / 2g) to
-        // hydraulic depth (A_2 / T_2) at Section 2 (Section::Three).
-        let hyd_depth = if three.top_width > 1e-6 {
-            three.area / three.top_width
-        } else {
-            (tailwater - self.bed(Section::Three)).max(1e-6)
-        };
-        let omega = three.velocity_head(q) / hyd_depth;
-        let k = self.yarnell_k;
-        Some(
-            tailwater
-                + 2.0 * k * (k + 10.0 * omega - 0.6) * (ratio + 15.0 * ratio.powi(4))
-                    * velocity_head,
-        )
+        let hl = yarnell_head_loss_eq_5_8(
+            q,
+            opening.pier_area,
+            opening.area,
+            three.area,
+            three.top_width,
+            three.alpha,
+            (tailwater - self.bed(Section::Three)).max(1e-6),
+            self.yarnell_k,
+        );
+        Some(tailwater + hl)
     }
 
     /// Evaluates HEC-RAS `B_D_S_MX`: when an energy or momentum bridge pass goes critical at

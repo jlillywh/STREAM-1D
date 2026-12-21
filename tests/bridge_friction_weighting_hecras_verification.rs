@@ -63,6 +63,7 @@ fn steady_inputs(case: &BenchmarkCase, friction_weighting: Option<Vec<i32>>) -> 
     inputs.downstream_wsel = Some(case.downstream_wsel_m);
     inputs.bridge_stations = Some(vec![case.bridge_center_station_m]);
     inputs.bridge_low_chords = Some(vec![5.0]);
+    inputs.bridge_computation_methods = Some(vec![0]);
     inputs.bridge_high_chords = Some(vec![7.0]);
     inputs.bridge_weir_coeffs = Some(vec![1.44]);
     inputs.bridge_orifice_coeffs = Some(vec![0.5]);

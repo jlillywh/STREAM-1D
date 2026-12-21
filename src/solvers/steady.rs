@@ -301,9 +301,10 @@ pub struct SteadyInputs {
     /// Roadway ice lowering weir crest per bridge (user units).
     #[serde(default)]
     pub bridge_deck_ice_thicknesses: Option<Vec<f64>>,
-    /// Bridge computation per bridge: 0 = single interval between the faces (default),
-    /// 1 = HEC-RAS four-section method between the cross sections above and below the bridge.
-    /// With 1, deck and pier stations are cross-section stations.
+    /// Bridge computation per bridge: 1 = HEC-RAS four-section method between the cross sections
+    /// above and below the bridge (default when omitted), 0 = legacy single-interval opening
+    /// method (deprecated opt-in; emits a warning). With 1, deck and pier stations are
+    /// cross-section stations.
     #[serde(default)]
     pub bridge_computation_methods: Option<Vec<i32>>,
     /// Distance from the cross section above the bridge to the upstream deck face (method 1).
@@ -3171,9 +3172,10 @@ fn bridge_coupling_for(
     crate::solvers::bridge::reach_coupling::coupling_for(&bridge_reach_fields(inputs), b_idx)
 }
 
-/// Whether bridge `b_idx` uses the HEC-RAS four-section method.
+/// Whether bridge `b_idx` uses the HEC-RAS four-section method (default unless explicitly opted
+/// into the legacy single-interval opening method `0`).
 pub(crate) fn bridge_uses_four_sections(inputs: &SteadyInputs, b_idx: usize) -> bool {
-    inputs.bridge_computation_methods.as_ref().and_then(|v| v.get(b_idx)) == Some(&1)
+    inputs.bridge_computation_methods.as_ref().and_then(|v| v.get(b_idx)) != Some(&0)
 }
 
 /// Bridge `b_idx` between two metric cross sections, listed in the direction of flow.
@@ -3254,7 +3256,30 @@ fn four_section_bridge<'a>(
         })
         .collect()
     };
-    let mut piers = piers_at(pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default());
+    let mut raw_pier_stations = pick(&inputs.bridge_pier_stations, b_idx).unwrap_or_default();
+    if raw_pier_stations.is_empty() && width > 0.0 {
+        let n_piers = pick(&inputs.bridge_num_piers, b_idx).unwrap_or(0).max(0) as usize;
+        if n_piers > 0 {
+            let (span_l, span_r) = upstream
+                .xs
+                .is_overbank
+                .as_ref()
+                .filter(|f| f.len() == upstream.xs.x.len())
+                .and_then(|flags| {
+                    let first = flags.iter().position(|&f| !f)?;
+                    let last = flags.iter().rposition(|&f| !f)?;
+                    Some((upstream.xs.x[first] / scale, upstream.xs.x[last] / scale))
+                })
+                .unwrap_or((
+                    upstream.xs.x[0] / scale,
+                    upstream.xs.x[upstream.xs.x.len() - 1] / scale,
+                ));
+            raw_pier_stations = (1..=n_piers)
+                .map(|k| span_l + (span_r - span_l) * (k as f64) / ((n_piers + 1) as f64))
+                .collect();
+        }
+    }
+    let mut piers = piers_at(raw_pier_stations);
     let mut piers_down = pick(&inputs.bridge_pier_stations_downstream, b_idx)
         .filter(|s| s.len() == piers.len() && !s.is_empty())
         .map(piers_at);
@@ -4150,10 +4175,7 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
     };
 
     let bridge_count = inputs.bridge_stations.as_ref().map_or(0, |s| s.len());
-    let uses_four_sections = inputs
-        .bridge_computation_methods
-        .as_ref()
-        .is_some_and(|v| v.iter().take(bridge_count).any(|&m| m == 1));
+    let uses_four_sections = (0..bridge_count).any(|b| bridge_uses_four_sections(inputs, b));
     let mut sub_bridge_results = vec![None; bridge_count];
     let mut super_bridge_results = vec![None; bridge_count];
     let has_structure_at = |intv: usize| {
@@ -5502,9 +5524,13 @@ fn bridge_method_warnings(
             .and_then(|v| v.get(b_idx))
             .copied();
         if let Some(m) = comp {
-            if m != 0 && m != 1 {
+            if m == 0 {
                 out.push(format!(
-                    "Bridge at station {st:.2}: unknown computation method {m}; used opening method."
+                    "Bridge at station {st:.2}: legacy opening computation method (0) is deprecated and not verified by the HEC-RAS parity ladder; omit bridge_computation_methods or set 1 for the four-section method."
+                ));
+            } else if m != 1 {
+                out.push(format!(
+                    "Bridge at station {st:.2}: unknown computation method {m}; used four-section method."
                 ));
             }
         }
@@ -6945,6 +6971,7 @@ mod tests {
             bridge_pier_widths: Some(vec![0.5]),
             bridge_num_piers: Some(vec![2]),
             bridge_pier_shapes: Some(vec![0]),
+            bridge_low_flow_methods: Some(vec![1]),
             bridge_weir_coeffs: Some(vec![1.44]),
             bridge_orifice_coeffs: Some(vec![0.5]),
             ..Default::default()
@@ -6955,10 +6982,10 @@ mod tests {
         // Verification
         // WSEL at station 0 (index 2) should be 3.0 (downstream boundary)
         assert_eq!(result.wsel[2], 3.0);
-        // WSEL at station 100 (index 1) — bridge Yarnell low-flow backwater
+        // WSEL at station 100 (index 1) — default four-section Yarnell Eq. 5-8 backwater (3.002240)
         assert!(
-            (result.wsel[1] - 3.00247).abs() < 0.001,
-            "Bridge upstream WSEL should match HEC-RAS Yarnell, got {}",
+            (result.wsel[1] - 3.002240).abs() < 0.0005,
+            "Bridge upstream WSEL should match HEC-RAS Yarnell Eq. 5-8, got {}",
             result.wsel[1]
         );
     }

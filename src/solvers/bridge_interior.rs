@@ -2219,6 +2219,7 @@ mod tests {
         let mut xs: Vec<Option<CrossSection>> = vec![Some(up), Some(down)];
         let inputs = SteadyInputs {
             cross_sections: xs.iter().filter_map(|o| o.clone()).collect(),
+            bridge_computation_methods: Some(vec![0]),
             bridge_stations: Some(vec![100.0]),
             bridge_lengths: Some(vec![10.0]),
             bridge_ineffective_left_stations_upstream: Some(vec![vec![5.0]]),

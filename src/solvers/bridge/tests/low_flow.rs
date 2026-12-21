@@ -2,10 +2,43 @@ use super::*;
 
 #[test]
 fn test_yarnell_pier_head_loss_hec_ras() {
+    // Hand-worked HEC-RAS Ch. 5 Eq. 5-8:
+    // A_gross = 30, A_p = 2 * 0.5 * 3 = 3 => alpha = 3/30 = 0.10, V = 0.5 m/s,
+    // hv = 0.25 / (2 * 9.80665) = 0.012746453, omega = hv / 3.0 = 0.004248818, K = 1.25
+    // H = 2 * 1.25 * (1.25 + 10*omega - 0.6) * (0.10 + 15*0.10^4) * hv = 0.002240 ft/m
     let hl = yarnell_pier_head_loss(15.0, 3.0, 0.0, 0.5, 2, PierShape::Square, 30.0);
     assert!(
-        (hl - 0.00247).abs() < 1e-4,
-        "Yarnell head loss should match HEC-RAS formula, got {hl}"
+        (hl - 0.002240).abs() < 1e-5,
+        "Yarnell head loss should match HEC-RAS Eq. 5-8 (gross-area alpha), got {hl}"
+    );
+}
+
+#[test]
+fn test_yarnell_eq_5_8_trapezoid_hydraulic_depth_omega_by_hand() {
+    // Audit H-2 verification: trapezoidal section (b = 10 m, z = 2H:1V, depth = 3 m)
+    // A_2 = (10 + 22)/2 * 3 = 48 m^2, T_2 = 22 m => D_h = A_2/T_2 = 2.181818 m (< max depth 3 m).
+    // One 2 m wide pier => A_p = 6 m^2, A_open_net = 42 m^2 => alpha = 6/48 = 0.125.
+    // Q = 120 m^3/s, V_2 = 2.5 m/s, hv = 2.5^2 / (2*9.80665) = 0.3186613 m, alpha_2 = 1.0.
+    // omega_hyd = hv / (48/22) = 0.1460531 vs omega_max_depth = hv / 3.0 = 0.1062204.
+    let q = 120.0_f64;
+    let a2 = 48.0_f64;
+    let t2 = 22.0_f64;
+    let ap = 6.0_f64;
+    let k = 1.25_f64;
+    let hv = (q / a2).powi(2) / (2.0 * G_METRIC);
+    let omega_hand = hv / (a2 / t2);
+    let alpha_hand: f64 = ap / a2;
+    let expected =
+        2.0 * k * (k + 10.0 * omega_hand - 0.6) * (alpha_hand + 15.0 * alpha_hand.powi(4)) * hv;
+    let got = yarnell_head_loss_eq_5_8(q, ap, a2 - ap, a2, t2, 1.0, 3.0, k);
+    assert!(
+        (got - expected).abs() < 1e-12,
+        "got {got}, expected {expected}"
+    );
+    let wrong_max_depth = yarnell_head_loss_eq_5_8(q, ap, a2 - ap, a2, 0.0, 1.0, 3.0, k);
+    assert!(
+        got > wrong_max_depth + 0.01,
+        "hydraulic depth A/T must yield larger omega & loss than max depth: {got} vs {wrong_max_depth}"
     );
 }
 #[test]

@@ -92,6 +92,7 @@ fn base_bridge_steady_inputs(
     inputs.regime = 0;
     inputs.downstream_wsel = Some(2.5);
     inputs.bridge_stations = Some(vec![50.0]);
+    inputs.bridge_computation_methods = Some(vec![0]);
     inputs.bridge_lengths = Some(vec![4.0]);
     inputs.bridge_low_chords = Some(vec![5.0]);
     inputs.bridge_high_chords = Some(vec![6.5]);
@@ -250,6 +251,7 @@ fn interpolated_bu_gets_embankment_fill_without_manual_polylines() {
     open.regime = 0;
     open.downstream_wsel = Some(2.5);
     open.bridge_stations = Some(vec![50.0]);
+    open.bridge_computation_methods = Some(vec![0]);
     open.bridge_lengths = Some(vec![4.0]);
     open.bridge_low_chords = Some(vec![5.0]);
     open.bridge_high_chords = Some(vec![6.5]);

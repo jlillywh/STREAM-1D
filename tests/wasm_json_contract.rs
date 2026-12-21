@@ -258,7 +258,7 @@ fn steady_one_bridge_with_its_own_sections_and_one_without() {
     let mut json = serde_json::json!({
         "cross_sections": [section(300.0), section(200.0), section(100.0), section(0.0)],
         "flow_rate": 30.0, "regime": 0, "downstream_wsel": 3.0,
-        "bridge_stations": [50.0, 250.0], "bridge_low_chords": [5.0, 5.0], "bridge_high_chords": [7.0, 7.0],
+        "bridge_stations": [50.0, 250.0], "bridge_computation_methods": [0, 0], "bridge_low_chords": [5.0, 5.0], "bridge_high_chords": [7.0, 7.0],
         "bridge_pier_widths": [1.0, 1.0], "bridge_num_piers": [2, 2]
     });
     let plain = solve_steady(&serde_json::from_value::<SteadyInputs>(json.clone()).unwrap()).wsel;

@@ -5469,3 +5469,108 @@ fn ladder_b13_skewed_bridge() {
         }
     }
 }
+
+/// Audit H-1 regression: omitting `bridge_computation_methods` (`None`) must use the
+/// ladder-verified four-section bridge engine and match HEC-RAS 7.0.2 within 0.01 ft on B02,
+/// B04, and B06. Explicit opt-in to legacy opening method `0` must emit a deprecation warning.
+#[test]
+fn audit_h1_default_bridge_engine_matches_b02_b04_b06() {
+    // B02 center pier (Energy) with bridge_computation_methods = None
+    let b02_exp = [22.2838, 22.1762, 22.0743, 20.8632, 20.0165, 20.2304, 20.0400, 19.8462, 19.6601, 19.4687];
+    let mut b02 = stage_b_a05_bridge_inputs(3000.0, 140.0, 184.0, 3);
+    b02.bridge_computation_methods = None;
+    b02.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b02.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b02.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b02.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    let res_b02 = solve_steady(&b02);
+    for (i, (&got, &exp)) in res_b02.wsel.iter().zip(b02_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B02 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // B04 Yarnell (K = 0.90) with bridge_computation_methods = None
+    let b04_exp = [21.1861, 21.0450, 20.9108, 19.8298, 19.5798, 19.6858, 19.4952, 19.3015, 19.1152, 18.9237];
+    let mut b04 = stage_b_a05_bridge_inputs(2500.0, 140.0, 184.0, 1);
+    b04.bridge_computation_methods = None;
+    b04.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b04.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b04.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b04.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    b04.bridge_yarnell_coeffs = Some(vec![0.90]);
+    let res_b04 = solve_steady(&b04);
+    for (i, (&got, &exp)) in res_b04.wsel.iter().zip(b04_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B04 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // B06 stepped piers (Highest Energy) with bridge_computation_methods = None
+    let b06_exp = [19.8519, 19.6607, 19.4757, 19.1619, 18.9382, 18.8248, 18.6339, 18.4408, 18.2547, 18.0632];
+    let mut b06 = stage_b_a05_bridge_inputs(1800.0, 100.0, 234.0, 7);
+    b06.bridge_computation_methods = None;
+    b06.bridge_pier_drag_coeffs = Some(vec![2.0]);
+    b06.bridge_yarnell_coeffs = Some(vec![1.05]);
+    b06.bridge_pier_stations = Some(vec![vec![124.0, 162.0, 204.0]]);
+    b06.bridge_pier_stations_downstream = Some(vec![vec![124.0, 162.0, 204.0]]);
+    b06.bridge_pier_width_elevations = Some(vec![vec![
+        vec![8.0, 18.0, 18.5, 45.0],
+        vec![8.0, 14.0, 14.5, 20.0, 20.5, 45.0],
+        vec![8.0, 20.0, 45.0],
+    ]]);
+    b06.bridge_pier_width_values = Some(vec![vec![
+        vec![5.0, 5.0, 3.0, 3.0],
+        vec![7.0, 7.0, 5.0, 5.0, 3.0, 3.0],
+        vec![6.0, 3.5, 3.5],
+    ]]);
+    let res_b06 = solve_steady(&b06);
+    for (i, (&got, &exp)) in res_b06.wsel.iter().zip(b06_exp.iter()).enumerate() {
+        assert!((got - exp).abs() <= 0.01, "H-1 B06 default sec {i}: got {got:.4}, exp {exp:.4}");
+    }
+
+    // Explicit legacy opt-in (0) must warn that it is deprecated and unverified by the ladder
+    let mut legacy = b02.clone();
+    legacy.bridge_computation_methods = Some(vec![0]);
+    let res_legacy = solve_steady(&legacy);
+    assert!(
+        res_legacy.warnings.iter().any(|w| w.contains("legacy opening computation method (0)")),
+        "expected legacy method (0) deprecation warning, got {:?}",
+        res_legacy.warnings
+    );
+}
+
+/// Audit H-2 regression: four-section Yarnell and legacy opening Yarnell share one canonical
+/// HEC-RAS Eq. 5-8 implementation (hydraulic depth A/T and gross-area alpha) and agree to 1e-6 ft
+/// on a trapezoidal channel bridge.
+#[test]
+fn audit_h2_yarnell_engines_agree_on_b04_trapezoid() {
+    let make_xs = |station: f64, z0: f64| CrossSection {
+        station,
+        x: vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0],
+        y: vec![z0 + 60.0, z0 + 6.5, z0 + 5.0, z0, z0, z0 + 5.0, z0 + 7.0, z0 + 60.0],
+        n_stations: vec![0.0, 140.0, 184.0],
+        n_values: vec![0.080, 0.032, 0.060],
+        unit_system: UnitSystem::USCustomary,
+        is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+        ..Default::default()
+    };
+    let mut four_sec = SteadyInputs::default();
+    four_sec.cross_sections = vec![make_xs(1600.0, 10.912), make_xs(1520.0, 10.912)];
+    four_sec.flow_rate = 600.0;
+    four_sec.downstream_wsel = Some(15.6); // Class A subcritical inside trapezoid (below bank 15.912)
+    four_sec.bridge_stations = Some(vec![1560.0]);
+    four_sec.bridge_low_chords = Some(vec![40.936]);
+    four_sec.bridge_high_chords = Some(vec![43.936]);
+    four_sec.bridge_low_flow_methods = Some(vec![1]); // Yarnell
+    four_sec.bridge_pier_shapes = Some(vec![0]); // Square K = 1.25
+    four_sec.bridge_pier_widths = Some(vec![4.0]);
+    four_sec.bridge_num_piers = Some(vec![1]);
+    four_sec.bridge_computation_methods = None; // default four-section
+
+    let mut legacy = four_sec.clone();
+    legacy.bridge_computation_methods = Some(vec![0]);
+
+    let w_four = solve_steady(&four_sec).wsel[0];
+    let w_legacy = solve_steady(&legacy).wsel[0];
+    assert!(
+        (w_four - w_legacy).abs() < 1e-6,
+        "H-2 Yarnell engines must match to 1e-6 ft on trapezoid: four_sec={w_four:.8}, legacy={w_legacy:.8}"
+    );
+}
