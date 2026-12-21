@@ -272,6 +272,8 @@ pub fn build_api_metadata() -> WasmApiMetadata {
                 "bridge_wspro_top_elevations_right".to_string(),
                 "bridge_wspro_toe_elevations_left".to_string(),
                 "bridge_wspro_toe_elevations_right".to_string(),
+                "bridge_wspro_abutment_widths".to_string(),
+                "bridge_wspro_wingwall_angles".to_string(),
                 "bridge_weir_shapes".to_string(),
                 "bridge_pressure_flow_coeffs_inlet".to_string(),
                 "bridge_max_weir_submergence".to_string(),

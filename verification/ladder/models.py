@@ -128,6 +128,23 @@ class AbutmentSpec:
 
 
 @dataclass(frozen=True)
+class WsproSpec:
+    abutment_type: int = 1
+    slope: float | None = None
+    abut_width: float | None = 40.0
+    top_left: float | None = None
+    top_right: float | None = None
+    toe_left: float | None = None
+    toe_right: float | None = None
+    centroid: float | None = None
+    piers_continuous: bool = True
+    use_geom_mean_sf: bool = True
+    use_tables: bool = True
+    wing_len: float | None = None
+    wing_angle: float | None = None
+
+
+@dataclass(frozen=True)
 class BridgeSpec:
     rm: str
     distance: float
@@ -159,6 +176,7 @@ class BridgeSpec:
     add_friction: bool = True
     add_weight: bool = True
     pressure_use_energy: bool = True
+    wspro: WsproSpec | None = None
 
 
 def write_prj(
@@ -250,7 +268,23 @@ def _format_bridge_lines(b: BridgeSpec) -> list[str]:
     lines.append(
         f"BR Coef={ef} , {mf} , {yf} ,{yk}, {wf} ,{wc},{cs},{b.cd_orifice:g},{hf},{cp},{b.low_select},"
     )
-    lines.append("WSPro=,,,, 1 ,,,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 ")
+    if b.wspro is None:
+        lines.append("WSPro=,,,, 1 ,,,, 0 ,,,, 0 ,,,,-1 ,-1 ,-1 , 0 , 0 , 0 , 0 , 0 ")
+    else:
+        w = b.wspro
+        fmt = lambda v: "" if v is None else f"{v:g}"
+        pc = -1 if w.piers_continuous else 0
+        gs = -1 if w.use_geom_mean_sf else 0
+        ut = -1 if w.use_tables else 0
+        # Field 8=wingwall/rounding type (1=wingwall for Type 4), 10=wingwall angle
+        ent = 1 if (w.abutment_type == 4 and w.wing_angle is not None) else 0
+        wlen = fmt(w.wing_len) if ent == 1 else ""
+        ang = fmt(w.wing_angle) if ent == 1 else ""
+        lines.append(
+            f"WSPro={fmt(w.top_left)},{fmt(w.top_right)},{fmt(w.toe_left)},{fmt(w.toe_right)},"
+            f" {w.abutment_type} ,{fmt(w.slope)},{fmt(w.abut_width)},{fmt(w.centroid)},"
+            f" {ent} ,{wlen},{ang},, 0 ,,,,{pc} ,{gs} ,{ut} , 0 , 0 , 0 , 0 , 0 "
+        )
     lines.append("")
     return lines
 
@@ -4776,6 +4810,8 @@ def _build_b_a05_bridge_case(
     reach_scale: float = 1.0,
     n_ch: float = 0.032,
     bridge_span_len: float = 80.0,
+    deck_skew: float = 0.0,
+    wspro: WsproSpec | None = None,
     custom_deck: tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...]] | None = None,
     work_root: Path = WORK_ROOT,
 ) -> Path:
@@ -4869,6 +4905,7 @@ def _build_b_a05_bridge_case(
         deck_x=deck_x,
         deck_high=deck_high,
         deck_low=deck_low,
+        skew=deck_skew,
         piers=piers,
         abutments=abutments,
         use_energy=use_energy,
@@ -4883,6 +4920,7 @@ def _build_b_a05_bridge_case(
         add_friction=add_friction,
         add_weight=add_weight,
         pressure_use_energy=pressure_use_energy,
+        wspro=wspro,
     )
 
     profile_names = [f"P{i + 1}" for i in range(len(flows))]
@@ -5662,6 +5700,122 @@ def build_b11(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def build_b12(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step B12: WSPRO contracted-opening low flow across abutment types 1-4, with and without piers."""
+    z_br = 10.936
+    z_top = round(z_br + 33.0, 4)
+    z_toe = round(z_br + 5.0, 4)
+    piers2 = (
+        PierSpec(up_sta=152.0, dn_sta=152.0, widths=(3.0, 3.0), elevs=(0.0, 45.0)),
+        PierSpec(up_sta=172.0, dn_sta=172.0, widths=(3.0, 3.0), elevs=(0.0, 45.0)),
+    )
+    pier1 = (PierSpec(up_sta=162.0, dn_sta=162.0, widths=(4.0, 4.0), elevs=(0.0, 45.0)),)
+    abut3 = (
+        AbutmentSpec(stations=(100.0, 130.0), elevs=(round(z_br + 20.0, 4), z_toe)),
+        AbutmentSpec(stations=(204.0, 234.0), elevs=(z_toe, round(z_br + 20.0, 4))),
+    )
+    flows = [300.0, 650.0, 1100.0, 1600.0, 2100.0]
+    return [
+        _build_b_a05_bridge_case(
+            "lad_B12_wspro_type1_nopier",
+            "B12 WSPRO Type 1 Vertical Abutments - No Piers",
+            "B12_T1",
+            stem="B12",
+            open_left=140.0,
+            open_right=184.0,
+            flows=flows,
+            use_energy=True,
+            use_wspro=True,
+            low_select=3,
+            wspro=WsproSpec(
+                abutment_type=1,
+                top_left=z_top,
+                top_right=z_top,
+                toe_left=z_toe,
+                toe_right=z_toe,
+                centroid=162.0,
+                piers_continuous=True,
+            ),
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B12_wspro_type2_piers",
+            "B12 WSPRO Type 2 Sloping Embankment Vertical Abutments - Two Piers",
+            "B12_T2P",
+            stem="B12",
+            open_left=140.0,
+            open_right=184.0,
+            piers=piers2,
+            flows=flows,
+            use_energy=True,
+            use_wspro=True,
+            low_select=3,
+            wspro=WsproSpec(
+                abutment_type=2,
+                slope=2.0,
+                top_left=z_top,
+                top_right=z_top,
+                toe_left=z_toe,
+                toe_right=z_toe,
+                centroid=162.0,
+                piers_continuous=True,
+            ),
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B12_wspro_type3_sloping",
+            "B12 WSPRO Type 3 Spill-Through Abutments - Pile Bent Pier",
+            "B12_T3S",
+            stem="B12",
+            open_left=100.0,
+            open_right=234.0,
+            piers=pier1,
+            abutments=abut3,
+            flows=[900.0, 1250.0, 1600.0, 1950.0, 2300.0],
+            use_energy=True,
+            use_wspro=True,
+            low_select=3,
+            wspro=WsproSpec(
+                abutment_type=3,
+                slope=2.0,
+                top_left=round(z_br + 20.0, 4),
+                top_right=round(z_br + 20.0, 4),
+                toe_left=z_toe,
+                toe_right=z_toe,
+                centroid=167.0,
+                piers_continuous=False,
+            ),
+            work_root=work_root,
+        ),
+        _build_b_a05_bridge_case(
+            "lad_B12_wspro_type4_wingwall",
+            "B12 WSPRO Type 4 Wingwalls 45 deg - Two Continuous Piers",
+            "B12_T4W",
+            stem="B12",
+            open_left=140.0,
+            open_right=184.0,
+            piers=piers2,
+            flows=flows,
+            use_energy=True,
+            use_wspro=True,
+            low_select=3,
+            wspro=WsproSpec(
+                abutment_type=4,
+                slope=2.0,
+                wing_len=15.0,
+                wing_angle=45.0,
+                top_left=z_top,
+                top_right=z_top,
+                toe_left=z_toe,
+                toe_right=z_toe,
+                centroid=162.0,
+                piers_continuous=True,
+            ),
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5690,6 +5844,7 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B09": build_b09,
     "B10": build_b10,
     "B11": build_b11,
+    "B12": build_b12,
 }
 
 

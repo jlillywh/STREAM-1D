@@ -271,6 +271,10 @@ export interface BridgeArrays {
   /** WSPRO left/right abutment toe elevations per bridge (user units). */
   bridge_wspro_toe_elevations_left?: number[];
   bridge_wspro_toe_elevations_right?: number[];
+  /** WSPRO abutment width L (flow direction) per bridge (user units). */
+  bridge_wspro_abutment_widths?: (number | null)[];
+  /** WSPRO Type 4 wingwall angle per bridge (degrees, 30-60). */
+  bridge_wspro_wingwall_angles?: (number | null)[];
   /** Bridge roadway weir shape per bridge: 0 = broad-crested (default), 1 = ogee. */
   bridge_weir_shapes?: number[];
   /** Sluice-gate pressure coefficient when only upstream is submerged. 0 = auto (HEC-RAS Y3/Z). */

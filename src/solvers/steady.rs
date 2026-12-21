@@ -355,6 +355,12 @@ pub struct SteadyInputs {
     pub bridge_wspro_toe_elevations_left: Option<Vec<Option<f64>>>,
     #[serde(default)]
     pub bridge_wspro_toe_elevations_right: Option<Vec<Option<f64>>>,
+    /// WSPRO abutment width along flow per bridge (user units; default deck width).
+    #[serde(default)]
+    pub bridge_wspro_abutment_widths: Option<Vec<Option<f64>>>,
+    /// WSPRO Type 4 wingwall angle in degrees per bridge.
+    #[serde(default)]
+    pub bridge_wspro_wingwall_angles: Option<Vec<Option<f64>>>,
     /// Bridge roadway weir shape per bridge: 0 = broad-crested (default), 1 = ogee.
     #[serde(default)]
     pub bridge_weir_shapes: Option<Vec<i32>>,
@@ -3312,6 +3318,13 @@ fn four_section_bridge<'a>(
             .flatten()
             .filter(|z| z.is_finite())
             .map(|z| z * scale),
+        abut_width: pick(&inputs.bridge_wspro_abutment_widths, b_idx)
+            .flatten()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w * scale),
+        wingwall_angle: pick(&inputs.bridge_wspro_wingwall_angles, b_idx)
+            .flatten()
+            .filter(|a| a.is_finite() && *a > 0.0),
         approach_centroid: pick(&inputs.bridge_wspro_approach_centroids, b_idx)
             .flatten()
             .filter(|x| x.is_finite())

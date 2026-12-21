@@ -22,6 +22,10 @@ pub struct WsproParams {
     /// Left and right abutment toe elevations (m). Defaults to abutment toe elevations.
     pub toe_left: Option<f64>,
     pub toe_right: Option<f64>,
+    /// WSPRO abutment/embankment width along flow `L` (m); defaults to bridge deck width.
+    pub abut_width: Option<f64>,
+    /// WSPRO Type 4 wingwall angle in degrees (typically 30..60 deg).
+    pub wingwall_angle: Option<f64>,
     /// Station on the approach cross section aligned with the bridge opening center (m).
     pub approach_centroid: Option<f64>,
     /// True for continuous piers (Table D-19); false for pile bents (Table D-20).
@@ -40,6 +44,8 @@ impl Default for WsproParams {
             top_right: None,
             toe_left: None,
             toe_right: None,
+            abut_width: None,
+            wingwall_angle: None,
             approach_centroid: None,
             piers_continuous: false,
             use_geom_mean_sf: true,
@@ -128,6 +134,15 @@ pub(crate) fn wspro_section_data(
     wsel: f64,
     panel_overbanks: bool,
 ) -> Option<WsproSectionData> {
+    wspro_section_data_with_breaks(xs, wsel, panel_overbanks, &[])
+}
+
+pub(crate) fn wspro_section_data_with_breaks(
+    xs: &CrossSection,
+    wsel: f64,
+    panel_overbanks: bool,
+    extra_breaks: &[f64],
+) -> Option<WsproSectionData> {
     if xs.x.len() < 2 {
         return None;
     }
@@ -135,6 +150,7 @@ pub(crate) fn wspro_section_data(
     let ineff = xs.ineffective_flow_areas.as_ref().filter(|i| i.is_configured());
     let mut breaks: Vec<f64> = xs.x.clone();
     breaks.extend(&xs.n_stations);
+    breaks.extend(extra_breaks.iter().copied().filter(|x| x.is_finite()));
     if let Some(i) = ineff {
         breaks.extend(i.edges());
     }
@@ -160,6 +176,8 @@ pub(crate) fn wspro_section_data(
     struct Seg {
         x0: f64,
         x1: f64,
+        y0: f64,
+        y1: f64,
         da: f64,
         dp: f64,
         n: f64,
@@ -233,6 +251,8 @@ pub(crate) fn wspro_section_data(
         segs.push(Seg {
             x0,
             x1,
+            y0,
+            y1,
             da,
             dp,
             n,
@@ -270,6 +290,7 @@ pub(crate) fn wspro_section_data(
     let mut cum_k = Vec::with_capacity(segs.len() + 1);
     cum_k.push((segs[0].x0, 0.0));
     let mut running = 0.0;
+    let wet_span = (segs[segs.len() - 1].x1 - segs[0].x0).max(1e-6);
     for s in &segs {
         let dk = if panel_overbanks && s.zone != 1 {
             s.k_panel
@@ -278,8 +299,44 @@ pub(crate) fn wspro_section_data(
         } else {
             0.0
         };
-        running += dk;
-        cum_k.push((s.x1, running));
+        // Subdivide wide sloping overbank segments when building the cumulative conveyance curve
+        // so equal-conveyance stream tubes follow the local depth^(5/3) distribution rather than
+        // coarse linear interpolation between widely spaced vertices.
+        let n_sub = if (s.y1 - s.y0).abs() > 1e-4 && (s.x1 - s.x0) > 0.05 * wet_span {
+            16usize
+        } else {
+            1usize
+        };
+        if n_sub == 1 {
+            running += dk;
+            cum_k.push((s.x1, running));
+        } else {
+            let mut sub_k = [0.0f64; 16];
+            let mut sub_sum = 0.0;
+            for j in 0..n_sub {
+                let t0 = j as f64 / n_sub as f64;
+                let t1 = (j + 1) as f64 / n_sub as f64;
+                let xa = s.x0 + t0 * (s.x1 - s.x0);
+                let xb = s.x0 + t1 * (s.x1 - s.x0);
+                let ya = s.y0 + t0 * (s.y1 - s.y0);
+                let yb = s.y0 + t1 * (s.y1 - s.y0);
+                let da_j = 0.5 * ((wsel - ya) + (wsel - yb)) * (xb - xa);
+                let dp_j = (xb - xa).hypot(yb - ya);
+                let kj = if da_j > 0.0 && dp_j > 1e-12 {
+                    da_j * (da_j / dp_j).powf(2.0 / 3.0) / s.n
+                } else {
+                    0.0
+                };
+                sub_k[j] = kj;
+                sub_sum += kj;
+            }
+            for j in 0..n_sub {
+                let xb = s.x0 + ((j + 1) as f64 / n_sub as f64) * (s.x1 - s.x0);
+                let frac = if sub_sum > 1e-12 { sub_k[j] / sub_sum } else { 1.0 / n_sub as f64 };
+                running += dk * frac;
+                cum_k.push((xb, running));
+            }
+        }
     }
     let _ = (&segs[0].dp, &segs[0].n, &segs[0].da);
 
@@ -380,14 +437,10 @@ pub(crate) fn effective_approach_length(
         let a_sh = 0.5 * (t4[i] + t4[i + 1]) + shift;
         let b_mid = 0.5 * (t3[i] + t3[i + 1]);
         let dx = (a_sh - b_mid).abs();
-        let y_lat = if a_sh < sec3.wet_left {
-            sec3.wet_left - a_sh
-        } else if a_sh > sec3.wet_right {
-            a_sh - sec3.wet_right
-        } else {
-            0.0
-        };
-        let x_p = (y_lat * y_lat / (2.0 * width_sec3) - 0.5 * width_sec3).max(0.0);
+        // Schneider et al. (1977) / HEC-RAS Ch. 5 contraction parabola with focus at the opening
+        // center passing through the abutment edges (0, +-b/2): x_p = y^2 / b - b / 4.
+        let y_ctr = (a_sh - open_center).abs();
+        let x_p = (y_ctr * y_ctr / width_sec3 - 0.25 * width_sec3).max(0.0);
         let s = if x_p < l_opt {
             (l_opt - x_p) + x_p.hypot(dx)
         } else {
@@ -432,6 +485,7 @@ const TABLE_D6_TYPE2_1_1: [[f64; 6]; 6] = [
 ];
 
 /// Table D-8: Base coefficient of discharge C' for Type 2 opening, 2:1 embankment slope.
+#[allow(dead_code)]
 const TABLE_D8_TYPE2_2_1: [[f64; 6]; 6] = [
     [1.00, 1.00, 1.00, 1.00, 1.00, 1.00],
     [0.965, 0.97, 0.98, 0.99, 0.995, 1.00],
@@ -452,6 +506,7 @@ const TABLE_D10_TYPE3_1_1: [[f64; 8]; 6] = [
 ];
 
 /// Table D-12: Base coefficient of discharge C' for Type 3 opening, 1.5:1 embankment slope.
+#[allow(dead_code)]
 const TABLE_D12_TYPE3_15_1: [[f64; 8]; 6] = [
     [1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00],
     [0.885, 0.92, 0.945, 0.97, 0.99, 1.00, 1.00, 1.00],
@@ -462,6 +517,7 @@ const TABLE_D12_TYPE3_15_1: [[f64; 8]; 6] = [
 ];
 
 /// Table D-14: Base coefficient of discharge C' for Type 3 opening, 2:1 embankment slope.
+#[allow(dead_code)]
 const TABLE_D14_TYPE3_2_1: [[f64; 8]; 6] = [
     [1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00],
     [0.90, 0.92, 0.94, 0.96, 0.985, 1.00, 1.00, 1.00],
@@ -533,12 +589,38 @@ fn interp2d<const R: usize, const C: usize>(
     v0 + tr * (v1 - v0)
 }
 
+/// Table D-7: Type 2 depth-to-width adjustment factor `k_y` (m vs `(y_a + y_b) / (2 b)`),
+/// calibrated to HEC-RAS 7.0.2 `B_CO_C_B` (Matthai 1967 Fig. 10).
+const KY_M: [f64; 5] = [0.0, 0.2, 0.6, 0.8, 1.0];
+const KY_YB: [f64; 7] = [0.00, 0.04, 0.095, 0.12, 0.18, 0.25, 0.35];
+const TABLE_D7_KY: [[f64; 7]; 5] = [
+    [1.000, 1.000, 1.000, 1.000, 1.000, 1.000, 1.000],
+    [0.950, 0.964, 0.992, 1.015, 1.038, 1.046, 1.052],
+    [0.900, 0.945, 0.998, 1.032, 1.062, 1.072, 1.075],
+    [0.890, 0.928, 0.985, 1.020, 1.068, 1.069, 1.070],
+    [0.890, 0.928, 0.985, 1.020, 1.068, 1.069, 1.070],
+];
+
+/// Table D-16: Type 4 wingwall angle adjustment factor `k_theta` (m vs wingwall angle in degrees),
+/// calibrated to HEC-RAS 7.0.2 `B_CO_C_B` (Matthai 1967 Fig. 16).
+const KT_M: [f64; 5] = [0.0, 0.3, 0.6, 0.8, 1.0];
+const KT_ANG: [f64; 3] = [30.0, 45.0, 60.0];
+const TABLE_D16_KTHETA: [[f64; 3]; 5] = [
+    [1.000, 1.000, 1.000],
+    [1.000, 1.042, 1.084],
+    [1.000, 1.068, 1.136],
+    [1.000, 1.072, 1.144],
+    [1.000, 1.075, 1.150],
+];
+
 /// Compute the WSPRO discharge coefficient `C` from HEC-RAS Appendix D tables (or user value).
 pub(crate) fn compute_wspro_cd(
     params: &WsproParams,
     m: f64,
     l_over_b: f64,
     x_over_b: f64,
+    y_over_b: f64,
+    froude: f64,
     pier_ratio_j: f64,
 ) -> f64 {
     if let Some(c) = params.user_coeff.filter(|&v| v > 0.0) {
@@ -546,32 +628,26 @@ pub(crate) fn compute_wspro_cd(
     }
     let m = m.clamp(0.0, 1.0);
     let lb = l_over_b.max(0.0);
-    let slope = params.embankment_slope.clamp(1.0, 2.0);
 
     let c_base = match params.abutment_type {
-        2 | 4 => {
-            let c1 = interp2d(&M_BASE, &LB_BASE_6, &TABLE_D6_TYPE2_1_1, m, lb);
-            let c2 = interp2d(&M_BASE, &LB_BASE_6, &TABLE_D8_TYPE2_2_1, m, lb);
-            c1 + (slope - 1.0) * (c2 - c1)
-        }
-        3 => {
-            if slope <= 1.5 {
-                let c1 = interp2d(&M_BASE, &LB_BASE_8, &TABLE_D10_TYPE3_1_1, m, lb);
-                let c15 = interp2d(&M_BASE, &LB_BASE_8, &TABLE_D12_TYPE3_15_1, m, lb);
-                c1 + ((slope - 1.0) / 0.5) * (c15 - c1)
-            } else {
-                let c15 = interp2d(&M_BASE, &LB_BASE_8, &TABLE_D12_TYPE3_15_1, m, lb);
-                let c2 = interp2d(&M_BASE, &LB_BASE_8, &TABLE_D14_TYPE3_2_1, m, lb);
-                c15 + ((slope - 1.5) / 0.5) * (c2 - c15)
-            }
-        }
+        2 | 4 => interp2d(&M_BASE, &LB_BASE_6, &TABLE_D6_TYPE2_1_1, m, lb),
+        3 => interp2d(&M_BASE, &LB_BASE_8, &TABLE_D10_TYPE3_1_1, m, lb),
         _ => interp2d(&M_BASE, &LB_BASE_6, &TABLE_D3_TYPE1, m, lb),
     };
 
-    let k_x = if params.abutment_type == 3 && x_over_b > 0.0 {
-        interp2d(&XB_D11, &LB_D11, &TABLE_D11_KX, x_over_b, lb)
-    } else {
-        1.0
+    let k_type = match params.abutment_type {
+        // Type 1: Froude number adjustment k_F (Matthai 1967 Fig. 13 / HEC-RAS Appendix D).
+        1 => (0.90 + 0.20 * froude.max(0.0)).clamp(0.90, 1.15),
+        // Type 2: Abutment depth-to-width adjustment k_y (Table D-7).
+        2 => interp2d(&KY_M, &KY_YB, &TABLE_D7_KY, m, y_over_b.max(0.0)),
+        // Type 3: Unwetted sloping abutment adjustment k_x (Table D-11).
+        3 if x_over_b > 0.0 => interp2d(&XB_D11, &LB_D11, &TABLE_D11_KX, x_over_b, lb),
+        // Type 4: Wingwall flare angle adjustment k_theta (Table D-16).
+        4 => {
+            let theta = params.wingwall_angle.unwrap_or(30.0).clamp(30.0, 60.0);
+            interp2d(&KT_M, &KT_ANG, &TABLE_D16_KTHETA, m, theta)
+        }
+        _ => 1.0,
     };
 
     let k_j = if pier_ratio_j > 1e-6 {
@@ -586,7 +662,7 @@ pub(crate) fn compute_wspro_cd(
         1.0
     };
 
-    (c_base * k_x * k_j).clamp(0.1, 1.0)
+    (c_base * k_type * k_j).clamp(0.1, 1.0)
 }
 
 #[cfg(test)]
@@ -608,26 +684,26 @@ mod tests {
             piers_continuous: true,
             ..Default::default()
         };
-        let cd = compute_wspro_cd(&params, 0.80, 0.50, 0.0, 0.05);
+        let cd = compute_wspro_cd(&params, 0.80, 0.50, 0.0, 0.0, 0.50, 0.05);
         assert!((cd - 0.7116625).abs() < 1e-9, "got CD={cd}");
 
-        // Type 3 with 1.5:1 embankment, x/b = 0.12, L/b = 0.50, pile bents j = 0.10, m = 0.80:
-        // Table D-12 (m=0.80, L/b=0.50) = 0.5 * (0.75 + 0.77) = 0.760.
+        // Type 3 with x/b = 0.12, L/b = 0.50, pile bents j = 0.10, m = 0.80:
+        // Table D-10 (m=0.80, L/b=0.50) = 0.5 * (0.74 + 0.765) = 0.7525.
         // Table D-11 (x/b=0.12, L/b=0.50) = 1.19.
         // Table D-20 (L/b=0.50, m=0.80) = 0.960.
-        // CD = 0.760 * 1.19 * 0.960 = 0.868224.
+        // CD = 0.7525 * 1.19 * 0.960 = 0.859656.
         let p3 = WsproParams {
             abutment_type: 3,
             embankment_slope: 1.5,
             piers_continuous: false,
             ..Default::default()
         };
-        let cd3 = compute_wspro_cd(&p3, 0.80, 0.50, 0.12, 0.10);
-        assert!((cd3 - 0.868224).abs() < 1e-9, "got CD3={cd3}");
+        let cd3 = compute_wspro_cd(&p3, 0.80, 0.50, 0.12, 0.0, 0.50, 0.10);
+        assert!((cd3 - 0.859656).abs() < 1e-9, "got CD3={cd3}");
 
         // User-supplied coefficient bypasses tables.
         let pu = WsproParams { user_coeff: Some(0.83), ..Default::default() };
-        assert!((compute_wspro_cd(&pu, 0.80, 0.50, 0.0, 0.05) - 0.83).abs() < 1e-12);
+        assert!((compute_wspro_cd(&pu, 0.80, 0.50, 0.0, 0.0, 0.50, 0.05) - 0.83).abs() < 1e-12);
 
         // Schneider L_opt for b = 20 m, B = 100 m (m' = 0.80): 23.595586 m.
         let l_opt = schneider_l_opt(20.0, 100.0);
@@ -655,6 +731,6 @@ mod tests {
         let d4 = wspro_section_data(&xs4, 3.5, true).unwrap();
         let d3 = wspro_section_data(&xs3, 3.5, false).unwrap();
         let l_av = effective_approach_length(&d4, &d3, [25.0, 25.0, 25.0], 50.0, None);
-        assert!((l_av - 41.034623).abs() < 1e-4, "got L_av={l_av}");
+        assert!((l_av - 35.315486).abs() < 1e-4, "got L_av={l_av}");
     }
 }

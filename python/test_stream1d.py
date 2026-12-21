@@ -588,9 +588,9 @@ def test_four_section_wspro_and_warnings():
     )
     r_wspro = st.solve_steady(st.SteadyInputs(**base))
     assert r_wspro["bridge_flow_types"] == ["low_a"]
-    assert r_wspro["wsel"][0] == pytest.approx(3.65392, abs=5e-4)
-    assert r_wspro["wsel"][1] == pytest.approx(3.40761, abs=5e-4)
-    assert r_wspro["wsel"][2] == pytest.approx(2.96463, abs=5e-4)
+    assert r_wspro["wsel"][0] == pytest.approx(3.69005, abs=5e-4)
+    assert r_wspro["wsel"][1] == pytest.approx(3.45146, abs=5e-4)
+    assert r_wspro["wsel"][2] == pytest.approx(2.97279, abs=5e-4)
 
     # Highest energy with WSPRO ticked (11) matches WSPRO here.
     r_hi = st.solve_steady(st.SteadyInputs(**{**base, "bridge_low_flow_methods": [11]}))

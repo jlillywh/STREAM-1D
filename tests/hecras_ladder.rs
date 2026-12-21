@@ -5166,3 +5166,147 @@ fn ladder_b11_high_flow_energy() {
         }
     }
 }
+
+
+/// Step B12: WSPRO contracted-opening low flow across abutment types 1-4 (vertical, sloping
+/// embankment with vertical abutments, spill-through sloping abutments with pile bent pier,
+/// and 45-deg wingwalls with continuous piers). Every section of all 20 profiles (200 sections)
+/// matches HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_b12_wspro() {
+    let cases: &[(&str, &[(f64, [f64; 10])])] = &[
+        (
+            "lad_B12_wspro_type1_nopier",
+            &[
+                (300.0, [15.5126, 15.2728, 15.0330, 14.9131, 14.8541, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.3906, 17.1539, 16.9177, 16.7813, 16.7062, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.6568, 18.4492, 18.2490, 17.9710, 17.8249, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.6589, 19.4850, 19.3206, 18.8421, 18.5692, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.5574, 20.4068, 20.2654, 19.5922, 19.1686, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+        (
+            "lad_B12_wspro_type2_piers",
+            &[
+                (300.0, [15.5538, 15.3242, 15.0970, 14.9844, 14.8578, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.4568, 17.2358, 17.0188, 16.8897, 16.7306, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.8271, 18.6570, 18.4989, 18.2395, 17.9380, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.9904, 19.8609, 19.7421, 19.3254, 18.8233, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [21.0595, 20.9542, 20.8575, 20.3002, 19.6002, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+        (
+            "lad_B12_wspro_type3_sloping",
+            &[
+                (900.0, [18.1511, 17.9226, 17.6965, 17.5643, 17.5273, 17.3124, 17.1206, 16.9283, 16.7422, 16.5502]),
+                (1250.0, [18.9119, 18.7013, 18.4969, 18.3093, 18.2579, 18.0065, 17.8151, 17.6225, 17.4364, 17.2446]),
+                (1600.0, [19.5438, 19.3494, 19.1625, 18.9221, 18.8458, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (1950.0, [20.1180, 19.9363, 19.7624, 19.4777, 19.3752, 19.0223, 18.8315, 18.6383, 18.4522, 18.2607]),
+                (2300.0, [20.6437, 20.4707, 20.3057, 19.9807, 19.8580, 19.4537, 19.2629, 19.0694, 18.8831, 18.6915]),
+            ],
+        ),
+        (
+            "lad_B12_wspro_type4_wingwall",
+            &[
+                (300.0, [15.5536, 15.3240, 15.0968, 14.9841, 14.8581, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.4539, 17.2322, 17.0145, 16.8850, 16.7328, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.7883, 18.6106, 18.4442, 18.1808, 17.9330, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.8976, 19.7574, 19.6280, 19.1959, 18.7936, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.9143, 20.7981, 20.6910, 20.1049, 19.5376, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+    ];
+
+    let z_br = 10.936_f64;
+    let z_top = ((z_br + 33.0) * 10000.0).round() / 10000.0;
+    let z_toe = ((z_br + 5.0) * 10000.0).round() / 10000.0;
+    let z_top3 = ((z_br + 20.0) * 10000.0).round() / 10000.0;
+
+    for &(name, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let inputs = match name {
+                "lad_B12_wspro_type1_nopier" => {
+                    let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 4);
+                    inp.bridge_wspro_abutment_types = Some(vec![1]);
+                    inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+                    inp.bridge_wspro_approach_centroids = Some(vec![Some(162.0)]);
+                    inp.bridge_wspro_piers_continuous = Some(vec![true]);
+                    inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+                    inp
+                }
+                "lad_B12_wspro_type2_piers" => {
+                    let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 4);
+                    inp.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![3.0, 3.0], vec![3.0, 3.0]]]);
+                    inp.bridge_wspro_abutment_types = Some(vec![2]);
+                    inp.bridge_wspro_embankment_slopes = Some(vec![2.0]);
+                    inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+                    inp.bridge_wspro_approach_centroids = Some(vec![Some(162.0)]);
+                    inp.bridge_wspro_piers_continuous = Some(vec![true]);
+                    inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+                    inp
+                }
+                "lad_B12_wspro_type3_sloping" => {
+                    let mut inp = stage_b_a05_bridge_inputs(q, 100.0, 234.0, 4);
+                    inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+                    inp.bridge_abutment_left_top_profile_stations = Some(vec![vec![100.0, 130.0]]);
+                    inp.bridge_abutment_left_top_profile_elevations = Some(vec![vec![z_top3, z_toe]]);
+                    inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![204.0, 234.0]]);
+                    inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![z_toe, z_top3]]);
+                    inp.bridge_wspro_abutment_types = Some(vec![3]);
+                    inp.bridge_wspro_embankment_slopes = Some(vec![2.0]);
+                    inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top3)]);
+                    inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top3)]);
+                    inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+                    inp.bridge_wspro_approach_centroids = Some(vec![Some(167.0)]);
+                    inp.bridge_wspro_piers_continuous = Some(vec![false]);
+                    inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+                    inp
+                }
+                _ => {
+                    let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 4);
+                    inp.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+                    inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+                    inp.bridge_pier_width_values = Some(vec![vec![vec![3.0, 3.0], vec![3.0, 3.0]]]);
+                    inp.bridge_wspro_abutment_types = Some(vec![4]);
+                    inp.bridge_wspro_embankment_slopes = Some(vec![2.0]);
+                    inp.bridge_wspro_wingwall_angles = Some(vec![Some(45.0)]);
+                    inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top)]);
+                    inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+                    inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+                    inp.bridge_wspro_approach_centroids = Some(vec![Some(162.0)]);
+                    inp.bridge_wspro_piers_continuous = Some(vec![true]);
+                    inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+                    inp
+                }
+            };
+            let res = solve_steady(&inputs);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}

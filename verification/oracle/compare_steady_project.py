@@ -113,6 +113,7 @@ def read_bridge(g, i):
             b["coef"] = [number(v) for v in line.split("=")[1].split(",")] + [None] * 12
         elif line.startswith("WSPro="):
             f = [number(v) for v in line.split("=")[1].split(",")] + [None] * 24
+            ent_type = int(f[8]) if f[8] is not None else 0
             b["wspro"] = {
                 "top_left": f[0],
                 "top_right": f[1],
@@ -120,7 +121,9 @@ def read_bridge(g, i):
                 "toe_right": f[3],
                 "abutment_type": int(f[4]) if f[4] is not None else 1,
                 "slope": f[5] if f[5] is not None else 1.0,
+                "abut_width": f[6],
                 "centroid": f[7],
+                "wingwall_angle": f[10] if ent_type == 1 else None,
                 "piers_continuous": bool(f[16]) if f[16] is not None else False,
                 "use_geom_mean_sf": bool(f[17]) if f[17] is not None else True,
                 "use_tables": bool(f[18]) if f[18] is not None else True,
@@ -420,6 +423,8 @@ def bridge_fields(bridges, station):
             ("bridge_wspro_top_elevations_right", "top_right"),
             ("bridge_wspro_toe_elevations_left", "toe_left"),
             ("bridge_wspro_toe_elevations_right", "toe_right"),
+            ("bridge_wspro_abutment_widths", "abut_width"),
+            ("bridge_wspro_wingwall_angles", "wingwall_angle"),
             ("bridge_wspro_approach_centroids", "centroid"),
         ):
             if any(w.get(key) is not None for w in ws):
