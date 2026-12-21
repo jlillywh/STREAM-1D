@@ -629,12 +629,39 @@ impl FourSectionBridge<'_> {
             self.exact_props(section, w).map_or(f64::INFINITY, |p| w + p.velocity_head(q))
         };
         let refine_min = |mut low: f64, mut high: f64| -> (f64, f64) {
-            while high - low > 1e-7 {
-                let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
-                if exact_energy(a) < exact_energy(b) {
-                    high = b;
+            let (orig_low, orig_high) = (low, high);
+            // Narrow quickly with cached properties, then refine around the minimum using exact
+            // properties (golden-section search: 1 exact eval/step) so 1 cm grid knots never pin wc.
+            if self.memory.is_some() {
+                while high - low > 0.04 {
+                    let (a, b) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+                    if energy(a) < energy(b) {
+                        high = b;
+                    } else {
+                        low = a;
+                    }
+                }
+                low = (low - 0.015).max(orig_low);
+                high = (high + 0.015).min(orig_high);
+            }
+            const INV_PHI: f64 = 0.618_033_988_749_894_9;
+            let mut c = high - (high - low) * INV_PHI;
+            let mut d = low + (high - low) * INV_PHI;
+            let mut fc = exact_energy(c);
+            let mut fd = exact_energy(d);
+            while high - low > 1e-6 {
+                if fc < fd {
+                    high = d;
+                    d = c;
+                    fd = fc;
+                    c = high - (high - low) * INV_PHI;
+                    fc = exact_energy(c);
                 } else {
-                    low = a;
+                    low = c;
+                    c = d;
+                    fc = fd;
+                    d = low + (high - low) * INV_PHI;
+                    fd = exact_energy(d);
                 }
             }
             let w = 0.5 * (low + high);
@@ -792,8 +819,9 @@ impl FourSectionBridge<'_> {
         None
     }
 
-    /// Subcritical root search starting at `start` that automatically expands above `initial_end`
-    /// if the residual remains negative (large backwater > 15 m, Audit H-3).
+    /// Subcritical root search starting at `start`: tries the local `[start, start + 15 m]` window
+    /// first (avoiding unnecessary far-above-deck evaluations) and expands through `initial_end`
+    /// up to 500 m whenever the residual remains negative (large backwater > 15 m, Audit H-3).
     fn root_from_subcritical(
         &self,
         start: f64,
@@ -802,11 +830,18 @@ impl FourSectionBridge<'_> {
         tol: f64,
     ) -> Option<f64> {
         let mut lo = start;
-        let mut hi = initial_end.max(start + 15.0);
-        for _ in 0..6 {
+        let mut hi = start + 15.0;
+        if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
+            return Some(w);
+        }
+        if initial_end > hi + 1e-6 && residual(hi).is_some_and(|r| r < 0.0) {
+            lo = hi;
+            hi = initial_end;
             if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
                 return Some(w);
             }
+        }
+        for _ in 0..5 {
             let r_hi = residual(hi);
             if !r_hi.is_some_and(|r| r < 0.0) || hi - start >= 500.0 {
                 break;
@@ -814,6 +849,9 @@ impl FourSectionBridge<'_> {
             let span = (hi - start).max(15.0);
             lo = hi;
             hi = (start + (span * 2.0).min(500.0)).max(lo + 15.0);
+            if let Some(w) = self.root_from_tol(lo, hi, &residual, tol) {
+                return Some(w);
+            }
         }
         None
     }
@@ -841,7 +879,8 @@ impl FourSectionBridge<'_> {
             let b = start + i as f64 * step;
             let rb = residual(b);
             if let (Some(x), Some(y)) = (ra, rb) {
-                if x < 0.0 && y > 0.0 {
+                let (r_lo, r_hi) = if a < b { (x, y) } else { (y, x) };
+                if r_lo < 0.0 && r_hi > 0.0 {
                     let cand = refine((a, x), (b, y), |w| residual(w));
                     if residual(cand).is_some_and(|r| r.is_finite() && r.abs() <= max_jump) {
                         return Some(cand);
@@ -1354,8 +1393,10 @@ impl FourSectionBridge<'_> {
     /// Deepest water level at section 2 that carries the given energy.
     fn level_for_energy(&self, energy: f64, q: f64) -> f64 {
         let critical = self.critical(Section::Two, q);
+        let top = energy.max(critical) + 1e-6;
         let res = |w: f64| Some(self.energy_grade(Section::Two, w, q) - energy);
-        self.root_from_tol(energy.max(critical) + 1e-6, critical, res, 1e-4)
+        self.root_from_tol(top, critical, &res, 1e-4)
+            .or_else(|| self.subcritical_step_crossing(top, critical, &res, 0.05))
             .unwrap_or_else(|| {
                 if !energy.is_finite() || self.energy_grade(Section::Two, critical, q) < energy {
                     self.root_fallback.set(Some(
@@ -5251,5 +5292,58 @@ mod tests {
             detail.0
         );
         assert!(detail.1 > 4.0, "Yarnell upstream WSEL must exceed tailwater, got {}", detail.1);
+    }
+
+    /// Regression test (Wailupe `new_w0_68` RM 0.12 P2): a flat horizontal overbank shelf creates
+    /// a real upward step in `EG(w) = w + alpha * V^2 / (2g)` where wetted perimeter turns on
+    /// instantaneously (`eg(shelf-) < target < eg(shelf+)`). `level_for_energy` must resolve the
+    /// shelf elevation via `subcritical_step_crossing` instead of falling back to critical depth.
+    #[test]
+    fn audit_h3_level_for_energy_handles_horizontal_overbank_bench_step() {
+        let shelf = 2.4384; // 8.00 ft
+        let x = vec![0.0, 100.0, 200.0, 210.0, 230.0, 240.0, 245.0, 345.0, 450.0];
+        let y = vec![5.0, 2.1, shelf, 1.5, 0.0, 1.5, shelf, shelf, 5.0];
+        let xs_u = CrossSection {
+            station: 100.0,
+            x,
+            y,
+            n_stations: vec![0.0, 210.0, 240.0],
+            n_values: vec![0.12, 0.037, 0.12],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, true, false, false, false, true, true, true]),
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let tab_u = xs_u.generate_lookup_table(200);
+        let (xs_d, tab_d) = make_sloping_roadway_xs(0.0, None);
+        let br = make_bridge(
+            ReachSection { xs: &xs_u, table: &tab_u },
+            ReachSection { xs: &xs_d, table: &tab_d },
+            LowFlowChoice::Energy,
+            false,
+        );
+        let q = 100.0;
+        let eg_lo = br.energy_grade(Section::Two, shelf - 1e-4, q);
+        let eg_hi = br.energy_grade(Section::Two, shelf + 1e-4, q);
+        assert!(
+            eg_hi > eg_lo + 5e-4,
+            "expected flat-shelf Manning upward EG jump across {shelf}: lo={eg_lo:.6}, hi={eg_hi:.6}"
+        );
+        let target_eg = 0.5 * (eg_lo + eg_hi);
+        br.root_fallback.set(None);
+        let w = br.level_for_energy(target_eg, q);
+        assert!(
+            (w - shelf).abs() < 1e-3,
+            "level_for_energy must resolve horizontal bench at {shelf:.4} m, got {w:.4} m (crit={:.4})",
+            br.critical(Section::Two, q)
+        );
+        assert!(
+            br.root_fallback.get().is_none(),
+            "resolved bench crossing must not emit fallback warning: {:?}",
+            br.root_fallback.get()
+        );
     }
 }
