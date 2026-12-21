@@ -3642,7 +3642,9 @@ fn four_section_bridge<'a>(
         abutment_type: pick(&inputs.bridge_wspro_abutment_types, b_idx)
             .filter(|&t| (1..=4).contains(&t))
             .unwrap_or(wspro_default_type),
-        embankment_slope: positive(&inputs.bridge_wspro_embankment_slopes).unwrap_or(1.0),
+        embankment_slope: pick(&inputs.bridge_wspro_embankment_slopes, b_idx)
+            .filter(|&x| x.is_finite() && x >= 0.0)
+            .unwrap_or(1.0),
         top_left: pick(&inputs.bridge_wspro_top_elevations_left, b_idx)
             .flatten()
             .filter(|z| z.is_finite())

@@ -668,7 +668,7 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
     let project: Project = serde_json::from_str(json).expect("fixture");
     for reach in &project.reaches {
         let (mean_lim, max_lim) = if reach.name.starts_with("Bogue Chitto") {
-            (0.004, 0.020)
+            (0.002, 0.008)
         } else if reach.name.starts_with("Beaver Creek") {
             (0.008, 0.020)
         } else {
@@ -732,11 +732,12 @@ fn hecras_bridge_wspro_and_remaining_bridge_cases() {
         max_wh < 1e-6,
         "Highest energy with WSPRO ticked (11) should match WSPRO (4) on Bogue Chitto 1.0x P1, max diff {max_wh:.6}"
     );
-    // Index 26 is Section 3 (RS 52.53) and index 27 is Section 2 (RS 52.46) of bridge 12537.
-    // WSPRO gives higher upstream level/energy at Section 3 than Energy alone and computes a
-    // distinct contracted Section 2 level (~0.5 ft lower), so Highest energy (11) selects WSPRO.
+    // Index 26 is Section 3 (RS 52.38, HEC-RAS WSPRO 336.022 ft vs Energy 336.012 ft) and
+    // index 27 is Section 2 (RS 52.36) of bridge 52.37. WSPRO gives higher upstream level/energy
+    // at Section 3 (+0.008 ft) and Approach Section 4 than Energy alone and computes a distinct
+    // contracted Section 2 level (~0.5 ft lower), so Highest energy (11) selects WSPRO.
     assert!(
-        r_w.wsel[26] > r_e.wsel[26] + 0.01,
+        r_w.wsel[26] > r_e.wsel[26] + 0.005,
         "WSPRO Section 3 level ({:.3}) should exceed Energy ({:.3}) on Bogue Chitto 1.0x P1",
         r_w.wsel[26],
         r_e.wsel[26]

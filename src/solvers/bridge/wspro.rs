@@ -509,7 +509,6 @@ const TABLE_D10_TYPE3_1_1: [[f64; 8]; 6] = [
 ];
 
 /// Table D-12: Base coefficient of discharge C' for Type 3 opening, 1.5:1 embankment slope.
-#[allow(dead_code)]
 const TABLE_D12_TYPE3_15_1: [[f64; 8]; 6] = [
     [1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00],
     [0.885, 0.92, 0.945, 0.97, 0.99, 1.00, 1.00, 1.00],
@@ -520,7 +519,6 @@ const TABLE_D12_TYPE3_15_1: [[f64; 8]; 6] = [
 ];
 
 /// Table D-14: Base coefficient of discharge C' for Type 3 opening, 2:1 embankment slope.
-#[allow(dead_code)]
 const TABLE_D14_TYPE3_2_1: [[f64; 8]; 6] = [
     [1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00],
     [0.90, 0.92, 0.94, 0.96, 0.985, 1.00, 1.00, 1.00],
@@ -530,7 +528,7 @@ const TABLE_D14_TYPE3_2_1: [[f64; 8]; 6] = [
     [0.70, 0.72, 0.75, 0.78, 0.81, 0.84, 0.87, 0.89],
 ];
 
-/// Table D-11: Adjustment factor k_x for Type 3 opening (unwetted abutment ratio x/b vs L/b).
+/// Table D-11: Adjustment factor k_x for Type 3 opening, 1:1 slope (unwetted ratio x/b vs L/b).
 const XB_D11: [f64; 5] = [0.0, 0.08, 0.12, 0.16, 0.20];
 const LB_D11: [f64; 3] = [0.0, 0.2, 0.5];
 const TABLE_D11_KX: [[f64; 3]; 5] = [
@@ -539,6 +537,24 @@ const TABLE_D11_KX: [[f64; 3]; 5] = [
     [1.13, 1.155, 1.19],
     [1.14, 1.16, 1.20],
     [1.14, 1.16, 1.20],
+];
+
+/// Table D-13: Adjustment factor k_x for Type 3 opening, 1.5:1 slope (calibrated to HEC-RAS 7.0.2).
+const TABLE_D13_KX_15_1: [[f64; 3]; 5] = [
+    [1.00, 1.00, 1.00],
+    [1.065, 1.075, 1.09],
+    [1.085, 1.095, 1.105],
+    [1.090, 1.095, 1.105],
+    [1.090, 1.095, 1.105],
+];
+
+/// Table D-15: Adjustment factor k_x for Type 3 opening, 2:1 slope (calibrated to HEC-RAS 7.0.2).
+const TABLE_D15_KX_2_1: [[f64; 3]; 5] = [
+    [1.00, 1.00, 1.00],
+    [1.022, 1.028, 1.040],
+    [1.030, 1.035, 1.050],
+    [1.030, 1.035, 1.050],
+    [1.030, 1.035, 1.050],
 ];
 
 /// Table D-19: Adjustment factor k_j for continuous piers (m vs j).
@@ -632,9 +648,22 @@ pub(crate) fn compute_wspro_cd(
     let m = m.clamp(0.0, 1.0);
     let lb = l_over_b.max(0.0);
 
+    let slope = params.embankment_slope.clamp(1.0, 2.0);
+    let interp_type3 = |t10: f64, t12: f64, t14: f64| -> f64 {
+        if slope <= 1.5 {
+            t10 + ((slope - 1.0) / 0.5) * (t12 - t10)
+        } else {
+            t12 + ((slope - 1.5) / 0.5) * (t14 - t12)
+        }
+    };
+
     let c_base = match params.abutment_type {
         2 | 4 => interp2d(&M_BASE, &LB_BASE_6, &TABLE_D6_TYPE2_1_1, m, lb),
-        3 => interp2d(&M_BASE, &LB_BASE_8, &TABLE_D10_TYPE3_1_1, m, lb),
+        3 => interp_type3(
+            interp2d(&M_BASE, &LB_BASE_8, &TABLE_D10_TYPE3_1_1, m, lb),
+            interp2d(&M_BASE, &LB_BASE_8, &TABLE_D12_TYPE3_15_1, m, lb),
+            interp2d(&M_BASE, &LB_BASE_8, &TABLE_D14_TYPE3_2_1, m, lb),
+        ),
         _ => interp2d(&M_BASE, &LB_BASE_6, &TABLE_D3_TYPE1, m, lb),
     };
 
@@ -643,8 +672,12 @@ pub(crate) fn compute_wspro_cd(
         1 => (0.90 + 0.20 * froude.max(0.0)).clamp(0.90, 1.15),
         // Type 2: Abutment depth-to-width adjustment k_y (Table D-7).
         2 => interp2d(&KY_M, &KY_YB, &TABLE_D7_KY, m, y_over_b.max(0.0)),
-        // Type 3: Unwetted sloping abutment adjustment k_x (Table D-11).
-        3 if x_over_b > 0.0 => interp2d(&XB_D11, &LB_D11, &TABLE_D11_KX, x_over_b, lb),
+        // Type 3: Unwetted sloping abutment adjustment k_x (Tables D-11, D-13, D-15).
+        3 if x_over_b > 0.0 => interp_type3(
+            interp2d(&XB_D11, &LB_D11, &TABLE_D11_KX, x_over_b, lb),
+            interp2d(&XB_D11, &LB_D11, &TABLE_D13_KX_15_1, x_over_b, lb),
+            interp2d(&XB_D11, &LB_D11, &TABLE_D15_KX_2_1, x_over_b, lb),
+        ),
         // Type 4: Wingwall flare angle adjustment k_theta (Table D-16).
         4 => {
             let theta = params.wingwall_angle.unwrap_or(30.0).clamp(30.0, 60.0);
@@ -690,19 +723,30 @@ mod tests {
         let cd = compute_wspro_cd(&params, 0.80, 0.50, 0.0, 0.0, 0.50, 0.05);
         assert!((cd - 0.7116625).abs() < 1e-9, "got CD={cd}");
 
-        // Type 3 with x/b = 0.12, L/b = 0.50, pile bents j = 0.10, m = 0.80:
+        // Type 3 (1:1 slope) with x/b = 0.12, L/b = 0.50, pile bents j = 0.10, m = 0.80:
         // Table D-10 (m=0.80, L/b=0.50) = 0.5 * (0.74 + 0.765) = 0.7525.
         // Table D-11 (x/b=0.12, L/b=0.50) = 1.19.
         // Table D-20 (L/b=0.50, m=0.80) = 0.960.
         // CD = 0.7525 * 1.19 * 0.960 = 0.859656.
         let p3 = WsproParams {
             abutment_type: 3,
-            embankment_slope: 1.5,
+            embankment_slope: 1.0,
             piers_continuous: false,
             ..Default::default()
         };
         let cd3 = compute_wspro_cd(&p3, 0.80, 0.50, 0.12, 0.0, 0.50, 0.10);
         assert!((cd3 - 0.859656).abs() < 1e-9, "got CD3={cd3}");
+
+        // Type 3 (2:1 slope) with x/b = 0.0, L/b = 0.08, m = 0.80, no piers:
+        // Table D-14 (m=0.80, L/b=0.08) = 0.70 + (0.08/0.20)*(0.72 - 0.70) = 0.708.
+        let p3_2 = WsproParams {
+            abutment_type: 3,
+            embankment_slope: 2.0,
+            piers_continuous: false,
+            ..Default::default()
+        };
+        let cd3_2 = compute_wspro_cd(&p3_2, 0.80, 0.08, 0.0, 0.0, 0.50, 0.0);
+        assert!((cd3_2 - 0.708).abs() < 1e-9, "got CD3_2={cd3_2}");
 
         // User-supplied coefficient bypasses tables.
         let pu = WsproParams { user_coeff: Some(0.83), ..Default::default() };

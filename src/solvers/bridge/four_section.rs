@@ -1966,20 +1966,31 @@ impl FourSectionBridge<'_> {
                 } else {
                     0.0
                 };
-                let l_over_b = self.wspro.abut_width.unwrap_or(self.lengths[1]) / b_open;
+                let base_abut_width = self.wspro.abut_width.unwrap_or(self.lengths[1]);
                 let y_a = self.wspro.toe_left.map_or(0.0, |t| (ws_bd - t).max(0.0));
                 let y_b = self.wspro.toe_right.map_or(0.0, |t| (ws_bd - t).max(0.0));
                 let y_over_b = (y_a + y_b) / (2.0 * b_open);
-                // Table D-11 k_x applies to Type 3 1:1 sloping abutments (e.g. Bogue Chitto)
-                // using the unwetted horizontal embankment projection above the water surface.
-                let x_over_b = if self.wspro.abutment_type == 3
-                    && self.wspro.embankment_slope <= 1.25
-                    && !self.abutments.is_empty()
+                // HEC-RAS B_CO_C_B (Matthai 1967 Fig. 4 / Appendix D Tables D-10..D-15):
+                // For Type 3 sloping embankment & spill-through abutments, the unwetted embankment
+                // height above the approach water surface `ws_app` lengthens the flow-parallel
+                // embankment width `L_eff = L + 2 * SS * h_unwet` and sets `x / b = h_unwet / b`.
+                let ws_unwet_ref = ws_app.unwrap_or(ws_two);
+                let h_unwet = if self.wspro.abutment_type == 3 && !self.abutments.is_empty() {
+                    0.5 * ((top_l - ws_unwet_ref).max(0.0) + (top_r - ws_unwet_ref).max(0.0))
+                } else {
+                    0.0
+                };
+                let l_eff = if self.wspro.abutment_type == 3
+                    && self.wspro.embankment_slope > 0.0
+                    && h_unwet > 0.0
                 {
-                    let x_unwet = 0.5
-                        * self.wspro.embankment_slope
-                        * ((top_l - ws_bd).max(0.0) + (top_r - ws_bd).max(0.0));
-                    (x_unwet / b_open).max(0.0)
+                    base_abut_width + 2.0 * self.wspro.embankment_slope * h_unwet
+                } else {
+                    base_abut_width
+                };
+                let l_over_b = l_eff / b_open;
+                let x_over_b = if self.wspro.embankment_slope > 0.0 {
+                    (h_unwet / b_open).max(0.0)
                 } else {
                     0.0
                 };

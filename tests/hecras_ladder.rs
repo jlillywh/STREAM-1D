@@ -5268,7 +5268,9 @@ fn ladder_b12_wspro() {
                     inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![204.0, 234.0]]);
                     inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![z_toe, z_top3]]);
                     inp.bridge_wspro_abutment_types = Some(vec![3]);
-                    inp.bridge_wspro_embankment_slopes = Some(vec![2.0]);
+                    // B12.g01 Deck line has US/DS embankment side slope = 0,0 (HEC-RAS reads Type 3
+                    // embankment slope from Deck f[10..11], not WSPro f[5]).
+                    inp.bridge_wspro_embankment_slopes = Some(vec![0.0]);
                     inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top3)]);
                     inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top3)]);
                     inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
@@ -7403,6 +7405,58 @@ fn stage_f01_wspro_lav_short_approach_and_panel_upstream() {
                     p_idx + 1
                 );
             }
+        }
+    }
+}
+
+/// Stage F01 follow-up gate: verifies HEC-RAS 7.0.2 WSPRO Type 3 embankment-slope handling
+/// (`Deck` f[10..11] US/DS Embankment SS: Tables D-10/D-12/D-14, D-11/D-13/D-15 `k_x`, and
+/// `L_eff = L + 2 * SS * h_unwet` using approach water surface `ws_app`) across `0:1` (unset),
+/// `1:1`, `1.5:1`, and `2:1` on `lad_B12_wspro_type3_sloping` (5 profiles x 4 slopes = 20 cases,
+/// every upstream headwater within 0.01 ft of HEC-RAS 7.0.2).
+#[test]
+fn stage_f01_wspro_type3_deck_embankment_slopes() {
+    let z_br = 15.0_f64 + 1560.0 * 0.0006;
+    let z_toe = z_br;
+    let z_top3 = z_br + 15.0;
+    let flows = [900.0, 1250.0, 1600.0, 1950.0, 2300.0];
+    let cases: &[(f64, [f64; 5])] = &[
+        (0.0, [18.1511, 18.9119, 19.5438, 20.1180, 20.6437]),
+        (1.0, [18.1391, 18.8779, 19.4750, 20.0162, 20.5143]),
+        (1.5, [18.1391, 18.8793, 19.4861, 20.0327, 20.5356]),
+        (2.0, [18.1424, 18.8886, 19.5012, 20.0544, 20.5650]),
+    ];
+
+    for &(slope, expected_sec0) in cases {
+        for (p_idx, (&q, &exp0)) in flows.iter().zip(expected_sec0.iter()).enumerate() {
+            let mut inp = stage_b_a05_bridge_inputs(q, 100.0, 234.0, 4);
+            inp.bridge_pier_stations = Some(vec![vec![162.0]]);
+            inp.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+            inp.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0]]]);
+            inp.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+            inp.bridge_abutment_left_top_profile_stations = Some(vec![vec![100.0, 130.0]]);
+            inp.bridge_abutment_left_top_profile_elevations = Some(vec![vec![z_top3, z_toe]]);
+            inp.bridge_abutment_right_top_profile_stations = Some(vec![vec![204.0, 234.0]]);
+            inp.bridge_abutment_right_top_profile_elevations = Some(vec![vec![z_toe, z_top3]]);
+            inp.bridge_wspro_abutment_types = Some(vec![3]);
+            inp.bridge_wspro_embankment_slopes = Some(vec![slope]);
+            inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top3)]);
+            inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top3)]);
+            inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+            inp.bridge_wspro_approach_centroids = Some(vec![Some(167.0)]);
+            inp.bridge_wspro_piers_continuous = Some(vec![false]);
+            inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+
+            let res = solve_steady(&inp);
+            let got = res.wsel[0];
+            let diff = (got - exp0).abs();
+            assert!(
+                diff <= 0.01,
+                "B12 Type 3 Deck SS={slope:.1} P{} (Q={q}) sec 0: got {got:.4}, exp {exp0:.4} (diff {diff:.4})",
+                p_idx + 1
+            );
         }
     }
 }

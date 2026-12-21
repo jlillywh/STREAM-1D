@@ -9,8 +9,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Current State
 
-- **Main Branch (`main`):** PR #72 (`https://github.com/jlillywh/STREAM-1D/pull/72`) **merged into `main`** at **`f1ca580`** (`4/4` GitHub CI checks green) — landing Stage C (`C01`–`C06`), Stage D (`D01`–`D03`), Stage E (`E01`–`E02`), Stage F (`F01` WSPRO & `F03` Wailupe improvements), and CEO Q1–Q4 HEC-RAS 7.0.2 parity (`40/40` synthetic ladder steps, `866/866` base profiles `<= 0.01 ft`, `.agy/limits.py da65671 HEAD` `lowered 127, raised 0`). Earlier PR #71 (`bbfd899`) landed Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), and Audit `H-1`–`H-4` & `M-1`–`M-7`.
-- **Active Engine Branch (`night/ladder`):** Ahead of `main` (`f1ca580`, PR #72 merged) with **Stage G (`G01`–`G07`, `7/7` COMPLETE)** unsteady-flow HEC-RAS 7.0.2 parity gates (`22/22` base cases + `66/66` unseen scaled hydrographs `<= 0.01 ft` WSEL across every section, storage area, and output hour, `<= 0.5%` peak Q, `0.0000%` volume error, `0` raised limits). All `40/40` steady synthetic ladder steps (`A00`–`E02`, `866/866` base profiles `<= 0.01 ft`) and all `7/7` unsteady Stage G steps (`G01`–`G07`) pass.
+- **Main Branch (`main`):** PR #73 (`https://github.com/jlillywh/STREAM-1D/pull/73`) **merged into `main`** at **`d694b19`** (`4/4` PR CI checks green; post-merge `main` CI run `50898868490` verifying) — landing **Stage G (`G01`–`G07`, `7/7` COMPLETE)** unsteady-flow HEC-RAS 7.0.2 parity (`22/22` base + `66/66` unseen scaled hydrographs `<= 0.01 ft`, `<= 0.5%` peak Q, `0.0000%` volume error, `0` raised limits). Earlier PR #72 (`f1ca580`) landed Stage C (`C01`–`C06`), Stage D (`D01`–`D03`), Stage E (`E01`–`E02`), Stage F (`F01`/`F03`), and CEO Q1–Q4 (`40/40` steady synthetic ladder steps, `866/866` base profiles `<= 0.01 ft`); PR #71 (`bbfd899`) landed Stage A, Stage B, and Audit `H-1`–`H-4` & `M-1`–`M-7`.
+- **Active Engine Branch (`feat/stage-f-edges`):** Branched from `652de3c` (`night/ladder`, merged into `main` at `d694b19`) with Stage F example-project edge fixes (`Bogue Chitto 0.3x`–`2.2x` all 10 profiles `<= 0.0071 ft`, `Napa 2.2x` `p01`/`p02` `<= 0.005 ft`, Critical Creek `0.9x` & Wailupe level-6 audits).
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
 - **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (9 local commits `c7a512e3`..`0e3df958`, clean & frozen for site-wide release; includes `.g01` culvert shape code mapping fix + regression test; WASM rebuilt to `API_VERSION=43`; `axe-core` dark+light 0 serious/critical violations; `run_release_audit.mjs` npm+pip audit; Node + 44/44 Django + live Puppeteer UI tests PASS). Stale worktree `/home/jason/Lillywhite_Consulting-stream1d` archived to `origin/archive/stream1d-import-settings` and removed (Q5). Next web release reserves version **`1.16`** (`fix/site-security` uses `1.15`).
 
@@ -103,18 +103,18 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Active
 
-1. **PR #73 (`night/ladder` -> `main`, `652de3c`):** Open at `https://github.com/jlillywh/STREAM-1D/pull/73` (Stage G `G01`–`G07` complete, `22/22` base + `66/66` unseen `<= 0.01 ft`, `0.0000%` volErr); `3/4` GitHub CI checks green (`test-and-coverage` running); waiting on CEO merge approval.
-2. **Stage F example-project edges (`feat/stage-f-edges`, `87ecff0`):**
-   - **Bogue Chitto 2.2x (SOLVED):** Retains WSPRO Section 4 panel-overbank conveyance upstream even when high-flow Energy controls (`P9`: `0.0335 -> 0.0009 ft`, `P10`: `0.0142 -> 0.0001 ft`; bounds tightened `(0.009, 0.035) -> (0.004, 0.020)`, P9/P10 `<= 0.002 ft`).
-   - **Napa Creek 2.2x (SOLVED):** Matched HEC-RAS 7.0.2 `B_WEIR` controlling-face check (`W_TEST = max_weir_crest + 1.0 ft`; `br_napa_p01_2_2` & `br_napa_p02_2_2` `0.0366 -> 0.005 ft` while keeping Napa `1.5x` & Baxter `Tule Creek` green; regression test `stage_f_napa_2_2x_controlling_weir_face` added).
-   - **Critical Creek 0.9x & Wailupe remaining > 0.10 ft edges (AUDITED):** All four proven from HEC-RAS 7.0.2 level-6 logs to be genuine HEC-RAS tolerance/secant/N=20 knife-edges (`hold_0_9` RS `7.8`, `w1_2 P1` RS `.6` 4200 vs 4210 cfs `CRIT_SEC` low-chord flip, `w0_9 P2` RS `.467143` `0.0101` vs `0.0099 ft` flat-slope edge, `w1_5 P1` RS `.84` `N=20` fallback); zero tolerances loosened.
+1. **Post-merge `main` CI verification (`d694b19`, PR #73 merged):** Monitoring GitHub Actions run `50898868490` on `main` to confirm post-merge CI is green.
+2. **Stage F example-project edges (`feat/stage-f-edges`, `87ecff0` + WSPRO Type 3):**
+   - **Bogue Chitto `0.3x`–`2.2x` (ALL 10 PROFILES `<= 0.0071 ft`, SOLVED):** Retained WSPRO Section 4 panel-overbank conveyance under high-flow Energy (`P9`/`P10`: `0.0335/0.0142 -> 0.0009/0.0001 ft`), wired exact HEC-RAS 7.0.2 Type 3 embankment-slope tables (`D-10`/`D-12`/`D-14`, `D-11`/`D-13`/`D-15`, `L_eff = L + 2 * SS * h_unwet` using `ws_app`, `Deck` `f[10]` parsing, explicit `0.0` preservation) cutting `P6`–`P8` from `0.0111–0.0188 ft` down to `0.0015–0.0071 ft` (fixture bounds tightened `(0.009, 0.035) -> (0.002, 0.008)` + `stage_f01_wspro_type3_deck_embankment_slopes` 20/20 `<= 0.01 ft`).
+   - **Napa Creek `2.2x` (SOLVED):** Matched HEC-RAS 7.0.2 `B_WEIR` controlling-face check (`W_TEST = max_weir_crest + 1.0 ft`; `br_napa_p01_2_2` & `br_napa_p02_2_2` `0.0366 -> 0.005 ft` while keeping Napa `1.5x` & Baxter `Tule Creek` green; regression test `stage_f_napa_2_2x_controlling_weir_face` added).
+   - **Beaver Creek `p03 1.5x` P2 (`-0.0110 ft`), Critical Creek `0.9x` & Wailupe remaining > 0.10 ft edges (AUDITED):** All proven from HEC-RAS 7.0.2 level-6 logs to be genuine HEC-RAS tolerance/secant/N=20 knife-edges (`br_beav_p03_1_5` P2 `B_W_ITR` `0.01 ft` stop `1911.6` vs `1958.6 cfs`, `hold_0_9` RS `7.8`, `w1_2 P1` RS `.6` 4200 vs 4210 cfs `CRIT_SEC` low-chord flip, `w0_9 P2` RS `.467143` `0.0101` vs `0.0099 ft` flat-slope edge, `w1_5 P1` RS `.84` `N=20` fallback); zero tolerances loosened.
 3. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during CEO's combined site-wide release; zero website edits until release ships.
 
 ## Next (Priority Order)
 
-1. **Open PR #73 (`night/ladder` -> `main`):** Merge Stage G (`G01`–`G07`) unsteady parity gains upon CEO approval.
-2. **Web companion (`feat/stream1d-web-next` -> release `1.16`, after combined release ships):** Rebase/merge after `fix/site-security` (`1.15`) lands, rebuild WASM with Stage C–G engine gains, and clear remaining `views.py` error-leak / template inline-script gaps.
-3. **Remaining Stage F edges:** Optional follow-up on the remaining F01/F02/F03 example project edges (`Napa 2.2x`, `Bogue Chitto 2.2x`, `Critical Creek 0.9x`, `Wailupe 1.2x P1 .6`).
+1. **Finish & open PR for `feat/stage-f-edges` (`F01` Bogue Chitto `0.3x`–`2.2x` + Napa `2.2x`):** Verify full suite + `limits.py` (`raised 0`) after WSPRO Type 3 lands, then open PR into `main`.
+2. **Web companion (`feat/stream1d-web-next` -> release `1.16`, after combined release ships):** Rebase/merge after `fix/site-security` (`1.15`) lands, rebuild WASM with Stage C–G + Stage F engine gains, and clear remaining `views.py` error-leak / template inline-script gaps.
+3. **Stage H / Next engine parity expansion:** Ready to start once `feat/stage-f-edges` wraps (`F01` at `83/85 <= 0.01 ft`; remaining F01/F02/F03 edges audited).
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
@@ -131,5 +131,4 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-1. **Merge PR #73 (`night/ladder` -> `main`) once GitHub CI is green?** **Recommendation: Yes.**
-   Details: PR #73 (`https://github.com/jlillywh/STREAM-1D/pull/73`, head `652de3c`) lands Stage G (`G01`–`G07`) unsteady-flow HEC-RAS 7.0.2 parity (`22/22` base + `66/66` unseen cases `<= 0.01 ft`, `0.0000%` volume error, all local Rust/Python suites green, `.agy/limits.py` `raised 0`); does not touch the frozen website repo.
+None.
