@@ -7378,6 +7378,262 @@ def build_d03(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _format_sections_lines(sections: Sequence[CrossSection]) -> list[str]:
+    """Format cross-section lines for a reach."""
+    lines: list[str] = []
+    for xs in sections:
+        l_len, ch_len, r_len = xs.lengths
+        lines.append(
+            f"Type RM Length L Ch R = 1 ,{xs.rm:<8s},{l_len:g},{ch_len:g},{r_len:g}"
+        )
+        if xs.description:
+            lines.extend(["BEGIN DESCRIPTION:", xs.description, "END DESCRIPTION:"])
+        flat_se = [v for pair in xs.sta_elev for v in pair]
+        lines.append(f"#Sta/Elev= {len(xs.sta_elev)} ")
+        lines.extend(format_fixed8_lines(flat_se, per_line=10))
+        flat_mann = [v for sta, n in xs.mann for v in (sta, n, 0.0)]
+        horiz_flag = -1 if xs.horiz_n else 0
+        lines.append(f"#Mann= {len(xs.mann)} ,{horiz_flag:2d} , 0 ")
+        lines.extend(format_fixed8_lines(flat_mann, per_line=9))
+        lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
+        lines.append("XS Rating Curve= 0 ,0")
+        lines.append(f"Exp/Cntr={xs.exp_contr[0]:g},{xs.exp_contr[1]:g}")
+        lines.append("")
+    return lines
+
+
+def _build_e_junction_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    momentum: bool,
+    main_flows: Sequence[float],
+    trib_flows: Sequence[float],
+    main_width: float = 30.0,
+    trib_width: float = 30.0,
+    lower_width: float = 50.0,
+    main_junc_len: float = 100.0,
+    trib_junc_len: float = 100.0,
+    trib_angle: float = 0.0,
+    s0: float = 0.0006,
+    dn_type: int = 3,
+    dn_val: float = 0.0006,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage E 2-in-1-out junction model (Energy or Momentum method)."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    main_riv, up_rch, dn_rch = "MainRiv", "Upper", "Lower"
+    trib_riv, trib_rch = "TribRiv", "Trib"
+    jname = "Conf1"
+    depth = 35.0
+    ss = 2.0
+
+    def make_reach(rms: Sequence[float], bw: float, z_base: float, last_dx: float = 0.0) -> list[CrossSection]:
+        lb = ss * depth
+        rb = lb + bw
+        out: list[CrossSection] = []
+        for idx, rm_val in enumerate(rms):
+            dx = rms[idx] - rms[idx + 1] if idx + 1 < len(rms) else last_dx
+            z = round(z_base + s0 * rm_val, 4)
+            pts = trapezoid_section(z, bottom_width=bw, side_slope=ss, depth=depth)
+            out.append(
+                CrossSection(
+                    rm=f"{int(round(rm_val))}",
+                    lengths=(dx, dx, dx),
+                    sta_elev=pts,
+                    mann=[(0.0, 0.030), (lb, 0.030), (rb, 0.030)],
+                    banks=(lb, rb),
+                    exp_contr=(0.3, 0.1),
+                )
+            )
+        return out
+
+    dn_rms = [1200.0, 900.0, 600.0, 300.0, 0.0]
+    up_rms = [2500.0, 2200.0, 1900.0, 1600.0, 1300.0]
+    tr_rms = [1200.0, 900.0, 600.0, 300.0, 0.0]
+    z_dn = 10.0
+    z_junc = z_dn + s0 * dn_rms[0]
+    dn_xs = make_reach(dn_rms, lower_width, z_dn)
+    up_xs = make_reach(up_rms, main_width, z_junc + s0 * main_junc_len - s0 * up_rms[-1])
+    tr_xs = make_reach(tr_rms, trib_width, z_junc + s0 * trib_junc_len)
+
+    flags = "-1 ,-1 ,-1 " if momentum else " 0 , 0 , 0 "
+    ang_tok = f"{trib_angle:g}" if momentum else ""
+    safe_desc = title.replace(",", "")
+    g_lines = [
+        f"Geom Title={title}",
+        "Program Version=5.00",
+        "Viewing Rectangle= 0 , 1 , 1 , 0 ",
+        "",
+        f"Junct Name={jname:<16s}",
+        f"Junct Desc={safe_desc},{flags}",
+        "Junct X Y & Text X Y=0.5,0.5,0.4,0.5",
+        f"Up River,Reach={main_riv:<16s},{up_rch:<16s}",
+        f"Up River,Reach={trib_riv:<16s},{trib_rch:<16s}",
+        f"Dn River,Reach={main_riv:<16s},{dn_rch:<16s}",
+        f"Junc L&A={main_junc_len:g},",
+        f"Junc L&A={trib_junc_len:g},{ang_tok}",
+        "",
+        f"River Reach={main_riv:<16s},{up_rch:<16s}",
+        f"Junct Up Dn=                ,{jname:<16s}",
+        "Reach XY= 2 ",
+        "             0.3             0.9             0.5             0.5",
+        "Rch Text X Y=0.35,0.7",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(up_xs),
+        f"River Reach={trib_riv:<16s},{trib_rch:<16s}",
+        f"Junct Up Dn=                ,{jname:<16s}",
+        "Reach XY= 2 ",
+        "             0.7             0.9             0.5             0.5",
+        "Rch Text X Y=0.65,0.7",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(tr_xs),
+        f"River Reach={main_riv:<16s},{dn_rch:<16s}",
+        f"Junct Up Dn={jname:<16s},                ",
+        "Reach XY= 2 ",
+        "             0.5             0.5             0.5             0.1",
+        "Rch Text X Y=0.55,0.3",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(dn_xs),
+        "Chan Stop Cuts=-1 ",
+        "Use User Specified Reach Order=0",
+        "GIS Ratio Cuts To Invert=-1",
+        "GIS Limit At Bridges=0",
+    ]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_crlf(project_dir / f"{stem}.g01", g_lines)
+
+    n_prof = len(main_flows)
+    lower_flows = [round(a + b, 3) for a, b in zip(main_flows, trib_flows)]
+    f_lines = [
+        f"Flow Title={title}",
+        f"Number of Profiles= {n_prof} ",
+        "Profile Names=" + ",".join(f"PF {i+1}" for i in range(n_prof)),
+        f"River Rch & RM={main_riv:<16s},{up_rch:<16s},{up_xs[0].rm:<8s}",
+        *format_fixed8_lines(main_flows, per_line=10),
+        f"River Rch & RM={trib_riv:<16s},{trib_rch:<16s},{tr_xs[0].rm:<8s}",
+        *format_fixed8_lines(trib_flows, per_line=10),
+        f"River Rch & RM={main_riv:<16s},{dn_rch:<16s},{dn_xs[0].rm:<8s}",
+        *format_fixed8_lines(lower_flows, per_line=10),
+        f"Boundary for River Rch & Prof#={main_riv:<16s},{up_rch:<16s}, 1 ",
+        "Up Type= 0 ",
+        "Dn Type= 0 ",
+        f"Boundary for River Rch & Prof#={trib_riv:<16s},{trib_rch:<16s}, 1 ",
+        "Up Type= 0 ",
+        "Dn Type= 0 ",
+    ]
+    for p_idx in range(n_prof):
+        f_lines.extend([
+            f"Boundary for River Rch & Prof#={main_riv:<16s},{dn_rch:<16s}, {p_idx+1} ",
+            "Up Type= 0 ",
+            f"Dn Type= {dn_type} ",
+            f"Dn Known WS={dn_val:g}" if dn_type == 1 else f"Dn Slope={dn_val:g}",
+        ])
+    f_lines.extend([
+        "DSS Import StartDate=",
+        "DSS Import StartTime=",
+        "DSS Import EndDate=",
+        "DSS Import EndTime=",
+        "DSS Import GetInterval= 0 ",
+        "DSS Import Interval=",
+        "DSS Import GetPeak= 0 ",
+        "DSS Import FillOption= 0 ",
+    ])
+    write_crlf(project_dir / f"{stem}.f01", f_lines)
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    return project_dir
+
+
+def build_e01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """E01: Two streams join, energy method — equal and unequal flows."""
+    return [
+        _build_e_junction_case(
+            "lad_E01_energy_equal",
+            "E01 Energy Junction, Equal Flows",
+            "E01_Eq",
+            stem="E01",
+            momentum=False,
+            main_flows=[200.0, 500.0, 1000.0, 1800.0, 2800.0],
+            trib_flows=[200.0, 500.0, 1000.0, 1800.0, 2800.0],
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E01_energy_unequal",
+            "E01 Energy Junction, Unequal Flow Splits",
+            "E01_Un",
+            stem="E01",
+            momentum=False,
+            main_flows=[800.0, 1300.0, 700.0, 400.0, 3000.0],
+            trib_flows=[200.0, 700.0, 1300.0, 1600.0, 1000.0],
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E01_energy_asymmetric_bw",
+            "E01 Energy Junction, Asymmetric Widths and Backwater",
+            "E01_As",
+            stem="E01",
+            momentum=False,
+            main_flows=[300.0, 900.0, 1500.0, 2200.0, 3200.0],
+            trib_flows=[150.0, 450.0, 900.0, 1100.0, 1400.0],
+            main_width=40.0,
+            trib_width=18.0,
+            lower_width=55.0,
+            main_junc_len=120.0,
+            trib_junc_len=90.0,
+            dn_type=1,
+            dn_val=19.5,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_e02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """E02: Two streams join, momentum method — angles 0, 30, and 60 degrees."""
+    main_q = [400.0, 1000.0, 1800.0, 800.0, 2600.0]
+    trib_q = [400.0, 1000.0, 600.0, 1600.0, 1400.0]
+    return [
+        _build_e_junction_case(
+            "lad_E02_mom_angle_0",
+            "E02 Momentum Junction, 0-Degree Angle",
+            "E02_A0",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=0.0,
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E02_mom_angle_30",
+            "E02 Momentum Junction, 30-Degree Angle",
+            "E02_A30",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=30.0,
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E02_mom_angle_60",
+            "E02 Momentum Junction, 60-Degree Angle",
+            "E02_A60",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=60.0,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -7417,6 +7673,8 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "D01": build_d01,
     "D02": build_d02,
     "D03": build_d03,
+    "E01": build_e01,
+    "E02": build_e02,
 }
 
 

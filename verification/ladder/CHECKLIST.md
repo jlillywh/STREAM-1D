@@ -51,8 +51,8 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] D03 | Lateral weir | Water level and energy as the head; flow leaving the river.
 
 ## E. Junctions
-- [ ] E01 | Two streams join, energy method | Equal and unequal flows.
-- [ ] E02 | Two streams join, momentum method | Angles 0, 30 and 60 degrees.
+- [x] E01 | Two streams join, energy method | Equal and unequal flows.
+- [x] E02 | Two streams join, momentum method | Angles 0, 30 and 60 degrees.
 
 ## F. Back to HEC-RAS's own examples
 - [ ] F01 | Bridge examples | Every profile of the bridge sweep over 0.01 ft (Beaver Creek, Bogue Chitto, Napa, Pine Creek).

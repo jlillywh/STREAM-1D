@@ -140,12 +140,20 @@ impl Node {
         Self { xs, table, bed, critical, q }
     }
 
-    /// Mean bed elevation of the wet cross section: level less total hydraulic depth (A_tot / T_tot).
-    /// Matches HEC-RAS 7.0.2 (confirmed by w_tr_inb raising Spruce Creek bank elevation from 75 to 78 ft).
+    /// Main-channel active area (equals total active area when flow is in-bank).
+    fn channel_area(&self, level: f64) -> f64 {
+        let row = geometry_row_at_elevation(&self.table, Some(&self.xs), level, None, None);
+        row.active_channel_area
+    }
+
+    /// Mean bed elevation used by HEC-RAS 7.0.2 `J_M_3` in the junction weight term (`W_x`):
+    /// `level - A_ch / T_tot` (main-channel active area divided by total wetted top width).
+    /// Equals `level - A_tot / T_tot` when in-bank; verified to ±0.1–1.5 ft³ across 30
+    /// overbank/flat-shelf/rectangle/trapezoid sensitivity runs in HEC-RAS 7.0.2.
     fn mean_bed(&self, level: f64) -> f64 {
         let row = geometry_row_at_elevation(&self.table, Some(&self.xs), level, None, None);
         if row.top_width > 0.0 {
-            level - flow_area_for_row(&row) / row.top_width
+            level - row.active_channel_area / row.top_width
         } else {
             self.bed
         }
@@ -193,6 +201,7 @@ fn momentum_levels_with_options(
 ) -> Option<Vec<f64>> {
     let down = section_force(&below.section(), level)?;
     let down_bed = below.mean_bed(level);
+    let down_ch_area = below.channel_area(level);
     let down_eg = below.energy(level);
     let force = |f: &crate::solvers::bridge::four_section::SectionForce, q: f64| {
         f.beta * q * q / (G_METRIC * f.area) + f.moment
@@ -209,9 +218,11 @@ fn momentum_levels_with_options(
                 let along = angle.to_radians().cos();
                 let share = if below.q.abs() > 0.0 { node.q / below.q } else { 0.0 };
                 // HEC-RAS 7.0.2 weights the upstream half-segment area by 0.25 (not 0.50 as
-                // printed in the manual) in both W_x and F_f; verified on w_tr_inb,
-                // w_inb_ang60, w_inb_up1, w_inb_tr1, w_inb_eqQ and f_Lu160..f_Lt400_eqQ.
-                let vol = length * (0.25 * up.area * along + 0.5 * down.area * share);
+                // printed in the manual) in both W_x and F_f; F_f uses total flow area while
+                // W_x uses main-channel area (verified on w_tr_inb, w_inb_ang60, w_inb_up1,
+                // w_inb_tr1, w_inb_eqQ, f_Lu160..f_Lt400_eqQ, and 30 E02 overbank probes).
+                let vol_friction = length * (0.25 * up.area * along + 0.5 * down.area * share);
+                let vol_weight = length * (0.25 * node.channel_area(w) * along + 0.5 * down_ch_area * share);
                 // HEC-RAS 7.0.2 always uses ((Q_i + Q_3) / (0.5 * K_i + K_3))^2 in momentum
                 // junctions regardless of the plan's friction slope method; verified on
                 // fsm2_nup, fsm3_nup, n_up_05, n_up_10, n_dn_05 and f_Lu400_eqQ.
@@ -225,7 +236,7 @@ fn momentum_levels_with_options(
                 } else {
                     0.0
                 };
-                sum += force(&up, node.q) * along + (slope - friction) * vol;
+                sum += force(&up, node.q) * along + slope * vol_weight - friction * vol_friction;
             }
             Some(sum)
         };
@@ -1104,5 +1115,55 @@ mod tests {
                 "{name}: expected no subcritical momentum root with weight enabled"
             );
         }
+    }
+
+    #[test]
+    fn momentum_weight_uses_channel_area_for_overbank_sections() {
+        // Verify HEC-RAS 7.0.2 J_M_3 overbank weight force (mean_bed = WS - A_ch / T_tot and
+        // vol_weight = L * (0.25 * A_ch_up * cos + 0.5 * A_ch_dn * share)) on a flat-bottom
+        // rectangle (width 70 ft, banks at 50..80 -> 30 ft channel + 20 ft each overbank)
+        // joining an in-bank 50 ft trapezoid at 60 deg: moving bank stations to 50..80 flips
+        // W_x from negative to +394 ft^3 at P1 (WS=15.43) and +2156 ft^3 at P5 (WS=22.35).
+        let make_rect = |z: f64, overbanks: bool| CrossSection {
+            station: 1300.0,
+            x: vec![30.0, 30.0, 50.0, 80.0, 100.0, 100.0],
+            y: vec![z + 30.0, z, z, z, z, z + 30.0],
+            n_stations: vec![30.0, 50.0, 80.0],
+            n_values: vec![0.03, 0.03, 0.03],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: if overbanks {
+                Some(vec![true, true, false, false, true, true])
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        let dn_xs = CrossSection {
+            station: 1200.0,
+            x: vec![0.0, 70.0, 120.0, 190.0],
+            y: vec![45.72, 10.72, 10.72, 45.72],
+            n_stations: vec![0.0],
+            n_values: vec![0.03],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: None,
+            ..Default::default()
+        };
+        let make_node = |xs: CrossSection, q_cfs: f64| {
+            let inp = SteadyInputs { cross_sections: vec![xs], num_slices: Some(100), ..Default::default() };
+            Node::new(&inp, 0, q_cfs)
+        };
+        let below = make_node(dn_xs, 800.0);
+        let ws_dn_m = 15.2775 * FT_TO_M;
+        let ws_try_m = 15.43 * FT_TO_M;
+        let up_inb = make_node(make_rect(10.78, false), 400.0);
+        let up_ob = make_node(make_rect(10.78, true), 400.0);
+        // In-bank flat rectangle: mean_bed == 10.78 ft, channel_area == total_area.
+        assert!((up_inb.mean_bed(ws_try_m) / FT_TO_M - 10.78).abs() < 1e-4);
+        // Overbank flat rectangle: mean_bed = 15.43 - (30/70)*(15.43-10.78) = 13.4371 ft.
+        assert!((up_ob.mean_bed(ws_try_m) / FT_TO_M - 13.4371).abs() < 1e-3);
+        let wx_ob_ft3 = (up_ob.mean_bed(ws_try_m) - below.mean_bed(ws_dn_m))
+            * (0.25 * up_ob.channel_area(ws_try_m) * 1.5 + 0.5 * below.channel_area(ws_dn_m))
+            / FT_TO_M.powi(3);
+        assert!((wx_ob_ft3 - 394.3).abs() < 1.0, "expected HEC-RAS W_x ~394.3 ft^3, got {wx_ob_ft3:.2}");
     }
 }
