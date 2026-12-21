@@ -185,7 +185,30 @@ def test_solve_steady_culvert_control_types():
     )
     result = st.solve_steady(inputs)
     assert 'culvert_control_types' in result
-    assert result['culvert_control_types'] == ['inlet']
+    # Under HEC-RAS 7.0.2 steep-barrel C_OUTLET (Q1), unsubmerged Q=100 cfs on S0=0.01
+    # gives EG_outlet = z_up + yc + (1+Ke)*hv(yc) > EG_inlet, so outlet control governs.
+    assert result['culvert_control_types'] == ['outlet']
+
+    # At higher headwater (submerged inlet), inlet control governs.
+    inputs_inlet = st.SteadyInputs(
+        cross_sections=_culvert_channel_us(),
+        flow_rate=200.0,
+        num_slices=50,
+        regime=0,
+        downstream_wsel=3.0,
+        downstream_bc_type=0,
+        culvert_stations=[50.0],
+        culvert_shape_types=[0],
+        culvert_spans=[5.0],
+        culvert_rises=[5.0],
+        culvert_roughness_ns=[0.012],
+        culvert_lengths=[100.0],
+        culvert_entrance_loss_coeffs=[0.5],
+        culvert_exit_loss_coeffs=[1.0],
+        culvert_inlet_types=[1],
+    )
+    result_inlet = st.solve_steady(inputs_inlet)
+    assert result_inlet['culvert_control_types'] == ['inlet']
 
 def test_solve_steady_culvert_overtopping():
     inputs = st.SteadyInputs(
@@ -263,7 +286,9 @@ def test_solve_steady_culvert_tier2a_diagnostics():
     )
     result = st.solve_steady(inputs)
     assert result['culvert_q_barrels'][0] == pytest.approx(100.0)
-    assert result['culvert_wsel_inlet'][0] == pytest.approx(result['wsel'][1], rel=0.02)
+    # Governing headwater matches max(inlet, outlet) — outlet governs on this steep barrel under HEC-RAS 7.0.2.
+    assert max(result['culvert_wsel_inlet'][0], result['culvert_wsel_outlet'][0]) == pytest.approx(result['wsel'][1], rel=1e-6)
+    assert result['culvert_wsel_outlet'][0] == pytest.approx(result['wsel'][1], rel=1e-6)
     assert result['culvert_barrel_velocities'][0] > 0.0
     assert result['culvert_barrel_froude'][0] > 0.0
 
