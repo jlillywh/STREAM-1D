@@ -650,7 +650,9 @@ mod tests {
             .as_ref()
             .expect("culvert_control_types on junction run");
         assert_eq!(controls.len(), 1);
-        assert_eq!(controls[0], "inlet");
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, 15 cms in a 5 m steep pipe (low HW/D)
+        // is outlet-controlled at critical depth + entrance loss (old HDS-5 Eq. 26: "inlet").
+        assert_eq!(controls[0], "outlet");
     }
 
     #[test]

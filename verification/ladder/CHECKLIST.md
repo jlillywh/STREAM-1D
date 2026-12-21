@@ -39,11 +39,11 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 
 ## C. Culverts
 - [x] C01 | One circular pipe, outlet control | Full and partly full.
-- [ ] C02 | One circular pipe, inlet control | Low and high headwater.
-- [ ] C03 | Box culvert | Inlet and outlet control, two entrance types.
+- [x] C02 | One circular pipe, inlet control | Low and high headwater.
+- [x] C03 | Box culvert | Inlet and outlet control, two entrance types.
 - [x] C04 | Several barrels and sizes | Flow divided between them.
 - [x] C05 | Road overtopping | Culvert and weir flow together.
-- [ ] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
+- [x] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
 
 ## D. Inline and lateral structures
 - [ ] D01 | Inline weir | Broad crested and ogee, free and submerged.

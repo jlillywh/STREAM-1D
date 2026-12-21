@@ -6633,22 +6633,25 @@ mod tests {
         // Downstream section station 0 (index 2) WSEL is tailwater: 3.0 ft.
         assert_eq!(result.wsel[2], 3.0);
 
-        // Culvert inlet control puts the energy level at station 100 at about 1.0 + 4.25 = 5.25 ft.
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET (z_up + yc + (1 + Ke) * hv(yc)), the energy
+        // level at station 100 is ~1.0 + 4.595 = 5.595 ft, "outlet" (old HDS-5 Eq. 26: ~5.25 ft, "inlet").
         let hw_wsel = result.wsel[1];
         let energy = hw_wsel + result.velocity[1].powi(2) / 64.4;
-        assert!((energy - 5.25).abs() < 0.05, "expected ~5.25, got {energy}");
+        assert!((energy - 5.595).abs() < 0.05, "expected ~5.595 (HEC-RAS 7.0.2; old HDS-5 ~5.25), got {energy}");
 
         // Upstream section station 200 (index 0) WSEL is GVF solved starting from station 100's solved WSEL.
         assert!(result.wsel[0] > 2.0);
 
         let controls = result.culvert_control_types.expect("culvert_control_types");
         assert_eq!(controls.len(), 1);
-        assert_eq!(controls[0], "inlet");
+        assert_eq!(controls[0], "outlet");
 
         let q_barrels = result.culvert_q_barrels.expect("culvert_q_barrels");
         assert!((q_barrels[0] - 100.0).abs() < 1e-6);
+        let wsel_outlet = result.culvert_wsel_outlet.expect("culvert_wsel_outlet");
+        assert!((wsel_outlet[0] - hw_wsel).abs() < 0.05);
         let wsel_inlet = result.culvert_wsel_inlet.expect("culvert_wsel_inlet");
-        assert!((wsel_inlet[0] - hw_wsel).abs() < 0.05);
+        assert!(wsel_inlet[0] < hw_wsel);
         assert!(result.culvert_barrel_velocities.expect("vel")[0] > 0.0);
     }
 
@@ -6838,16 +6841,25 @@ mod tests {
     fn test_steady_culvert_tier1_integration() {
         let channel = culvert_tier1_channel();
 
-        // Inlet control + explicit inlet type + control reporting
-        let inlet_result = solve_steady(&base_culvert_tier1_inputs(channel.clone()));
-        let controls = inlet_result
+        // Steep-barrel HEC-RAS 7.0.2 C_OUTLET at Q=100 cfs (~5.595 ft, "outlet"; old HDS-5 Eq. 26:
+        // ~5.25 ft, "inlet"), plus explicit inlet control at Q=200 cfs.
+        let base_result = solve_steady(&base_culvert_tier1_inputs(channel.clone()));
+        let controls = base_result
             .culvert_control_types
             .as_ref()
             .expect("culvert_control_types");
         assert_eq!(controls.len(), 1);
-        assert_eq!(controls[0], "inlet");
-        let energy = inlet_result.wsel[1] + inlet_result.velocity[1].powi(2) / 64.4;
-        assert!((energy - 5.25).abs() < 0.05);
+        assert_eq!(controls[0], "outlet");
+        let energy = base_result.wsel[1] + base_result.velocity[1].powi(2) / 64.4;
+        assert!((energy - 5.595).abs() < 0.05);
+
+        let mut high_q_inputs = base_culvert_tier1_inputs(channel.clone());
+        high_q_inputs.flow_rate = 200.0;
+        let inlet_result = solve_steady(&high_q_inputs);
+        assert_eq!(
+            inlet_result.culvert_control_types.as_ref().unwrap()[0],
+            "inlet"
+        );
 
         // Outlet control via high tailwater
         let mut outlet_inputs = base_culvert_tier1_inputs(channel.clone());

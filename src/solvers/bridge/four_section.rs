@@ -2776,8 +2776,18 @@ impl FourSectionBridge<'_> {
         // main-channel critical depth has higher energy than the combined pressure/weir EGL, as
         // on Wailupe 0.105 at 1.5x P1 where EG_pr = 9.86 < EG(yc = 6.57) = 9.88), B_D_PR clamps
         // Section 3 to critical depth and B_D_END falls back to the High-Flow Energy solution.
+        // If `crit_two` sits below a non-permanent ineffective-area trigger that is already
+        // overtopped at `energy` (as on Beaver Creek P3 where `crit_two = 216.2 < trigger 216.7`),
+        // include the open-branch minimum just above each overtopped trigger so closed-ineffective
+        // energy does not falsely force a High-Flow Energy fallback.
         let crit_two = self.critical(Section::Two, q);
-        let eg_crit_two = self.energy_grade(Section::Two, crit_two, q);
+        let mut eg_crit_two = self.energy_grade(Section::Two, crit_two, q);
+        for z_trig in non_permanent_ineff_triggers(self.upstream.xs.ineffective_flow_areas.as_ref())
+        {
+            if z_trig > crit_two - 1e-4 && z_trig < energy {
+                eg_crit_two = eg_crit_two.min(self.energy_grade(Section::Two, z_trig + 1e-3, q));
+            }
+        }
         if energy < eg_crit_two - 1e-6 {
             return energy_result();
         }
