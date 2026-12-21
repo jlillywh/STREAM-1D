@@ -1128,6 +1128,7 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
     let mut max_inlet = f64::NEG_INFINITY;
     let mut max_outlet = f64::NEG_INFINITY;
 
+    let mut all_inlet_superseded = true;
     for (p, count) in &barrel_bases {
         let q_barrel = barrel_q_for_wsel(p, wsel);
         if q_barrel < 1e-9 {
@@ -1141,6 +1142,9 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
         total_fr += bi.barrel_froude * q_i;
         max_inlet = max_inlet.max(bi.wsel_inlet);
         max_outlet = max_outlet.max(bi.wsel_outlet);
+        if !bi.inlet_superseded && bi.wsel_inlet >= bi.wsel_outlet - 1e-6 {
+            all_inlet_superseded = false;
+        }
     }
 
     if total_q < 1e-9 {
@@ -1151,6 +1155,7 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
         wsel,
         wsel_inlet: max_inlet,
         wsel_outlet: max_outlet,
+        inlet_superseded: all_inlet_superseded,
         barrel_depth_ft: total_depth / total_q,
         barrel_velocity_ft: total_vel / total_q,
         barrel_froude: total_fr / total_q,
@@ -1179,7 +1184,7 @@ pub fn inlet_nomograph_coeffs(
     if inlet_type != 0 {
         return match (shape, inlet_type) {
             (CulvertShape::Circular, 1) => (0.0098, 2.0, 0.0398, 0.67),
-            (CulvertShape::Circular, 2) => (0.0018, 2.0, 0.0292, 0.74),
+            (CulvertShape::Circular, 2) => (0.0078, 2.0, 0.0292, 0.74),
             (CulvertShape::Circular, 3) => (0.0023, 2.0, 0.0317, 0.715),
             (CulvertShape::Circular, 4) => (0.0340, 1.5, 0.0553, 0.54),
             (CulvertShape::Box, 10) => (0.061, 0.75, 0.0400, 0.80),
@@ -1208,7 +1213,7 @@ pub fn inlet_nomograph_coeffs(
     match shape {
         CulvertShape::Circular => {
             if entrance_loss_coeff <= 0.2 {
-                (0.0018, 2.0, 0.0292, 0.74)
+                (0.0078, 2.0, 0.0292, 0.74)
             } else {
                 (0.0098, 2.0, 0.0398, 0.67)
             }
@@ -1240,7 +1245,7 @@ pub fn fhwa_nomograph_coeffs(chart: i32, scale: i32) -> Option<(f64, f64, f64, f
     match (chart, scale) {
         // Chart 1 (Circular Concrete Pipe)
         (1, 1) => Some((0.0098, 2.00, 0.0398, 0.67, false)),
-        (1, 2) => Some((0.0018, 2.00, 0.0292, 0.74, false)),
+        (1, 2) => Some((0.0078, 2.00, 0.0292, 0.74, false)),
         (1, 3) => Some((0.0045, 2.00, 0.0317, 0.69, false)),
 
         // Chart 2 (Circular CMP)
@@ -1345,6 +1350,7 @@ struct BarrelSolveInternal {
     wsel: f64,
     wsel_inlet: f64,
     wsel_outlet: f64,
+    inlet_superseded: bool,
     barrel_depth_ft: f64,
     barrel_velocity_ft: f64,
     barrel_froude: f64,
@@ -1810,6 +1816,342 @@ fn solve_gvf_step(
     best_y2
 }
 
+fn barrel_friction_slope(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    y: f64,
+    db: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+) -> f64 {
+    let y_clamped = y.min(geom.rise);
+    let area = geom.effective_area(y_clamped, db);
+    let p = geom.effective_perimeter(y_clamped, db);
+    let r = if p > 1e-9 { area / p } else { 0.0 };
+    let n = geom.composite_n(y_clamped, db, n_top, n_bottom, depth_bottom_n);
+    let k = if n > 1e-9 && r > 0.0 {
+        (1.486 / n) * area * r.powf(2.0 / 3.0)
+    } else {
+        0.0
+    };
+    if k > 1e-9 {
+        (q_cfs / k).powi(2)
+    } else {
+        0.0
+    }
+}
+
+fn barrel_velocity_head(geom: &CulvertGeometry, q_cfs: f64, y: f64, db: f64) -> f64 {
+    let area = geom.effective_area(y.min(geom.rise), db);
+    if area > 1e-9 {
+        let v = q_cfs / area;
+        (v * v) / (2.0 * G_ENGLISH)
+    } else {
+        0.0
+    }
+}
+
+/// HEC-RAS `C_OUTLET` / `C_DPTH_O` / `C_BCKWTR` / `C_FULL` outlet-control solver.
+///
+/// Uses the direct-step method (`dy = 0.02 ft`) upstream from the outlet depth to the inlet,
+/// switching to full-barrel pressure flow (`C_FULL`) when the open-channel profile reaches the
+/// crown (`y + dy > rise`) or switching from pressurized to open-channel flow when a steep
+/// barrel's HGL drops below the crown.
+fn compute_gvf_outlet_control_detailed(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+    depth_blocked: f64,
+    tw_ft: f64,
+    z_down_ft: f64,
+    z_up_ft: f64,
+    len_ft: f64,
+    yc: f64,
+    entrance_loss_coeff: f64,
+    exit_loss_coeff: f64,
+    ds_vel_hd: f64,
+    us_vel_hd: f64,
+) -> (f64, bool) {
+    const DIRECT_STEP_DY_FT: f64 = 0.02;
+
+    let rise = geom.rise;
+    let db = depth_blocked.min(rise);
+    let tw_depth = tw_ft - z_down_ft;
+    let hv_full = barrel_velocity_head(geom, q_cfs, rise, db);
+    let sf_full = barrel_friction_slope(geom, q_cfs, rise, db, n_top, n_bottom, depth_bottom_n);
+    let s_bed = (z_up_ft - z_down_ft) / len_ft.max(1e-9);
+
+    let sf_at = |y: f64| barrel_friction_slope(geom, q_cfs, y, db, n_top, n_bottom, depth_bottom_n);
+    let hv_at = |y: f64| barrel_velocity_head(geom, q_cfs, y, db);
+
+    // 1. Downstream starting depth & energy (HEC-RAS C_OUTLET / C_DPTH_O)
+    let (mut y_curr, mut is_full, mut eg_curr) = if tw_depth >= rise {
+        let eg = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+        (rise, true, eg)
+    } else if yc >= rise {
+        let eg_free = z_down_ft + rise + hv_full;
+        let eg_tw = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+        (rise, true, eg_free.max(eg_tw))
+    } else if tw_depth >= yc {
+        let exit_res = |y: f64| -> f64 {
+            let hv = hv_at(y);
+            (z_down_ft + y + hv)
+                - (tw_ft + ds_vel_hd + exit_loss_coeff * (hv - ds_vel_hd).max(0.0))
+        };
+        if exit_res(yc) >= 0.0 {
+            (yc, false, z_down_ft + yc + hv_at(yc))
+        } else if exit_res(rise) <= 0.0 {
+            let eg = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+            (rise, true, eg)
+        } else {
+            let mut lo = yc;
+            let mut hi = rise;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if exit_res(mid) < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let y_o = 0.5 * (lo + hi);
+            (y_o, false, z_down_ft + y_o + hv_at(y_o))
+        }
+    } else {
+        (yc, false, z_down_ft + yc + hv_at(yc))
+    };
+
+    let mut went_full = is_full;
+    let mut x = 0.0;
+
+    // 2. If pressurized at outlet, advance full-flow HGL until inlet or crown break
+    if is_full {
+        let eg_at_inlet = eg_curr + len_ft * sf_full;
+        let hgl_at_inlet = eg_at_inlet - z_up_ft - hv_full;
+        if hgl_at_inlet >= rise {
+            eg_curr = eg_at_inlet;
+            x = len_ft;
+        } else {
+            let hgl_start = eg_curr - z_down_ft - hv_full;
+            let dhgl = (hgl_start - hgl_at_inlet).max(1e-12);
+            let frac_full = ((hgl_start - rise) / dhgl).clamp(0.0, 1.0);
+            x = frac_full * len_ft;
+            is_full = false;
+            y_curr = rise;
+            eg_curr = (z_down_ft + s_bed * x) + rise + hv_full;
+        }
+    }
+
+    // 3. Open-channel direct step upstream (HEC-RAS C_BCKWTR) from x toward len_ft
+    if !is_full && x < len_ft - 1e-9 {
+        let mut iter = 0usize;
+        let max_iter = ((rise / DIRECT_STEP_DY_FT).ceil() as usize + 64).min(5000);
+        while x < len_ft - 1e-9 && iter < max_iter {
+            iter += 1;
+            let sf1 = sf_at(y_curr);
+            let s_diff = sf1 - s_bed;
+
+            // At normal depth (sf == s_bed), depth stays constant to the inlet.
+            if s_diff.abs() <= 1e-12 {
+                eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                break;
+            }
+
+            if s_diff > 0.0 {
+                // Depth rises upstream (M2 / M1 below normal depth)
+                let y_next = y_curr + DIRECT_STEP_DY_FT;
+                if y_next > rise {
+                    // HEC-RAS C_BCKWTR stops stepping once y + dy exceeds the crown and
+                    // switches the remaining length (len_ft - x) to C_FULL.
+                    let z_trans = z_down_ft + s_bed * x;
+                    let len_full = (len_ft - x).max(0.0);
+                    eg_curr = (z_trans + rise + hv_full) + len_full * sf_full;
+                    is_full = true;
+                    went_full = true;
+                    y_curr = rise;
+                    break;
+                }
+                let sf2 = sf_at(y_next);
+                let sf_avg = 0.5 * (sf1 + sf2);
+                let denom = sf_avg - s_bed;
+                if denom <= 1e-12 {
+                    // Normal depth lies in [y_curr, y_next]; profile approaches it asymptotically.
+                    let mut lo = y_curr;
+                    let mut hi = y_next;
+                    for _ in 0..32 {
+                        let mid = 0.5 * (lo + hi);
+                        if sf_at(mid) > s_bed {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    y_curr = 0.5 * (lo + hi);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                let e1 = y_curr + hv_at(y_curr);
+                let e2 = y_next + hv_at(y_next);
+                let dx_step = (e2 - e1) / denom;
+                if dx_step <= 0.0 {
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                if x + dx_step >= len_ft {
+                    let frac = ((len_ft - x) / dx_step).clamp(0.0, 1.0);
+                    y_curr += frac * (y_next - y_curr);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                x += dx_step;
+                y_curr = y_next;
+                eg_curr = (z_down_ft + s_bed * x) + y_curr + hv_at(y_curr);
+            } else {
+                // Depth falls upstream (M1 / S1 above normal depth)
+                if y_curr <= yc + 1e-9 {
+                    // At critical depth on a steep barrel: subcritical backwater cannot propagate upstream.
+                    return (z_down_ft, went_full);
+                }
+                let y_next = (y_curr - DIRECT_STEP_DY_FT).max(yc);
+                let sf2 = sf_at(y_next);
+                let sf_avg = 0.5 * (sf1 + sf2);
+                let denom = sf_avg - s_bed; // negative when falling
+                if denom >= -1e-12 {
+                    // Normal depth lies in [y_next, y_curr]; profile approaches it asymptotically.
+                    let mut lo = y_next;
+                    let mut hi = y_curr;
+                    for _ in 0..32 {
+                        let mid = 0.5 * (lo + hi);
+                        if sf_at(mid) > s_bed {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    y_curr = 0.5 * (lo + hi);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                let e1 = y_curr + hv_at(y_curr);
+                let e2 = y_next + hv_at(y_next);
+                let dx_step = (e2 - e1) / denom; // neg / neg > 0
+                if dx_step <= 0.0 {
+                    return (z_down_ft, went_full);
+                }
+                if x + dx_step >= len_ft {
+                    let frac = ((len_ft - x) / dx_step).clamp(0.0, 1.0);
+                    y_curr += frac * (y_next - y_curr);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                x += dx_step;
+                y_curr = y_next;
+                eg_curr = (z_down_ft + s_bed * x) + y_curr + hv_at(y_curr);
+                if y_curr <= yc + 1e-9 {
+                    return (z_down_ft, went_full);
+                }
+            }
+        }
+    }
+
+    let v_inlet_hd = if is_full {
+        hv_full
+    } else {
+        hv_at(y_curr)
+    };
+    let he = entrance_loss_coeff * v_inlet_hd;
+    let eg_inlet = eg_curr + he;
+    let wsel_outlet = eg_inlet - us_vel_hd;
+    (wsel_outlet, went_full)
+}
+
+/// HEC-RAS Ch. 6 (`C_I_SUP`) full-barrel supercritical stability ("burp") check.
+///
+/// When outlet-control backwater fills the barrel (`went_full_outlet`) yet the inlet-control
+/// equation predicts a higher headwater energy, HEC-RAS checks whether the contracted
+/// supercritical jet behind the entrance can stay supercritical all the way through the barrel.
+/// If `HW / D <= 1.5`, or if the supercritical M3 profile reaches critical depth before the
+/// outlet (`L_M3 <= L - D`), the air pocket is swept out ("burps") and full-barrel outlet
+/// control governs.
+fn inlet_control_burps_to_full_outlet(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+    db_ft: f64,
+    z_up_ft: f64,
+    z_down_ft: f64,
+    len_ft: f64,
+    yc: f64,
+    entrance_loss_coeff: f64,
+    eg_inlet_ft: f64,
+) -> bool {
+    let rise = geom.rise;
+    let d_eff = (rise - db_ft).max(0.01);
+    let hw_inlet = eg_inlet_ft - (z_up_ft + db_ft);
+    if hw_inlet / d_eff <= 1.5 {
+        return true;
+    }
+    if len_ft <= rise || yc <= db_ft + 1e-6 || yc >= rise {
+        return false;
+    }
+
+    let s0 = (z_up_ft - z_down_ft) / len_ft.max(1e-9);
+    let hv_full = barrel_velocity_head(geom, q_cfs, rise, db_ft);
+    // Specific energy at the vena contracta (~1 diameter downstream of entrance)
+    let e_vc = (eg_inlet_ft - z_up_ft) - entrance_loss_coeff * hv_full + s0 * rise;
+    let e_crit = yc + barrel_velocity_head(geom, q_cfs, yc, db_ft);
+    if e_vc <= e_crit {
+        return true;
+    }
+
+    // Solve for supercritical depth y_vc in (db_ft, yc) matching e_vc
+    let mut lo = db_ft + 1e-5;
+    let mut hi = yc;
+    for _ in 0..52 {
+        let mid = 0.5 * (lo + hi);
+        let e_mid = mid + barrel_velocity_head(geom, q_cfs, mid, db_ft);
+        if e_mid > e_vc {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let y_vc = 0.5 * (lo + hi);
+
+    // Direct-step supercritical M3 integration from y_vc up to yc
+    let steps = 80usize;
+    let dy = (yc - y_vc) / steps as f64;
+    let avail_len = len_ft - rise;
+    let mut l_m3 = 0.0;
+    for i in 0..steps {
+        let ya = y_vc + (i as f64) * dy;
+        let yb = y_vc + ((i + 1) as f64) * dy;
+        let ea = ya + barrel_velocity_head(geom, q_cfs, ya, db_ft);
+        let eb = yb + barrel_velocity_head(geom, q_cfs, yb, db_ft);
+        let sfa = barrel_friction_slope(geom, q_cfs, ya, db_ft, n_top, n_bottom, depth_bottom_n);
+        let sfb = barrel_friction_slope(geom, q_cfs, yb, db_ft, n_top, n_bottom, depth_bottom_n);
+        let sf_avg = 0.5 * (sfa + sfb);
+        // On steep barrels where S0 >= sf_avg, the supercritical profile does not decelerate to yc.
+        if s0 >= sf_avg - 1e-12 {
+            return false;
+        }
+        let dx = (eb - ea) / (s0 - sf_avg);
+        if dx <= 0.0 {
+            return false;
+        }
+        l_m3 += dx;
+        if l_m3 > avail_len {
+            return false;
+        }
+    }
+    l_m3 <= avail_len
+}
+
 fn compute_gvf_outlet_control(
     geom: &CulvertGeometry,
     q_cfs: f64,
@@ -1827,99 +2169,24 @@ fn compute_gvf_outlet_control(
     ds_vel_hd: f64,
     us_vel_hd: f64,
 ) -> f64 {
-    let rise = geom.rise;
-    let db = depth_blocked.min(rise);
-    let tw_depth = tw_ft - z_down_ft;
-    
-    let (mut y_start, mut is_full) = if tw_depth >= rise {
-        (rise, true)
-    } else {
-        (tw_depth.max(yc).min(rise), false)
-    };
-
-    let area_exit = geom.effective_area(y_start, db);
-    let v_exit = if area_exit > 1e-9 { q_cfs / area_exit } else { 0.0 };
-    let v_exit_hd = (v_exit * v_exit) / (2.0 * G_ENGLISH);
-    
-    let eg_start = if is_full {
-        tw_ft + ds_vel_hd + exit_loss_coeff * (v_exit_hd - ds_vel_hd).max(0.0)
-    } else if tw_depth >= yc {
-        tw_ft + ds_vel_hd + exit_loss_coeff * (v_exit_hd - ds_vel_hd).max(0.0)
-    } else {
-        z_down_ft + y_start + v_exit_hd
-    };
-
-    let n_steps = 10;
-    let dx = len_ft / n_steps as f64;
-    let mut y_curr = y_start;
-    let mut eg_curr = eg_start;
-
-    for i in 0..n_steps {
-        let z_i = z_down_ft + (i as f64) * (z_up_ft - z_down_ft) / n_steps as f64;
-        let z_ip1 = z_down_ft + ((i + 1) as f64) * (z_up_ft - z_down_ft) / n_steps as f64;
-
-        if is_full {
-            let area_full = geom.effective_area(rise, db);
-            let p_full = geom.effective_perimeter(rise, db);
-            let r_full = if p_full > 1e-9 { area_full / p_full } else { 0.0 };
-            let n_full = geom.composite_n(rise, db, n_top, n_bottom, depth_bottom_n);
-            let k_full = if n_full > 1e-9 && r_full > 0.0 {
-                (1.486 / n_full) * area_full * r_full.powf(2.0 / 3.0)
-            } else {
-                0.0
-            };
-            let sf_full = if k_full > 1e-9 { (q_cfs / k_full).powi(2) } else { 0.0 };
-            eg_curr += dx * sf_full; 
-            
-            let hgl_depth = eg_curr - z_ip1 - (q_cfs * q_cfs) / (2.0 * G_ENGLISH * area_full * area_full);
-            if hgl_depth < rise {
-                is_full = false;
-                y_curr = hgl_depth.max(db);
-            } else {
-                y_curr = rise;
-            }
-        } else {
-            let y_next = solve_gvf_step(
-                geom,
-                q_cfs,
-                n_top,
-                n_bottom,
-                depth_bottom_n,
-                depth_blocked,
-                y_curr,
-                z_i,
-                z_ip1,
-                dx,
-                true,
-                yc,
-            );
-            if y_next <= yc + 1e-4 && yc <= rise {
-                return z_down_ft; // Subcritical GVF profile drew down to critical depth; wave cannot propagate upstream
-            }
-            y_curr = y_next;
-
-            if y_curr >= rise {
-                is_full = true;
-                let area_full = geom.effective_area(rise, db);
-                let v_full = q_cfs / area_full;
-                let hv_full = (v_full * v_full) / (2.0 * G_ENGLISH);
-                eg_curr = y_curr + z_ip1 + hv_full;
-            } else {
-                let area_curr = geom.effective_area(y_curr, db);
-                let v_curr = if area_curr > 1e-9 { q_cfs / area_curr } else { 0.0 };
-                let hv_curr = (v_curr * v_curr) / (2.0 * G_ENGLISH);
-                eg_curr = y_curr + z_ip1 + hv_curr;
-            }
-        }
-    }
-
-    let area_inlet = geom.effective_area(y_curr, db);
-    let v_inlet = if area_inlet > 1e-9 { q_cfs / area_inlet } else { 0.0 };
-    let v_inlet_hd = (v_inlet * v_inlet) / (2.0 * G_ENGLISH);
-    let he = entrance_loss_coeff * v_inlet_hd;
-    let eg_inlet = eg_curr + he;
-    let wsel_outlet = eg_inlet - us_vel_hd;
-    wsel_outlet
+    compute_gvf_outlet_control_detailed(
+        geom,
+        q_cfs,
+        n_top,
+        n_bottom,
+        depth_bottom_n,
+        depth_blocked,
+        tw_ft,
+        z_down_ft,
+        z_up_ft,
+        len_ft,
+        yc,
+        entrance_loss_coeff,
+        exit_loss_coeff,
+        ds_vel_hd,
+        us_vel_hd,
+    )
+    .0
 }
 
 fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelSolveInternal {
@@ -2066,7 +2333,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     // Inlet control gives an energy level. Turn it into a water level, as for outlet control.
     wsel_inlet -= us_vel_hd;
 
-    let wsel_outlet = compute_gvf_outlet_control(
+    let (wsel_outlet, went_full_outlet) = compute_gvf_outlet_control_detailed(
         &geom,
         q_cfs,
         params.roughness_n,
@@ -2084,7 +2351,29 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
         us_vel_hd,
     );
 
-    let wsel_up_ft = wsel_inlet.max(wsel_outlet);
+    let eg_inlet_ft = wsel_inlet + us_vel_hd;
+    let inlet_superseded = went_full_outlet
+        && wsel_inlet > wsel_outlet
+        && inlet_control_burps_to_full_outlet(
+            &geom,
+            q_cfs,
+            params.roughness_n,
+            params.manning_n_bottom,
+            dbn_ft,
+            db_ft,
+            z_up_ft,
+            z_down_ft,
+            len_ft,
+            yc,
+            params.entrance_loss_coeff,
+            eg_inlet_ft,
+        );
+
+    let wsel_up_ft = if inlet_superseded {
+        wsel_outlet
+    } else {
+        wsel_inlet.max(wsel_outlet)
+    };
 
     let wsel_user = if params.units == UnitSystem::Metric {
         wsel_up_ft * FT_TO_M
@@ -2122,6 +2411,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
         wsel: wsel_user,
         wsel_inlet: wsel_inlet_user,
         wsel_outlet: wsel_outlet_user,
+        inlet_superseded,
         barrel_depth_ft: y_barrel,
         barrel_velocity_ft: v_barrel,
         barrel_froude,
@@ -2129,7 +2419,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
 }
 
 fn barrel_control_type(barrel: &BarrelSolveInternal) -> String {
-    if barrel.wsel_inlet >= barrel.wsel_outlet - 1e-6 {
+    if !barrel.inlet_superseded && barrel.wsel_inlet >= barrel.wsel_outlet - 1e-6 {
         "inlet".to_string()
     } else {
         "outlet".to_string()

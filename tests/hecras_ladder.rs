@@ -6120,3 +6120,216 @@ fn audit_m6_a12_high_elevation_real4_jitter_band() {
         }
     }
 }
+
+/// Shared builder for Stage C ladder culvert reaches matching `verification/ladder/models.py::_build_c_culvert_case`.
+fn build_stage_c_culvert_inputs(
+    s0: f64,
+    bridge_span_len: f64,
+    open_left: f64,
+    open_right: f64,
+    crest_offset: f64,
+    dn_type: i32,
+    dn_val: f64,
+    q: f64,
+    shape_type: i32,
+    rise: f64,
+    span: f64,
+    length: f64,
+    roughness_n: f64,
+    ke: f64,
+    kexit: f64,
+    chart: i32,
+    scale: i32,
+    z_up_rel: f64,
+    z_down_rel: f64,
+) -> SteadyInputs {
+    let reach_lengths: [(f64, f64, f64); 10] = [
+        (440.0, 400.0, 360.0),
+        (430.0, 400.0, 370.0),
+        (220.0, 200.0, 180.0),
+        (bridge_span_len, bridge_span_len, bridge_span_len),
+        (260.0, 250.0, 240.0),
+        (340.0, 320.0, 300.0),
+        (300.0, 320.0, 340.0),
+        (310.0, 310.0, 310.0),
+        (330.0, 320.0, 310.0),
+        (0.0, 0.0, 0.0),
+    ];
+    let n_sec = reach_lengths.len();
+    let mut ch_dists = vec![0.0; n_sec];
+    let mut inverts = vec![10.0; n_sec];
+    for k in (0..n_sec - 1).rev() {
+        let l_ch = reach_lengths[k].1;
+        ch_dists[k] = ch_dists[k + 1] + l_ch;
+        inverts[k] = inverts[k + 1] + s0 * l_ch;
+    }
+    let z_br = (0.5 * (inverts[3] + inverts[4]) * 1e4).round() / 1e4;
+    let z_hi = ((z_br + crest_offset) * 1e4).round() / 1e4;
+    let ineff_trig = ((z_hi - 0.5) * 1e4).round() / 1e4;
+
+    let mut sections = Vec::with_capacity(n_sec);
+    for k in 0..n_sec {
+        let z0 = (inverts[k] * 1e4).round() / 1e4;
+        let x = vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0];
+        let y = vec![
+            ((z0 + 60.0) * 1e4).round() / 1e4,
+            ((z0 + 6.5) * 1e4).round() / 1e4,
+            ((z0 + 5.0) * 1e4).round() / 1e4,
+            z0,
+            z0,
+            ((z0 + 5.0) * 1e4).round() / 1e4,
+            ((z0 + 7.0) * 1e4).round() / 1e4,
+            ((z0 + 60.0) * 1e4).round() / 1e4,
+        ];
+        let (exp, contr) = if (2..=4).contains(&k) { (0.5, 0.3) } else { (0.3, 0.1) };
+        let ineff = if k == 3 || k == 4 {
+            Some(IneffectiveFlowAreas {
+                left_blocks: vec![IneffectiveBlock {
+                    station: open_left,
+                    elevation: ineff_trig,
+                    start: None,
+                    permanent: false,
+                }],
+                right_blocks: vec![IneffectiveBlock {
+                    station: open_right,
+                    elevation: ineff_trig,
+                    start: None,
+                    permanent: false,
+                }],
+            })
+        } else {
+            None
+        };
+        sections.push(CrossSection {
+            station: ch_dists[k].round(),
+            x,
+            y,
+            n_stations: vec![0.0, 140.0, 184.0],
+            n_values: vec![0.080, 0.032, 0.060],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            coeff_contraction: Some(contr),
+            coeff_expansion: Some(exp),
+            ineffective_flow_areas: ineff,
+            ..Default::default()
+        });
+    }
+
+    let mut inputs = SteadyInputs::default();
+    inputs.cross_sections = sections;
+    inputs.flow_rate = q;
+    inputs.reach_lengths_left = Some(reach_lengths.iter().map(|r| r.0).collect());
+    inputs.reach_lengths_right = Some(reach_lengths.iter().map(|r| r.2).collect());
+    inputs.downstream_bc_type = Some(dn_type);
+    if dn_type == 0 {
+        inputs.downstream_wsel = Some(dn_val);
+    } else if dn_type == 2 {
+        inputs.downstream_bc_slope = Some(dn_val);
+    }
+    inputs.std_step_tol = Some(0.0001);
+    inputs.critical_tol = Some(0.0001);
+    inputs.max_std_step_trials = Some(40);
+    inputs.culvert_stations = Some(vec![0.5 * (ch_dists[3].round() + ch_dists[4].round())]);
+    inputs.culvert_approach_reach_stations = Some(vec![ch_dists[3].round()]);
+    inputs.culvert_departure_reach_stations = Some(vec![ch_dists[4].round()]);
+    inputs.culvert_shape_types = Some(vec![shape_type]);
+    inputs.culvert_rises = Some(vec![rise]);
+    inputs.culvert_spans = Some(vec![span]);
+    inputs.culvert_lengths = Some(vec![length]);
+    inputs.culvert_roughness_ns = Some(vec![roughness_n]);
+    inputs.culvert_entrance_loss_coeffs = Some(vec![ke]);
+    inputs.culvert_exit_loss_coeffs = Some(vec![kexit]);
+    inputs.culvert_chart_numbers = Some(vec![chart]);
+    inputs.culvert_scale_numbers = Some(vec![scale]);
+    inputs.culvert_z_ups = Some(vec![((z_br + z_up_rel) * 1e4).round() / 1e4]);
+    inputs.culvert_z_downs = Some(vec![((z_br + z_down_rel) * 1e4).round() / 1e4]);
+    inputs.culvert_barrels = Some(vec![1]);
+    inputs.culvert_crest_elevs = Some(vec![z_hi]);
+    inputs.culvert_weir_coeffs = Some(vec![2.6]);
+    inputs.culvert_roadway_stations = Some(vec![vec![0.0, 120.0, 140.0, 184.0, 204.0, 384.0]]);
+    inputs.culvert_roadway_elevations = Some(vec![vec![z_hi; 6]]);
+    inputs
+}
+
+/// Stage C01: One circular pipe under outlet control (partly full, submerged full, and high-friction
+/// CMP transitioning from partly full to full with HEC-RAS `C_BCKWTR` + `C_FULL` + `C_I_SUP` burp).
+#[test]
+fn ladder_c01_circular_outlet_control() {
+    // 1. lad_C01_circ_outlet_partly_full (Concrete D=6 ft, Chart 1 Scale 1)
+    let pf_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [14.1904, 14.1818, 14.1745, 14.1700, 14.0199, 14.0161, 14.0113, 14.0070, 14.0034, 14.0000]),
+        (80.0, [14.7002, 14.6797, 14.6618, 14.6492, 14.0775, 14.0629, 14.0445, 14.0279, 14.0134, 14.0000]),
+        (130.0, [15.6111, 15.5864, 15.5643, 15.5446, 14.1939, 14.1594, 14.1142, 14.0725, 14.0353, 14.0000]),
+        (190.0, [16.8132, 16.7939, 16.7770, 16.7515, 14.3800, 14.3178, 14.2324, 14.1506, 14.0747, 14.0000]),
+        (260.0, [18.2099, 18.2003, 18.1919, 18.1571, 14.6335, 14.5409, 14.4061, 14.2704, 14.1379, 14.0000]),
+    ];
+    for &(q, expected) in pf_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 14.0, q,
+            0, 6.0, 6.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 partly_full Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C01_circ_outlet_full (Concrete D=5 ft, Chart 1 Scale 2, K=0.0078)
+    let full_cases: &[(f64, [f64; 10])] = &[
+        (60.0, [17.7342, 17.7334, 17.7327, 17.7305, 17.5016, 17.5016, 17.5012, 17.5007, 17.5003, 17.5000]),
+        (120.0, [18.4340, 18.4323, 18.4309, 18.4233, 17.5064, 17.5066, 17.5046, 17.5029, 17.5014, 17.5000]),
+        (180.0, [19.5965, 19.5950, 19.5937, 19.5806, 17.5143, 17.5147, 17.5103, 17.5064, 17.5031, 17.5000]),
+        (240.0, [21.2222, 21.2213, 21.2205, 21.2038, 17.5252, 17.5261, 17.5183, 17.5114, 17.5055, 17.5000]),
+        (320.0, [24.1118, 24.1114, 24.1110, 24.0927, 17.5442, 17.5460, 17.5325, 17.5203, 17.5098, 17.5000]),
+    ];
+    for &(q, expected) in full_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 100.0, 149.5, 174.5, 30.0, 0, 17.5, q,
+            0, 5.0, 5.0, 80.0, 0.015, 0.2, 1.0, 1, 2, 0.08, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 full Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C01_circ_outlet_cmp (CMP D=6 ft, Chart 2 Scale 3, including went-full transition)
+    let cmp_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [15.6198, 15.6171, 15.6147, 15.6128, 15.5058, 15.5048, 15.5033, 15.5021, 15.5010, 15.5000]),
+        (90.0, [16.0822, 16.0724, 16.0640, 16.0562, 15.5292, 15.5241, 15.5168, 15.5104, 15.5049, 15.5000]),
+        (150.0, [16.9970, 16.9846, 16.9741, 16.9584, 15.5796, 15.5659, 15.5462, 15.5287, 15.5137, 15.5000]),
+        (220.0, [18.4148, 18.4079, 18.4020, 18.3775, 15.6659, 15.6382, 15.5976, 15.5611, 15.5294, 15.5000]),
+        (300.0, [20.7083, 20.7061, 20.7042, 20.6765, 15.7931, 15.7467, 15.6767, 15.6120, 15.5544, 15.5000]),
+    ];
+    for &(q, expected) in cmp_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0005, 90.0, 149.0, 175.0, 30.0, 0, 15.5, q,
+            0, 6.0, 6.0, 70.0, 0.024, 0.9, 1.0, 2, 3, 0.14, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 cmp Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 4. C_I_SUP full-barrel burp check at Q=381 cfs on CMP (inlet EG > outlet EG, M3 hits yc inside L-D)
+    let inp_burp = build_stage_c_culvert_inputs(
+        0.0005, 90.0, 149.0, 175.0, 30.0, 0, 15.5, 381.0,
+        0, 6.0, 6.0, 70.0, 0.024, 0.9, 1.0, 2, 3, 0.14, 0.0,
+    );
+    let res_burp = solve_steady(&inp_burp);
+    assert!(
+        (res_burp.wsel[3] - 23.740).abs() <= 0.01,
+        "C01 cmp C_I_SUP burp Q=381 RS 1610: got {:.4} vs HEC-RAS 23.740",
+        res_burp.wsel[3]
+    );
+}

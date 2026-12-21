@@ -38,7 +38,7 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B13 | Skewed bridge | Deck and pier skew.
 
 ## C. Culverts
-- [ ] C01 | One circular pipe, outlet control | Full and partly full.
+- [x] C01 | One circular pipe, outlet control | Full and partly full.
 - [ ] C02 | One circular pipe, inlet control | Low and high headwater.
 - [ ] C03 | Box culvert | Inlet and outlet control, two entrance types.
 - [ ] C04 | Several barrels and sizes | Flow divided between them.
