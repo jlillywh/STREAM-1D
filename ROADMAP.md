@@ -10,9 +10,9 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 ## Current State
 
 - **Main Branch (`main`):** PR #71 (`https://github.com/jlillywh/STREAM-1D/pull/71`) **merged into `main`** at **`bbfd899`** (`bbfd899edfd33d68e5e8ab735a0dd45f0c452fd2`) after all 4 GitHub CI checks passed — landing Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), Engine Audit HIGH (`H-1`–`H-4`), and Engine Audit MEDIUM (`M-1`–`M-7`).
-- **Active Engine Branch (`night/ladder`):** Local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse, `b140549` Stage C docs, `97e5212` D03 lateral weir, `7835e65` E01/E02 junctions, `613eabc` Stage E docs, `bc7867a` F03 Class C bridge exit, `bd5b644` F01 exact WSPRO `L_av < L_opt` + approach-panel conveyance, `c305c4f` F03 Wailupe pressure-fallback / supercritical escape / post-levee `CRIT_SEC`; local only, not pushed). Verified: `507/507` `--lib`, `45/45` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `1/1` `baldeagle_regression_verification`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py` (wheel rebuilt via `maturin develop --release`), and `.agy/limits.py da65671 HEAD` `lowered 127, raised 0`.
+- **Active Engine Branch (`night/ladder`):** Local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse, `97e5212` D03, `7835e65` E01/E02, `bc7867a` F03 Class C exit, `bd5b644` F01 WSPRO `L_av < L_opt` + Section 4 panel conveyance, `c305c4f` F03 Wailupe pressure fallback / supercritical escapes / post-levee `CRIT_SEC`, `a83942b` C02/C03/C06 HEC-RAS 7.0.2 culvert parity + Beaver P3 fix, `2185a91` D01/D02 inline weirs & gates HEC-RAS 7.0.2 parity). All `40/40` synthetic ladder steps (`A00`–`E02`, `866/866` base profiles `<= 0.01 ft`) complete and `.agy/limits.py da65671 HEAD` `lowered 127, raised 0`.
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (9 local commits `c7a512e3`..`0e3df958`, not pushed; includes `.g01` culvert shape code mapping fix + regression test; WASM rebuilt to `API_VERSION=43`; `axe-core` dark+light 0 serious/critical violations; `run_release_audit.mjs` npm+pip audit; Node + 44/44 Django + live Puppeteer UI tests PASS). Left `/home/jason/Lillywhite_Consulting`, stale `/home/jason/Lillywhite_Consulting-stream1d`, and `fix/site-security` files (`views.py`, `views_agent.py`, `geotiff_reader.py`, `package.json`, share-page/CSP) untouched; next web release should use version **`1.16`** (`fix/site-security` uses `1.15`).
+- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (9 local commits `c7a512e3`..`0e3df958`, clean & frozen for site-wide release; includes `.g01` culvert shape code mapping fix + regression test; WASM rebuilt to `API_VERSION=43`; `axe-core` dark+light 0 serious/critical violations; `run_release_audit.mjs` npm+pip audit; Node + 44/44 Django + live Puppeteer UI tests PASS). Stale worktree `/home/jason/Lillywhite_Consulting-stream1d` archived to `origin/archive/stream1d-import-settings` and removed (Q5). Next web release reserves version **`1.16`** (`fix/site-security` uses `1.15`).
 
 ## Done
 
@@ -63,13 +63,14 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - `6ce555c` — **H-4 Option A**: Finalized default-tolerance gate on `lad_deftol_A13_slope_and_ce` P3 RS 720 against tight-tol exact root (`30.4396 ft`)
 - `bbfd899` — **PR #71 merged into `main`** (`4/4` CI checks green)
 
-### Stage C — Culverts (Partial, local on `night/ladder`)
+### Stage C — Culverts (`6/6` steps COMPLETE on `night/ladder`)
 - `9f79947` — **C01** (`EXIT 0`): One circular pipe, outlet control (full & partly full, `15/15` base + `45/45` unseen + `626/626` earlier `<= 0.01 ft`). Implemented HEC-RAS `C_OUTLET`/`C_BCKWTR` `dy = 0.02 ft` direct step, `C_I_SUP` full-barrel burp check, and Chart 1 Scale 2 `K = 0.0078` fix.
-- `feaf2ff` — **C04, C05 & C06-Ellipse** (`C04` & `C05` `EXIT 0`): Multi-barrel flow split (`15/15` base `<= 0.0009 ft` + `45/45` unseen), road overtopping (`15/15` base `<= 0.0050 ft` + `45/45` unseen via `crest_above_ground` collinear clipping, `B_WEIR` midpoint head + `effective_weir_submergence`, and two-pass `C_I_SUP`), and exact analytical `CulvertShape::Elliptical` (`P1–P4 <= 0.0006 ft`).
+- `a83942b` — **C02, C03 & C06** (`EXIT 0` all 3 gates, CEO Q1–Q3): Circular inlet control (`15/15` base + `45/45` unseen), box culvert inlet & outlet (`15/15` base + `45/45` unseen), and all other shapes — Ellipse, PipeArch (AISI 3-arc table), Arch (semi-ellipse `pi/4*W*D`) (`15/15` base + `45/45` unseen, `781/781` earlier, `75/85` sweep). Added HEC-RAS 7.0.2 steep-barrel `C_OUTLET` default with opt-in `use_hds5_steep_inlet_handover`, equal-area vena contracta `Cc = 0.72` `C_I_SUP` burp, updated stale `circular_multi_barrel_2x36in` fixture (`33.623 -> 33.679 ft`), and fixed Beaver Creek P3 non-permanent ineffective trigger check in `four_section.rs`.
+- `feaf2ff` — **C04 & C05** (`EXIT 0`): Multi-barrel flow split (`15/15` base `<= 0.0009 ft` + `45/45` unseen) and road overtopping (`15/15` base `<= 0.0050 ft` + `45/45` unseen via `crest_above_ground` collinear clipping, `B_WEIR` midpoint head + `effective_weir_submergence`, and two-pass `C_I_SUP`).
 
-### Stage D — Inline and Lateral Structures (Partial, local on `night/ladder`)
+### Stage D — Inline and Lateral Structures (`3/3` steps COMPLETE on `night/ladder`)
+- `2185a91` — **D01 & D02** (`EXIT 0` both gates, CEO Q4): Inline weirs (broad-crested & ogee, free & submerged; `20/20` base `<= 0.005 ft` + `60/60` unseen) and inline gates (sluice & radial, single & multi-opening, free & submerged; `20/20` base `<= 0.009 ft` + `60/60` unseen + `826/826` earlier). Added full-section bounding faces, direct US->DS inline solve, HEC-RAS 7.0.2 19-point `OGEE_HEAD` + 23-point EM 1110-2-1603 Plate 3-5 `OGEE_SUBM`, upstream-energy submerged gate drop (`EG_us - WS_ds`), and updated Example 12 (`NIT.p01.hdf`) `inline_gates_1..7` to all 35 HEC-RAS 7.0.2 sections (`0.0002–0.0069 ft` mean, `0.0003–0.0117 ft` max, zero loosened limits).
 - `97e5212` — **D03** (`EXIT 0`): Lateral weir (WS head, EG head, multi-XS sloping/notched crest, left-bank unequal L/Ch/R reach lengths; `20/20` base `<= 0.0036 ft` & `<= 0.36%` lateral outflow + `60/60` unseen + `671/671` earlier).
-- **D01 & D02** (inline weirs & gates): Both already **proven `EXIT 0`** (`20/20` base `<= 0.009 ft` + `60/60` unseen + HEC-RAS 7.0.2 Example 12 `0.000–0.011 ft`) with our atomic inline-structure patch; intentionally held pending **CEO Q4** (1998 printed Example 12 fixture/unit test update).
 
 ### Stage E — Junctions (`2/2` steps COMPLETE, local on `night/ladder`)
 - `7835e65` — **E01** (`EXIT 0`): Two streams join, energy method (equal, unequal, and asymmetric-width backwater; `45/45` base reach-profiles `0.000 ft` + `135/135` unseen + `691/691` earlier).
@@ -93,17 +94,14 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Active
 
-1. **Stage C (`C02`, `C03`, `C06`) & Stage D (`D01`, `D02`) — Held on CEO Q1–Q4**:
-   - `C02` & `C03`: proven `EXIT 0` (`15/15` base `<= 0.0001 ft` + `45/45` unseen) with HEC-RAS steep-barrel `C_OUTLET`; held pending **CEO Q1**.
-   - `C06`: Ellipse `P1–P4 <= 0.0006 ft`; `Arch` & `PipeArch` geometry held pending **CEO Q3**.
-   - `D01` & `D02`: proven `EXIT 0` (`20/20` base `<= 0.009 ft` + `60/60` unseen + Example 12 7.0.2 `0.000–0.011 ft`); held pending **CEO Q4**.
-2. **Web companion (`feat/stream1d-web-next` -> release `1.16`)**: Rebase/merge after `fix/site-security` (`1.15`) lands, rebuild WASM with Stage F engine commits (`bd5b644`..`c305c4f`), and clear shared `npm`/`pip` Dependabot PRs.
+1. **Merge Stages C–F (`night/ladder` -> `main` via PR + CI):** Full release verification, PR creation, CI check, and merge to `main` (approved in batch `1c947cb2`).
+2. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Clean and frozen during site-wide release; next step after `fix/site-security` (`1.15`) lands is rebase/merge, WASM rebuild with Stages C–F engine commits, and clearing remaining `views.py` error-leak / template inline-script gaps.
 
 ## Next (Priority Order)
 
-1. **Land Stage C (`C02`/`C03`/`C06`) & Stage D (`D01`/`D02`)** immediately upon CEO sign-off on Q1–Q4.
-2. **Web companion (`feat/stream1d-web-next` -> release `1.16`)**: Rebase/merge after `fix/site-security` (`1.15`) lands, rebuild WASM with Stage C/D/E/F engine gains, and clear remaining `views.py` error-leak / template inline-script gaps.
-3. **Stage G / Unsteady parity**: Once steady ladder Stages C–F are merged to `main`, begin systematic unsteady parity gates.
+1. **Web companion (`feat/stream1d-web-next` -> release `1.16`):** Rebase/merge after `fix/site-security` (`1.15`) lands, rebuild WASM with Stage C/D/E/F engine gains, and clear remaining `views.py` error-leak / template inline-script gaps.
+2. **Stage G / Unsteady parity:** Systematic unsteady parity gates against HEC-RAS 7.0.2 after Stages C–F land on `main`.
+3. **Remaining Stage F edges:** Optional follow-up on the remaining F01/F02/F03 example project edges (`Napa 2.2x`, `Bogue Chitto 2.2x`, `Critical Creek 0.9x`, `Wailupe 1.2x P1 .6`).
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
@@ -120,8 +118,4 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-1. **Q1 (Stage C02/C03 — HEC-RAS vs HY-8 steep-barrel `C_OUTLET`):** On steep barrels (`S0 > Sc`), HEC-RAS `C_OUTLET` sets `DEPTH I = yc` and computes `EG_outlet = z_up + yc + (1 + Ke)*hv(yc)`, then takes `max(EG_inlet, EG_outlet)`, which exceeds FHWA HDS-5 Eq. 26 at low unsubmerged flows by `+0.12..0.70 ft`. Enabling it passes `C02` (`15/15` + `45/45`) and `C03` (`15/15` + `45/45`) at `0.0000 ft`, but flips 13 pre-existing STREAM-1D HY-8 unit tests + `box_inlet_flared_wingwalls`. **Choose Option A** (match HEC-RAS 7.0.2 & update those 13 HY-8 unit tests) or **Option B** (keep HY-8/HDS-5 & document the divergence)?
-2. **Q2 (Stage C01 — Stale 10-step culvert benchmark fixture):** `circular_multi_barrel_2x36in` in `tests/fixtures/culvert_point_benchmarks.json` (self-generated in `bb7c58f0` by the old coarse 10-step solver) expects `33.623 ± 0.05 ft`, while exact direct-step & HEC-RAS 7.0.2 give `33.679 ft` (`diff = 0.056 ft`). Approve updating that fixture expected value `33.623 -> 33.679 ft`?
-3. **Q3 (Stage C06 — `Arch` & `PipeArch` geometry):** STREAM-1D `CulvertShape::Arch` is currently a parabolic arch (`A = 2/3*W*D`, asserted in `test_shape_areas`), whereas HEC-RAS `Arch` (`code 5`) is a semi-ellipse (`A = pi/4*W*D`); STREAM-1D `PipeArch` uses flat-bottom vertical legs + circular crown, whereas HEC-RAS `Pipe Arch` (`code 3`) uses AISI 3-arc tables. Approve switching `Arch` & `PipeArch` to HEC-RAS geometry (updating `test_shape_areas`), or keep current shapes and document the difference?
-4. **Q4 (Stage D01/D02 — Update 1998 printed Example 12 fixtures to HEC-RAS 7.0.2):** Our verified atomic inline-structure patch passes `D01` (`20/20` `<= 0.004 ft` + `60/60` unseen), `D02` (`20/20` `<= 0.009 ft` + `60/60` unseen), and HEC-RAS 7.0.2 Example 12 (`NIT.p01.hdf`, 35 XS, 7 profiles at `0.000–0.011 ft`), using full-section bounding faces, direct US->DS inline solve, EM 1110-2-1603 Plate 3-5 ogee submergence table, and `drop = EG_us - WS_ds` for submerged gates. However, `verification/fixtures/hecras_examples.json` (`inline_gates_4..7`: `9.76, 13.17, 17.89` vs HEC-RAS 7.0.2 `9.6989, 13.0654, 17.7895`) and `src/solvers/gates.rs::radial_gates_match_hec_ras_example_12` still store 1998 HEC-RAS 2.x printed manual values. Approve updating those Example 12 baselines to HEC-RAS 7.0.2 so `D01` & `D02` can land cleanly?
-5. **Housekeeping FYI:** Stale worktree `/home/jason/Lillywhite_Consulting-stream1d` (older branch) was left untouched pending Chief confirmation; next web release version reserved as `1.16` (`fix/site-security` uses `1.15`).
+None. (Q1–Q5 from 2026-12-20/21 were approved and completed.)
