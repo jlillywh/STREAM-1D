@@ -3531,6 +3531,7 @@ fn four_section_bridge<'a>(
             .map(|v| v * scale)
             .unwrap_or(HEC_STD_STEP_TOL),
         critical_levels: Default::default(),
+        root_fallback: Default::default(),
     }
 }
 
@@ -5580,6 +5581,13 @@ fn bridge_method_warnings(
             out.push(format!(
                 "Bridge at station {st:.2}: requested {requested} low-flow method could not be used; used {used}."
             ));
+        }
+        if let Some(msg) = bridge_results
+            .get(b_idx)
+            .and_then(|r| r.as_ref())
+            .and_then(|r| r.root_fallback_warning)
+        {
+            out.push(format!("Bridge at station {st:.2}: {msg}."));
         }
         let has_debris = inputs
             .bridge_pier_debris_widths

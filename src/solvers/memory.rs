@@ -20,7 +20,9 @@ pub struct StructureMemory {
 type Place = (usize, Section, bool);
 
 impl StructureMemory {
-    pub(crate) const SEARCH_STEPS: usize = 60;
+    /// Keep the same search resolution as steady mode so closely spaced bridge roots (e.g., near a
+    /// low chord or ineffective-area trigger) are never skipped in unsteady memory mode (Audit H-3).
+    pub(crate) const SEARCH_STEPS: usize = 400;
     const SPACING: f64 = 0.01;
 
     pub(crate) fn tables(&self, make: impl Fn() -> Vec<GeometryTable>) -> Vec<GeometryTable> {
