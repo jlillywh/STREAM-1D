@@ -136,17 +136,27 @@ def read_bridge(g, i):
     return b
 
 
+_HEC_CULVERT_SHAPES = {
+    "1": 0,  # Circular
+    "2": 1,  # Box
+    "3": 4,  # Pipe Arch
+    "4": 5,  # Ellipse
+    "5": 2,  # Arch
+    "9": 3,  # ConSpan Arch
+}
+
+
 def read_culverts(g, i):
-    """Culvert crossing: the road and its circular and box culverts; others are left out."""
+    """Culvert crossing: the road and its supported culvert shapes."""
     road, culverts = read_bridge(g, i), []
     while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
         i += 1
         key, _, rest = g.lines[i].partition("=")
         f = [v.strip() for v in rest.split(",")]
-        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in ("1", "2"):
+        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in _HEC_CULVERT_SHAPES:
             several = key != "Culvert"
             culverts.append({
-                "shape_types": int(f[0]) - 1, "rises": float(f[1]), "spans": number(f[2], float(f[1])),
+                "shape_types": _HEC_CULVERT_SHAPES[f[0]], "rises": float(f[1]), "spans": number(f[2], float(f[1])),
                 "lengths": float(f[3]), "roughness_ns": float(f[4]), "entrance_loss_coeffs": float(f[5]),
                 "exit_loss_coeffs": float(f[6]), "chart_numbers": int(f[7]), "scale_numbers": int(f[8]),
                 "z_ups": float(f[9]), "z_downs": float(f[10 if several else 11]),
@@ -162,7 +172,13 @@ def culvert_fields(crossings, at):
     flat = [(k, c["road"], v) for k, c in crossings for v in c["culverts"]]
     if not flat:
         return {}
-    out = {"culvert_" + key: [v[key] for _, _, v in flat] for key in flat[0][2]}
+    all_keys = list(dict.fromkeys(k for _, _, v in flat for k in v))
+    out = {}
+    for key in all_keys:
+        if key == "roughness_n_bottoms":
+            out["culvert_" + key] = [v.get(key, v["roughness_ns"]) for _, _, v in flat]
+        else:
+            out["culvert_" + key] = [v[key] for _, _, v in flat]
     roads = [r for _, r, _ in flat]
     out.update({
         "culvert_stations": [0.5 * (at[k] + at[k + 1]) for k, _, _ in flat],

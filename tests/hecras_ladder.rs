@@ -6333,3 +6333,232 @@ fn ladder_c01_circular_outlet_control() {
         res_burp.wsel[3]
     );
 }
+
+/// Stage C04: Several barrels and sizes — flow divided between twin identical barrels,
+/// mixed circular + perched box groups, and multi-barrel mixed-diameter concrete + CMP groups.
+#[test]
+fn ladder_c04_multi_barrel() {
+    // 1. lad_C04_twin_circular (2x 5 ft Concrete)
+    let twin_cases: &[(f64, [f64; 10])] = &[
+        (100.0, [15.2812, 15.2621, 15.2453, 15.2373, 15.0516, 15.0421, 15.0301, 15.0190, 15.0092, 15.0000]),
+        (200.0, [16.0111, 15.9678, 15.9287, 15.9078, 15.1958, 15.1619, 15.1170, 15.0750, 15.0368, 15.0000]),
+        (320.0, [17.3072, 17.2718, 17.2403, 17.2051, 15.4564, 15.3847, 15.2844, 15.1863, 15.0935, 15.0000]),
+        (440.0, [19.1543, 19.1422, 19.1314, 19.0835, 15.7668, 15.6592, 15.5010, 15.3381, 15.1750, 15.0000]),
+        (560.0, [21.5436, 21.5395, 21.5357, 21.4886, 16.0908, 15.9558, 15.7472, 15.5214, 15.2806, 15.0000]),
+    ];
+    for &(q, expected) in twin_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 144.5, 179.5, 30.0, 0, 15.0, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        inp.culvert_barrels = Some(vec![2]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 twin Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C04_mixed_circ_and_box (5 ft Circular + perched 6x4 ft Box)
+    let mix_cases: &[(f64, [f64; 10])] = &[
+        (60.0, [14.6217, 14.6093, 14.5986, 14.5938, 14.5286, 14.5229, 14.5162, 14.5102, 14.5049, 14.5000]),
+        (140.0, [15.0812, 15.0363, 14.9957, 14.9774, 14.6483, 14.6202, 14.5861, 14.5547, 14.5267, 14.5000]),
+        (250.0, [15.9977, 15.9282, 15.8640, 15.8334, 14.9227, 14.8512, 14.7584, 14.6685, 14.5841, 14.5000]),
+        (380.0, [17.4484, 17.4043, 17.3649, 17.3227, 15.3321, 15.2123, 15.0435, 14.8685, 14.6917, 14.5000]),
+        (520.0, [19.6172, 19.6054, 19.5947, 19.5420, 15.8020, 15.6453, 15.4079, 15.1440, 14.8540, 14.5000]),
+    ];
+    for &(q, expected) in mix_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 142.5, 181.0, 30.0, 0, 14.5, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let st = inp.culvert_stations.as_ref().unwrap()[0];
+        let us = inp.culvert_approach_reach_stations.as_ref().unwrap()[0];
+        let ds = inp.culvert_departure_reach_stations.as_ref().unwrap()[0];
+        let z_hi = inp.culvert_crest_elevs.as_ref().unwrap()[0];
+        let rw_x = inp.culvert_roadway_stations.as_ref().unwrap()[0].clone();
+        let rw_y = inp.culvert_roadway_elevations.as_ref().unwrap()[0].clone();
+        inp.culvert_stations = Some(vec![st, st]);
+        inp.culvert_approach_reach_stations = Some(vec![us, us]);
+        inp.culvert_departure_reach_stations = Some(vec![ds, ds]);
+        inp.culvert_shape_types = Some(vec![0, 1]);
+        inp.culvert_rises = Some(vec![5.0, 4.0]);
+        inp.culvert_spans = Some(vec![5.0, 6.0]);
+        inp.culvert_lengths = Some(vec![60.0, 60.0]);
+        inp.culvert_roughness_ns = Some(vec![0.013, 0.015]);
+        inp.culvert_entrance_loss_coeffs = Some(vec![0.5, 0.4]);
+        inp.culvert_exit_loss_coeffs = Some(vec![1.0, 1.0]);
+        inp.culvert_chart_numbers = Some(vec![1, 8]);
+        inp.culvert_scale_numbers = Some(vec![1, 1]);
+        inp.culvert_z_ups = Some(vec![z_br + 0.06, z_br + 0.56]);
+        inp.culvert_z_downs = Some(vec![z_br, z_br + 0.50]);
+        inp.culvert_barrels = Some(vec![1, 1]);
+        inp.culvert_crest_elevs = Some(vec![z_hi, z_hi]);
+        inp.culvert_weir_coeffs = Some(vec![2.6, 2.6]);
+        inp.culvert_roadway_stations = Some(vec![rw_x.clone(), rw_x]);
+        inp.culvert_roadway_elevations = Some(vec![rw_y.clone(), rw_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 mix Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C04_triple_mixed_sizes (2x 4 ft Concrete + 1x 6 ft CMP)
+    let triple_cases: &[(f64, [f64; 10])] = &[
+        (100.0, [15.2354, 15.2155, 15.1979, 15.1900, 15.0522, 15.0421, 15.0301, 15.0190, 15.0092, 15.0000]),
+        (220.0, [16.0030, 15.9498, 15.9013, 15.8789, 15.2362, 15.1938, 15.1406, 15.0903, 15.0445, 15.0000]),
+        (360.0, [17.2972, 17.2514, 17.2103, 17.1737, 15.5621, 15.4727, 15.3524, 15.2329, 15.1179, 15.0000]),
+        (500.0, [19.0074, 18.9897, 18.9739, 18.9207, 15.9356, 15.8059, 15.6213, 15.4263, 15.2249, 15.0000]),
+        (640.0, [21.2543, 21.2480, 21.2422, 21.1888, 16.3143, 16.1573, 15.9210, 15.6569, 15.3636, 15.0000]),
+    ];
+    for &(q, expected) in triple_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 90.0, 142.0, 182.0, 30.0, 0, 15.0, q,
+            0, 4.0, 4.0, 70.0, 0.013, 0.5, 1.0, 1, 1, 0.07, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let st = inp.culvert_stations.as_ref().unwrap()[0];
+        let us = inp.culvert_approach_reach_stations.as_ref().unwrap()[0];
+        let ds = inp.culvert_departure_reach_stations.as_ref().unwrap()[0];
+        let z_hi = inp.culvert_crest_elevs.as_ref().unwrap()[0];
+        let rw_x = inp.culvert_roadway_stations.as_ref().unwrap()[0].clone();
+        let rw_y = inp.culvert_roadway_elevations.as_ref().unwrap()[0].clone();
+        inp.culvert_stations = Some(vec![st, st]);
+        inp.culvert_approach_reach_stations = Some(vec![us, us]);
+        inp.culvert_departure_reach_stations = Some(vec![ds, ds]);
+        inp.culvert_shape_types = Some(vec![0, 0]);
+        inp.culvert_rises = Some(vec![4.0, 6.0]);
+        inp.culvert_spans = Some(vec![4.0, 6.0]);
+        inp.culvert_lengths = Some(vec![70.0, 70.0]);
+        inp.culvert_roughness_ns = Some(vec![0.013, 0.024]);
+        inp.culvert_entrance_loss_coeffs = Some(vec![0.5, 0.9]);
+        inp.culvert_exit_loss_coeffs = Some(vec![1.0, 1.0]);
+        inp.culvert_chart_numbers = Some(vec![1, 2]);
+        inp.culvert_scale_numbers = Some(vec![1, 3]);
+        inp.culvert_z_ups = Some(vec![z_br + 0.07, z_br + 0.07]);
+        inp.culvert_z_downs = Some(vec![z_br, z_br]);
+        inp.culvert_barrels = Some(vec![2, 1]);
+        inp.culvert_crest_elevs = Some(vec![z_hi, z_hi]);
+        inp.culvert_weir_coeffs = Some(vec![2.6, 2.6]);
+        inp.culvert_roadway_stations = Some(vec![rw_x.clone(), rw_x]);
+        inp.culvert_roadway_elevations = Some(vec![rw_y.clone(), rw_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 triple Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C05: Road overtopping — culvert and weir flow together (level road free, sagging road
+/// profile free with two-pass `C_I_SUP` burp, and submerged level road).
+#[test]
+fn ladder_c05_road_overtopping() {
+    // 1. lad_C05_level_road_free
+    let lvl_free: &[(f64, [f64; 10])] = &[
+        (150.0, [17.2119, 17.1930, 17.1786, 17.1601, 13.6704, 13.4766, 13.2205, 12.9644, 12.7163, 12.4602]),
+        (350.0, [19.5460, 19.5345, 19.5257, 19.5220, 15.1684, 14.9906, 14.7345, 14.4785, 14.2304, 13.9743]),
+        (700.0, [19.9680, 19.9353, 19.9094, 19.8980, 16.8081, 16.6703, 16.4142, 16.1579, 15.9095, 15.6531]),
+        (1200.0, [20.4411, 20.3726, 20.3160, 20.2908, 17.8757, 17.8740, 17.6184, 17.3618, 17.1136, 16.8576]),
+        (1800.0, [20.9208, 20.8080, 20.7108, 20.6665, 18.9405, 18.7408, 18.4859, 18.2284, 17.9799, 17.7241]),
+    ];
+    for &(q, expected) in lvl_free {
+        let inp = build_stage_c_culvert_inputs(
+            0.0008, 80.0, 149.5, 174.5, 8.0, 2, 0.0008, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 level_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C05_sag_road_free
+    let sag_free: &[(f64, [f64; 10])] = &[
+        (120.0, [15.4066, 15.3473, 15.3020, 15.2736, 13.3726, 13.1796, 12.9236, 12.6676, 12.4195, 12.1634]),
+        (320.0, [18.8793, 18.8613, 18.8480, 18.8424, 14.9773, 14.7964, 14.5402, 14.2840, 14.0356, 13.7792]),
+        (680.0, [20.1555, 20.1291, 20.1080, 20.0988, 16.7492, 16.6020, 16.3458, 16.0895, 15.8411, 15.5847]),
+        (1150.0, [20.8984, 20.8539, 20.8170, 20.8005, 17.9826, 17.7827, 17.5271, 17.2705, 17.0224, 16.7664]),
+        (1750.0, [21.5044, 21.4338, 21.3732, 21.3457, 18.8768, 18.6771, 18.4221, 18.1647, 17.9162, 17.6603]),
+    ];
+    for &(q, expected) in sag_free {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0008, 80.0, 149.0, 175.0, 7.0, 2, 0.0008, q,
+            1, 4.0, 6.0, 60.0, 0.013, 0.5, 1.0, 8, 1, 0.06, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let sag_x = vec![0.0, 60.0, 120.0, 150.0, 174.0, 210.0, 300.0, 384.0];
+        let sag_y: Vec<f64> = [11.0, 9.5, 8.2, 7.0, 7.0, 8.4, 9.8, 11.5]
+            .iter()
+            .map(|&dh| ((z_br + dh) * 1e4).round() / 1e4)
+            .collect();
+        inp.culvert_crest_elevs = Some(vec![((z_br + 7.0) * 1e4).round() / 1e4]);
+        inp.culvert_roadway_stations = Some(vec![sag_x]);
+        inp.culvert_roadway_elevations = Some(vec![sag_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 sag_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C05_level_road_submerged
+    let lvl_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [19.2084, 19.2071, 19.2059, 19.2054, 19.2032, 19.2026, 19.2018, 19.2012, 19.2006, 19.2000]),
+        (400.0, [19.2507, 19.2414, 19.2332, 19.2293, 19.2226, 19.2182, 19.2130, 19.2083, 19.2040, 19.2000]),
+        (800.0, [19.3957, 19.3620, 19.3314, 19.3170, 19.2890, 19.2719, 19.2518, 19.2329, 19.2161, 19.2000]),
+        (1300.0, [19.6604, 19.5851, 19.5144, 19.4806, 19.4264, 19.3847, 19.3345, 19.2864, 19.2426, 19.2000]),
+        (1900.0, [20.0465, 19.9199, 19.7961, 19.7353, 19.6544, 19.5764, 19.4790, 19.3822, 19.2913, 19.2000]),
+    ];
+    for &(q, expected) in lvl_sub {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.5, 174.5, 7.5, 0, 19.2, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 level_submerged Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C06 (partial): Horizontal concrete ellipse culvert (`4x6 ft`, Chart 29 Scale 1) using
+/// exact analytical area and parametric perimeter matching HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_c06_ellipse_concrete() {
+    let ell_cases: &[(f64, [f64; 10])] = &[
+        (50.0, [15.2127, 15.2077, 15.2033, 15.1998, 15.0129, 15.0106, 15.0076, 15.0048, 15.0023, 15.0000]),
+        (110.0, [16.0053, 15.9924, 15.9810, 15.9696, 15.0613, 15.0508, 15.0363, 15.0230, 15.0112, 15.0000]),
+        (180.0, [17.6353, 17.6273, 17.6203, 17.6016, 15.1583, 15.1325, 15.0954, 15.0610, 15.0299, 15.0000]),
+        (250.0, [20.0426, 20.0406, 20.0388, 20.0175, 15.2909, 15.2460, 15.1793, 15.1159, 15.0574, 15.0000]),
+    ];
+    for &(q, expected) in ell_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 15.0, q,
+            5, 4.0, 6.0, 60.0, 0.013, 0.5, 1.0, 29, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C06 ellipse Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
