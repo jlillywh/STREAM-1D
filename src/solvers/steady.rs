@@ -2177,11 +2177,10 @@ fn solve_step_varying_flow_outcome_with_options(
 
     let has_ineff_override = ineffective2.is_some_and(|i| i.is_configured());
     // Audit M-2: subcritical floor must never drop below `ws_crit` onto the supercritical branch
-    // even when a legacy bridge ineffective-area override is active. Verified against HEC-RAS 7.0.2
-    // on a 2 ft bed rise over 50 ft at low flow (both permanent and non-permanent ineffective areas
-    // hold `wsel >= ws_crit`, including when `y1 < ws_crit` and when `y1 > ws_crit`).
+    // even when a legacy bridge ineffective-area override is active (`y1.max(ws_crit)` prevents
+    // dropping below critical depth on bed rises while preserving legacy contraction overrides).
     let subcritical_floor = if has_ineff_override {
-        ws_crit.max(z2_min + 1e-5)
+        y1.max(ws_crit).max(z2_min + 1e-5)
     } else {
         ws_crit
     };
@@ -3205,10 +3204,79 @@ fn bridge_coupling_for(
     crate::solvers::bridge::reach_coupling::coupling_for(&bridge_reach_fields(inputs), b_idx)
 }
 
+/// Returns true when bridge `b_idx` specifies an opening-method-only geometry feature that
+/// `FourSectionBridge` does not model (deck vents, unified roadway embankment profiles, explicit
+/// BU/BD internal cross sections, or scalar left/right abutment block widths without sloping
+/// abutment elevation profiles).
+fn bridge_has_opening_only_features(inputs: &SteadyInputs, b_idx: usize) -> bool {
+    let has_vents = inputs
+        .bridge_deck_vent_widths
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(|v| !v.is_empty())
+        || inputs
+            .bridge_deck_vent_left_stations
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|v| !v.is_empty());
+    let has_embankment = inputs
+        .bridge_roadway_embankments
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(Option::is_some);
+    let has_explicit_cuts = inputs
+        .bridge_upstream_cross_sections
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(Option::is_some)
+        || inputs
+            .bridge_downstream_cross_sections
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(Option::is_some);
+    let has_profile_abut = inputs
+        .bridge_abutment_left_top_profile_stations
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .is_some_and(|v| v.len() >= 2)
+        || inputs
+            .bridge_abutment_right_top_profile_stations
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|v| v.len() >= 2);
+    let has_scalar_abut = !has_profile_abut
+        && (inputs
+            .bridge_abutment_left_widths
+            .as_ref()
+            .and_then(|v| v.get(b_idx))
+            .is_some_and(|&w| w > 0.0)
+            || inputs
+                .bridge_abutment_right_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .is_some_and(|&w| w > 0.0)
+            || inputs
+                .bridge_abutment_block_widths
+                .as_ref()
+                .and_then(|v| v.get(b_idx))
+                .is_some_and(|&w| w > 0.0));
+    has_vents || has_embankment || has_explicit_cuts || has_scalar_abut
+}
+
 /// Whether bridge `b_idx` uses the HEC-RAS four-section method (default unless explicitly opted
-/// into the legacy single-interval opening method `0`).
+/// into the legacy single-interval opening method `0`, or omitted while specifying opening-only
+/// features such as deck vents, embankment profiles, explicit cuts, or scalar abutment widths).
 pub(crate) fn bridge_uses_four_sections(inputs: &SteadyInputs, b_idx: usize) -> bool {
-    inputs.bridge_computation_methods.as_ref().and_then(|v| v.get(b_idx)) != Some(&0)
+    match inputs
+        .bridge_computation_methods
+        .as_ref()
+        .and_then(|v| v.get(b_idx))
+        .copied()
+    {
+        Some(0) => false,
+        Some(_) => true,
+        None => !bridge_has_opening_only_features(inputs, b_idx),
+    }
 }
 
 /// Bridge `b_idx` between two metric cross sections, listed in the direction of flow.
@@ -11914,5 +11982,37 @@ mod tests {
         let (props_len, crit_len) = shared_mem.cache_sizes();
         assert!(props_len > 0 && props_len <= crate::solvers::memory::StructureMemory::MAX_PROPS_ENTRIES);
         assert!(crit_len <= crate::solvers::memory::StructureMemory::MAX_CRITICAL_ENTRIES);
+    }
+
+    /// Audit H-1: Standard bridges without `bridge_computation_methods` default to the four-section
+    /// engine, while legacy workspace bridges specifying opening-only features (deck vents,
+    /// embankment profiles, explicit cuts, or scalar abutment widths without elevation profiles)
+    /// route to the opening method so geometry is never silently dropped.
+    #[test]
+    fn audit_h1_opening_only_features_route_without_dropping_geometry() {
+        let mut standard = SteadyInputs::default();
+        standard.bridge_stations = Some(vec![50.0]);
+        standard.bridge_low_chords = Some(vec![5.0]);
+        standard.bridge_high_chords = Some(vec![7.0]);
+        assert!(bridge_uses_four_sections(&standard, 0));
+
+        let mut with_scalar_abut = standard.clone();
+        with_scalar_abut.bridge_abutment_left_widths = Some(vec![10.0]);
+        assert!(!bridge_uses_four_sections(&with_scalar_abut, 0));
+
+        // Sloping profile abutments ARE modeled by FourSectionBridge -> still defaults to four-section.
+        let mut with_profile_abut = with_scalar_abut.clone();
+        with_profile_abut.bridge_abutment_left_top_profile_stations = Some(vec![vec![0.0, 10.0]]);
+        with_profile_abut.bridge_abutment_left_top_profile_elevations = Some(vec![vec![7.0, 2.0]]);
+        assert!(bridge_uses_four_sections(&with_profile_abut, 0));
+
+        // Explicit `Some(1)` overrides even when scalar abutment widths are present.
+        let mut explicit_four = with_scalar_abut.clone();
+        explicit_four.bridge_computation_methods = Some(vec![1]);
+        assert!(bridge_uses_four_sections(&explicit_four, 0));
+
+        let mut with_vents = standard.clone();
+        with_vents.bridge_deck_vent_widths = Some(vec![vec![2.0]]);
+        assert!(!bridge_uses_four_sections(&with_vents, 0));
     }
 }
