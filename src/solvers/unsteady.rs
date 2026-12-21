@@ -318,10 +318,17 @@ impl Table {
 struct Crossing {
     inputs: SteadyInputs,
     us: bool,
+    /// True when the gap contains a bridge (HEC-RAS UNET adds the convective momentum flux
+    /// across bounding sections for bridges, but not for culverts).
+    is_bridge: bool,
+    /// Highest bridge low-chord elevation (m), if this crossing is a bridge.
+    low_chord: Option<f64>,
     beds: [f64; 2],
     /// Flow unit of the grid (m³/s): nodes at `unit * k²`.
     unit: f64,
     highest: RefCell<HashMap<(bool, i64, i64), f64>>,
+    /// Free-flow headwater at minimal tailwater for each flow grid point `k`.
+    free_flow: RefCell<HashMap<(bool, i64), f64>>,
 }
 
 const TAILWATER_STEP: f64 = 0.05;
@@ -355,15 +362,37 @@ impl Crossing {
         (if head.is_finite() { head } else { tail }, high)
     }
 
+    /// Free-flow headwater at minimal tailwater (HEC-RAS UNET's `FF` curve).
+    fn free_flow(&self, reverse: bool, k: i64) -> f64 {
+        if let Some(&head) = self.free_flow.borrow().get(&(reverse, k)) {
+            return head;
+        }
+        let low = self.beds[if reverse { 0 } else { 1 }];
+        let j_min = ((low + FILM) / TAILWATER_STEP).floor() as i64;
+        let head = self.solve(reverse, k, j_min).0;
+        self.free_flow.borrow_mut().insert((reverse, k), head);
+        head
+    }
+
     /// Where the method changes, as from low to pressure flow, the steady level of a bridge can fall
     /// with more flow or a higher tailwater. A simulation would jump back and forth there, so the
-    /// highest level so far holds.
+    /// highest level so far holds. For non-bridge structures (e.g. culverts), HEC-RAS UNET clamps
+    /// submerged curves at the free-flow curve `max(HW_ff(Q), HW_tw(Q))`.
     fn rising(&self, reverse: bool, k: i64, j: i64) -> f64 {
         if let Some(&head) = self.highest.borrow().get(&(reverse, k, j)) {
             return head;
         }
         let (mut head, high) = self.solve(reverse, k, j);
         if high {
+            if self.is_bridge && k > 0 {
+                if let Some(lc) = self.low_chord {
+                    if (j as f64) * TAILWATER_STEP < lc {
+                        let j_sub = (lc / TAILWATER_STEP).ceil() as i64 + 1;
+                        let cap = self.free_flow(reverse, k).max(self.solve(reverse, k, j_sub).0);
+                        head = head.min(cap);
+                    }
+                }
+            }
             let low = self.beds[if reverse { 0 } else { 1 }];
             if k > 0 {
                 head = head.max(self.rising(reverse, k - 1, j));
@@ -371,6 +400,8 @@ impl Crossing {
             if j as f64 * TAILWATER_STEP > low {
                 head = head.max(self.rising(reverse, k, j - 1));
             }
+        } else if !self.is_bridge && k > 0 {
+            head = head.max(self.free_flow(reverse, k));
         }
         self.highest.borrow_mut().insert((reverse, k, j), head);
         head
@@ -609,9 +640,18 @@ impl Model {
             Block::Gap(Gap::Structure(crossing), i) => {
                 let (q, up, down) = (x[2 * i], x[2 * i + 1], x[2 * i + 3]);
                 out.push(x[2 * i + 2] - q);
+                let mom = if crossing.is_bridge && !step.starting {
+                    let rows = [step.rows[*i], step.rows[*i + 1]];
+                    let area = 0.5 * (rows[0].area() + rows[1].area());
+                    let inertia = if step.damped { self.inertia(&rows, [q, q]) } else { 1.0 };
+                    inertia * (rows[1].momentum_factor() - rows[0].momentum_factor()) * q * q
+                        / (G_METRIC * area.max(1e-12))
+                } else {
+                    0.0
+                };
                 // The flow is zero while neither side reaches the level that it needs to flow.
-                let forward = crossing.headwater(false, q, down) - up;
-                let backward = down - crossing.headwater(true, -q, up);
+                let forward = crossing.headwater(false, q, down) + mom - up;
+                let backward = down - (crossing.headwater(true, -q, up) - mom);
                 out.push(q.min(forward).max(backward - q.max(0.0)));
             }
             Block::Gap(Gap::Junction(mouths), i) => {
@@ -689,23 +729,26 @@ impl Model {
                 + taken,
         );
 
-        // Both overbanks and the channel share the level and friction slope, so the mean length is
-        // weighted with what each carries.
-        let weighted = |rows: &[Row; 2], part: fn(&Row) -> [f64; 3]| {
+        // HEC-RAS UNET collapses the left and right overbanks into one floodplain of length
+        // `0.5 * (L_lob + L_rob)` in the momentum friction term (Barkau 1992), weighted by active
+        // area against the main channel.
+        let flood = 0.5 * (lengths[0] + lengths[2]);
+        let momentum_lengths = [flood, lengths[1], flood];
+        let weighted = |rows: &[Row; 2], ls: [f64; 3], part: fn(&Row) -> [f64; 3]| {
             let (a, b) = (part(&rows[0]), part(&rows[1]));
             let total: f64 = a.iter().chain(&b).sum();
-            (0..3).map(|k| lengths[k] * (a[k] + b[k])).sum::<f64>() / total.max(1e-300)
+            (0..3).map(|k| ls[k] * (a[k] + b[k])).sum::<f64>() / total.max(1e-300)
         };
         let forces = |rows: &[Row; 2], q: [f64; 2], z: [f64; 2]| {
             let area = 0.5 * (rows[0].area() + rows[1].area());
-            let length = weighted(rows, |r| r.active);
+            let length = weighted(rows, momentum_lengths, |r| r.active);
             let slope = friction_slope(self.friction, q, [rows[0].k(), rows[1].k()]);
             let flux = rows[1].momentum_factor() * q[1] * q[1] - rows[0].momentum_factor() * q[0] * q[0];
             (flux, G_METRIC * area * (z[1] - z[0] + length * slope))
         };
         let (flux, push) = forces(&new, q, z);
         let (flux_old, push_old) = if theta < 1.0 { forces(&old, q_old, z_old) } else { (0.0, 0.0) };
-        let storage = weighted(&new, |r| r.conveyance) * 0.5 * (q[0] + q[1] - q_old[0] - q_old[1]) / step.dt;
+        let storage = weighted(&new, momentum_lengths, |r| r.conveyance) * 0.5 * (q[0] + q[1] - q_old[0] - q_old[1]) / step.dt;
         let inertia = if step.damped { self.inertia(&new, q) } else { 1.0 };
         out.push(inertia * (storage + theta * flux + (1.0 - theta) * flux_old) + theta * push + (1.0 - theta) * push_old);
     }
@@ -958,13 +1001,33 @@ impl Builder<'_> {
                 gaps.push(Gap::Junction(joining));
             } else if crossed {
                 let both = part(inputs, &[a, b], 0.0);
+                let is_bridge = !both.bridge_stations.as_ref().is_none_or(Vec::is_empty);
+                let low_chord = is_bridge.then(|| {
+                    let from_deck = both
+                        .bridge_deck_low_elevations
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let from_simple = both
+                        .bridge_low_chords
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    from_deck.max(from_simple)
+                }).filter(|v| v.is_finite()).map(|v| v * length);
                 let bed = |i: usize| sections[i].y.iter().copied().fold(f64::INFINITY, f64::min) * length;
                 gaps.push(Gap::Structure(Crossing {
                     inputs: SteadyInputs { lateral_structures: None, tributaries: None, max_spacing: None, structure_memory: Some(Default::default()), ..both },
                     us: self.us,
+                    is_bridge,
+                    low_chord,
                     beds: [bed(a), bed(b)],
-                    unit: (self.largest_flow / 1600.0).max(1e-6),
+                    unit: (self.largest_flow / 6400.0).max(1e-6),
                     highest: RefCell::default(),
+                    free_flow: RefCell::default(),
                 }));
             } else {
                 let channel = above - below;

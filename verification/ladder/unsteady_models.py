@@ -16,10 +16,16 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from models import (
+    BridgeSpec,
     CRLF,
     CrossSection,
+    CulvertCrossingSpec,
+    CulvertGroupSpec,
     IneffectiveArea,
+    PierSpec,
     WORK_ROOT,
+    _format_bridge_lines,
+    _format_culvert_lines,
     fmt8,
     format_fixed8_lines,
     format_fixed8_opt_lines,
@@ -68,6 +74,9 @@ def write_unsteady_project(
     htab_incr: float = 0.1,
     htab_pts: int = 200,
     htab_start_offset: float = 0.0,
+    bridges: dict[int, BridgeSpec] | None = None,
+    culverts: dict[int, CulvertCrossingSpec] | None = None,
+    bc_htab: tuple[float, float, float] | None = None,
     river: str = "River",
     reach: str = "Reach",
     default_ec: tuple[float, float] = (0.0, 0.0),
@@ -89,7 +98,7 @@ def write_unsteady_project(
         "Reverse River Text= 0 ",
         "",
     ]
-    for xs in sections:
+    for idx, xs in enumerate(sections):
         l_l, l_c, l_r = xs.lengths
         bed = min(y for _, y in xs.sta_elev)
         g_lines.append(
@@ -122,6 +131,32 @@ def write_unsteady_project(
             for i in range(0, len(perm_flags), 10):
                 g_lines.append("".join(perm_flags[i : i + 10]))
         g_lines.append("")
+        if bridges and idx in bridges:
+            bl = list(_format_bridge_lines(bridges[idx]))
+            if bc_htab is not None:
+                while bl and bl[-1] == "":
+                    bl.pop()
+                hw_max, tw_max, q_max = bc_htab
+                bl.extend([
+                    f"BC HTab HWMax={hw_max:g}",
+                    f"BC HTab TWMax={tw_max:g}",
+                    f"BC HTab MaxFlow={q_max:g}",
+                    "",
+                ])
+            g_lines.extend(bl)
+        if culverts and idx in culverts:
+            cl = list(_format_culvert_lines(culverts[idx]))
+            if bc_htab is not None:
+                while cl and cl[-1] == "":
+                    cl.pop()
+                hw_max, tw_max, q_max = bc_htab
+                cl.extend([
+                    f"BC HTab HWMax={hw_max:g}",
+                    f"BC HTab TWMax={tw_max:g}",
+                    f"BC HTab MaxFlow={q_max:g}",
+                    "",
+                ])
+            g_lines.extend(cl)
     write_crlf(folder / f"{prefix}.g01", g_lines)
 
     # Unsteady Flow (.u01)
@@ -521,7 +556,7 @@ def _format_xs_lines(
     htab_start_offset: float = 0.0,
 ) -> list[str]:
     g_lines: list[str] = []
-    for xs in sections:
+    for idx, xs in enumerate(sections):
         l_l, l_c, l_r = xs.lengths
         bed = min(y for _, y in xs.sta_elev)
         g_lines.append(
@@ -554,6 +589,32 @@ def _format_xs_lines(
             for i in range(0, len(perm_flags), 10):
                 g_lines.append("".join(perm_flags[i : i + 10]))
         g_lines.append("")
+        if bridges and idx in bridges:
+            bl = list(_format_bridge_lines(bridges[idx]))
+            if bc_htab is not None:
+                while bl and bl[-1] == "":
+                    bl.pop()
+                hw_max, tw_max, q_max = bc_htab
+                bl.extend([
+                    f"BC HTab HWMax={hw_max:g}",
+                    f"BC HTab TWMax={tw_max:g}",
+                    f"BC HTab MaxFlow={q_max:g}",
+                    "",
+                ])
+            g_lines.extend(bl)
+        if culverts and idx in culverts:
+            cl = list(_format_culvert_lines(culverts[idx]))
+            if bc_htab is not None:
+                while cl and cl[-1] == "":
+                    cl.pop()
+                hw_max, tw_max, q_max = bc_htab
+                cl.extend([
+                    f"BC HTab HWMax={hw_max:g}",
+                    f"BC HTab TWMax={tw_max:g}",
+                    f"BC HTab MaxFlow={q_max:g}",
+                    "",
+                ])
+            g_lines.extend(cl)
     return g_lines
 
 
@@ -802,11 +863,154 @@ def build_G04() -> list[Path]:
     return out
 
 
+def build_G05() -> list[Path]:
+    out: list[Path] = []
+    # 10-section prismatic compound channel with 4-section bridge reach:
+    # Stations: 4500, 4000, 3500, 3000, 2500, [Bridge at 2450, L=100 ft -> RS 2400], 2400, 1900, 1400, 900, 400, 0
+    # Wait: keep simple uniform spacing 500 ft except 80 ft across structure (2500 -> 2420)!
+    rms = [4420, 3920, 3420, 2920, 2500, 2420, 1920, 1420, 920, 420, 0]
+    slope = 0.0005
+    z_down = 10.0
+
+    def make_struct_channel(ec_at_bridge: tuple[float, float] = (0.3, 0.1)) -> list[CrossSection]:
+        secs: list[CrossSection] = []
+        for idx, rm_v in enumerate(rms):
+            bed = z_down + rm_v * slope
+            L = float(rm_v - rms[idx + 1]) if idx + 1 < len(rms) else 0.0
+            # Trapezoidal channel b=50, m=2 (x=0..150), banks at 50, 100
+            pts = [(0.0, bed + 25.0), (50.0, bed), (100.0, bed), (150.0, bed + 25.0)]
+            ec = ec_at_bridge if idx in (3, 4, 5) else (0.0, 0.0)
+            secs.append(
+                CrossSection(
+                    rm=f"{rm_v}",
+                    lengths=(L, L, L),
+                    sta_elev=pts,
+                    mann=[(0.0, 0.030), (50.0, 0.030), (100.0, 0.030)],
+                    banks=(50.0, 100.0),
+                    exp_contr=ec,
+                )
+            )
+        return secs
+
+    # Bed at RS 2500 = 11.25 ft, at RS 2420 = 11.21 ft.
+    # Bridge opening: abutments at x=50 and x=100 (50 ft opening), 1 center pier (width=4 ft at x=75), deck width=40 ft, dist=20 ft.
+    # 1. Low-flow unsteady bridge (high deck low chord = 29.0, high chord = 32.0; never hits deck)
+    br_low = BridgeSpec(
+        rm="2460",
+        distance=20.0,
+        width=40.0,
+        deck_x=(0.0, 50.0, 50.0, 100.0, 100.0, 150.0),
+        deck_high=(32.0, 32.0, 32.0, 32.0, 32.0, 32.0),
+        deck_low=(10.0, 10.0, 29.0, 29.0, 10.0, 10.0),
+        weir_coeff=2.6,
+        piers=(PierSpec(up_sta=75.0, dn_sta=75.0, widths=(4.0, 4.0), elevs=(10.0, 30.0)),),
+        use_energy=True,
+        low_select=1,
+        high_flow_energy=False,
+    )
+    q_br = _raised_cosine_wave(500.0, 4500.0, hours=24, t_start=2, t_end=14)
+    out.append(
+        write_unsteady_project(
+            "lad_G05_unsteady_bridge_low",
+            "G05BL",
+            make_struct_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_br),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+            ],
+            [("River", "Reach", "4420", 500.0)],
+            UnsteadyPlan(short_id="G05BL", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2, steady_sf_method=1),
+            bridges={4: br_low},
+            bc_htab=(32.0, 30.0, 10000.0),
+        )
+    )
+
+    # 2. High-flow unsteady bridge (low flow -> pressure -> pressure + weir overtopping -> recession)
+    # Deck low chord = 18.0 ft (6.8 ft above bed), high chord = 20.0 ft (road overtops around Q~2500 cfs)
+    br_hi = BridgeSpec(
+        rm="2460",
+        distance=20.0,
+        width=40.0,
+        deck_x=(0.0, 50.0, 50.0, 100.0, 100.0, 150.0),
+        deck_high=(20.0, 20.0, 20.0, 20.0, 20.0, 20.0),
+        deck_low=(10.0, 10.0, 18.0, 18.0, 10.0, 10.0),
+        weir_coeff=2.6,
+        piers=(PierSpec(up_sta=75.0, dn_sta=75.0, widths=(4.0, 4.0), elevs=(10.0, 19.0)),),
+        use_energy=True,
+        low_select=1,
+        high_flow_energy=False,
+        cd_sluice=0.5,
+        cd_orifice=0.8,
+    )
+    out.append(
+        write_unsteady_project(
+            "lad_G05_unsteady_bridge_highflow",
+            "G05BH",
+            make_struct_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_br),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+            ],
+            [("River", "Reach", "4420", 500.0)],
+            UnsteadyPlan(short_id="G05BH", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2, steady_sf_method=1),
+            bridges={4: br_hi},
+            bc_htab=(28.0, 26.0, 10000.0),
+        )
+    )
+
+    # 3. Unsteady twin circular concrete culvert (2 x 6 ft dia, L=60 ft, road crest = 20.0 ft)
+    # Exercises partly-full outlet -> full outlet -> road overtopping -> recession.
+    culv = CulvertCrossingSpec(
+        rm="2460",
+        distance=10.0,
+        width=60.0,
+        deck_x=(0.0, 150.0),
+        deck_high=(20.0, 20.0),
+        weir_coeff=2.6,
+        groups=(
+            CulvertGroupSpec(
+                name="Culv #1",
+                hec_shape=1,
+                rise=6.0,
+                span=6.0,
+                length=60.0,
+                roughness_n=0.013,
+                ke=0.5,
+                kexit=1.0,
+                chart=1,
+                scale=1,
+                z_up=11.25,
+                z_down=11.21,
+                barrel_stations=((68.0, 68.0), (82.0, 82.0)),
+                dist_to_us=10.0,
+            ),
+        ),
+    )
+    q_cv = _raised_cosine_wave(80.0, 900.0, hours=24, t_start=2, t_end=14)
+    out.append(
+        write_unsteady_project(
+            "lad_G05_unsteady_culvert",
+            "G05CV",
+            make_struct_channel((0.3, 0.1)),
+            [
+                UnsteadyBoundary("River", "Reach", "4420", "Flow Hydrograph", "1HOUR", q_cv),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=slope),
+            ],
+            [("River", "Reach", "4420", 80.0)],
+            UnsteadyPlan(short_id="G05CV", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2, steady_sf_method=1),
+            culverts={4: culv},
+            bc_htab=(26.0, 24.0, 3000.0),
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
     "G02": build_G02,
     "G03": build_G03,
     "G04": build_G04,
+    "G05": build_G05,
 }
 
 

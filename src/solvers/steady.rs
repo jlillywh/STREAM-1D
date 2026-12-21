@@ -1726,16 +1726,10 @@ fn step_alpha(row: &GeometryRow, use_channel: bool) -> f64 {
     if use_channel && row.channel_area > 1e-6 { 1.0 } else { row.alpha }
 }
 
-/// Section next to a culvert or inline weir, with `channel_area` set to the area that gives its
-/// velocity head as `(Q / area)^2 / 2g`. A section with its own ineffective areas uses its active
-/// area and its velocity distribution; any other section uses the channel alone.
+/// Section next to a culvert or inline weir, with `channel_area` set to the active area divided
+/// by `sqrt(alpha)` so its velocity head is `alpha * (Q / A_active)^2 / 2g`, matching HEC-RAS.
 pub(crate) fn culvert_face_row(table: &GeometryTable, xs: Option<&CrossSection>, elev: f64) -> GeometryRow {
-    let areas = xs.and_then(|xs| xs.ineffective_flow_areas.as_ref());
-    let mut row = interpolate_step_row(table, xs, None, elev);
-    if areas.is_some_and(|a| a.is_configured()) {
-        row.channel_area = flow_area_for_row(&row) / row.alpha.max(1.0).sqrt();
-    }
-    row
+    full_section_face_row(table, xs, elev)
 }
 
 /// Full-section bounding face (e.g. upstream/downstream of an inline weir/gate structure),

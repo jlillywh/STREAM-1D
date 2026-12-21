@@ -619,3 +619,171 @@ fn ladder_g04_lateral_inflows_and_unsteady_junction() {
         ],
     );
 }
+
+#[test]
+fn ladder_g05_unsteady_bridge_and_culvert() {
+    let rms = [4420.0, 3920.0, 3420.0, 2920.0, 2500.0, 2420.0, 1920.0, 1420.0, 920.0, 420.0, 0.0];
+    let slope = 0.0005;
+    let z_down = 10.0;
+
+    let make_reach = |ec_bridge: (f64, f64)| -> SteadyInputs {
+        let mut r = SteadyInputs::default();
+        r.cross_sections = rms
+            .iter()
+            .enumerate()
+            .map(|(idx, &rm)| {
+                let bed = z_down + rm * slope;
+                let (ce, cc) = if (3..=5).contains(&idx) { ec_bridge } else { (0.0, 0.0) };
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 50.0, 100.0, 150.0],
+                    y: vec![bed + 25.0, bed, bed, bed + 25.0],
+                    n_stations: vec![0.0, 50.0, 100.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(cc),
+                    coeff_expansion: Some(ce),
+                    unit_system: UnitSystem::USCustomary,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        r.downstream_bc_type = Some(2);
+        r.downstream_bc_slope = Some(slope);
+        r.friction_slope_method = Some(0);
+        r
+    };
+
+    let q_br = raised_cosine_hydrograph(0, 500.0, 4500.0, 24, 2, 14);
+    let make_bridge = |deck_high: f64, deck_low_open: f64, pier_top: f64| -> SteadyInputs {
+        let mut r = make_reach((0.3, 0.1));
+        r.bridge_stations = Some(vec![2460.0]);
+        r.bridge_computation_methods = Some(vec![1]);
+        r.bridge_low_flow_methods = Some(vec![3]);
+        r.bridge_high_flow_methods = Some(vec![0]);
+        r.bridge_pressure_flow_use_energy = Some(vec![true]);
+        r.bridge_pressure_flow_coeffs_inlet = Some(vec![0.5]);
+        r.bridge_orifice_coeffs = Some(vec![0.8]);
+        r.bridge_upstream_distances = Some(vec![20.0]);
+        r.bridge_lengths = Some(vec![40.0]);
+        r.bridge_weir_coeffs = Some(vec![2.6]);
+        r.bridge_max_weir_submergence = Some(vec![0.95]);
+        r.bridge_deck_stations = Some(vec![vec![0.0, 50.0, 50.0, 100.0, 100.0, 150.0]]);
+        r.bridge_deck_high_elevations = Some(vec![vec![deck_high; 6]]);
+        r.bridge_deck_low_elevations = Some(vec![vec![10.0, 10.0, deck_low_open, deck_low_open, 10.0, 10.0]]);
+        r.bridge_deck_stations_downstream = r.bridge_deck_stations.clone();
+        r.bridge_deck_high_elevations_downstream = r.bridge_deck_high_elevations.clone();
+        r.bridge_deck_low_elevations_downstream = r.bridge_deck_low_elevations.clone();
+        r.bridge_pier_stations = Some(vec![vec![75.0]]);
+        r.bridge_pier_stations_downstream = Some(vec![vec![75.0]]);
+        r.bridge_pier_width_elevations = Some(vec![vec![vec![10.0, pier_top]]]);
+        r.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+        r
+    };
+
+    // 1. lad_G05_unsteady_bridge_low
+    let g05_bl = UnsteadyInputs {
+        reach: make_bridge(32.0, 29.0, 30.0),
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_br.clone()],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G05_unsteady_bridge_low",
+        &g05_bl,
+        &[
+            (0, &[15.7975, 15.5530, 15.3102, 15.0694, 14.8689, 14.7781, 14.5280, 14.2778, 14.0276, 13.7773, 13.5670]),
+            (4, &[18.6682, 18.3965, 18.1298, 17.8691, 17.6553, 17.4637, 17.1895, 16.9202, 16.6565, 16.3995, 16.1895]),
+            (6, &[22.7654, 22.5220, 22.2829, 22.0485, 21.8556, 21.4658, 21.2054, 20.9477, 20.6928, 20.4411, 20.2324]),
+            (8, &[24.5457, 24.3203, 24.0975, 23.8774, 23.6947, 23.2022, 22.9503, 22.6990, 22.4482, 22.1980, 21.9883]),
+            (10, &[23.1576, 22.9414, 22.7256, 22.5105, 22.3303, 21.9521, 21.7087, 21.4637, 21.2168, 20.9678, 20.7569]),
+            (12, &[19.2683, 19.0671, 18.8637, 18.6579, 18.4829, 18.3082, 18.0813, 17.8494, 17.6119, 17.3682, 17.1577]),
+            (16, &[15.7986, 15.5546, 15.3122, 15.0720, 14.8724, 14.7785, 14.5285, 14.2785, 14.0285, 13.7785, 13.5685]),
+            (24, &[15.7986, 15.5545, 15.3122, 15.0720, 14.8723, 14.7785, 14.5285, 14.2785, 14.0285, 13.7785, 13.5685]),
+        ],
+        &[4500.00, 4494.35, 4488.66, 4482.94, 4478.13, 4478.13, 4472.88, 4467.63, 4462.38, 4457.12, 4452.71],
+    );
+
+    // 2. lad_G05_unsteady_bridge_highflow (low -> pressure -> pressure+weir -> recession)
+    let g05_bh = UnsteadyInputs {
+        reach: make_bridge(20.0, 18.0, 19.0),
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_br],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G05_unsteady_bridge_highflow",
+        &g05_bh,
+        &[
+            (0, &[15.7974, 15.5529, 15.3100, 15.0692, 14.8686, 14.7781, 14.5280, 14.2778, 14.0276, 13.7773, 13.5670]),
+            (4, &[18.6682, 18.3964, 18.1296, 17.8687, 17.6548, 17.4640, 17.1897, 16.9203, 16.6566, 16.3995, 16.1895]),
+            (6, &[23.3130, 23.1159, 22.9253, 22.7412, 22.5919, 21.4712, 21.2107, 20.9529, 20.6980, 20.4463, 20.2375]),
+            (8, &[24.9045, 24.7047, 24.5087, 24.3166, 24.1584, 23.2062, 22.9544, 22.7030, 22.4522, 22.2020, 21.9923]),
+            (10, &[23.6286, 23.4477, 23.2697, 23.0947, 22.9500, 21.9443, 21.7009, 21.4558, 21.2089, 20.9599, 20.7490]),
+            (12, &[19.5603, 19.3858, 19.2099, 19.0326, 18.8822, 18.3725, 18.1452, 17.9131, 17.6756, 17.4316, 17.2211]),
+            (16, &[15.7985, 15.5544, 15.3121, 15.0718, 14.8721, 14.7785, 14.5285, 14.2785, 14.0285, 13.7785, 13.5685]),
+            (24, &[15.7985, 15.5544, 15.3120, 15.0718, 14.8721, 14.7785, 14.5285, 14.2785, 14.0285, 13.7785, 13.5685]),
+        ],
+        &[4500.00, 4494.98, 4489.99, 4485.04, 4480.91, 4480.91, 4475.67, 4470.43, 4465.19, 4459.95, 4455.54],
+    );
+
+    // 3. lad_G05_unsteady_culvert (twin 6 ft circular concrete + road overtopping)
+    let mut cv_reach = make_reach((0.3, 0.1));
+    cv_reach.culvert_stations = Some(vec![2460.0]);
+    cv_reach.culvert_approach_reach_stations = Some(vec![2500.0]);
+    cv_reach.culvert_departure_reach_stations = Some(vec![2420.0]);
+    cv_reach.culvert_shape_types = Some(vec![0]);
+    cv_reach.culvert_rises = Some(vec![6.0]);
+    cv_reach.culvert_spans = Some(vec![6.0]);
+    cv_reach.culvert_lengths = Some(vec![60.0]);
+    cv_reach.culvert_roughness_ns = Some(vec![0.013]);
+    cv_reach.culvert_entrance_loss_coeffs = Some(vec![0.5]);
+    cv_reach.culvert_exit_loss_coeffs = Some(vec![1.0]);
+    cv_reach.culvert_chart_numbers = Some(vec![1]);
+    cv_reach.culvert_scale_numbers = Some(vec![1]);
+    cv_reach.culvert_barrels = Some(vec![2]);
+    cv_reach.culvert_z_ups = Some(vec![11.25]);
+    cv_reach.culvert_z_downs = Some(vec![11.21]);
+    cv_reach.culvert_crest_elevs = Some(vec![20.0]);
+    cv_reach.culvert_weir_lengths = Some(vec![150.0]);
+    cv_reach.culvert_weir_coeffs = Some(vec![2.6]);
+    cv_reach.culvert_roadway_stations = Some(vec![vec![0.0, 150.0]]);
+    cv_reach.culvert_roadway_elevations = Some(vec![vec![20.0, 20.0]]);
+    let q_cv = raised_cosine_hydrograph(0, 80.0, 900.0, 24, 2, 14);
+    let g05_cv = UnsteadyInputs {
+        reach: cv_reach,
+        time_step: 30.0,
+        duration: 24.0 * 3600.0,
+        output_interval: Some(3600.0),
+        upstream: vec![q_cv],
+        theta: Some(0.6),
+        friction_slope_method: Some(1),
+        table_increment: Some(0.1),
+        ..Default::default()
+    };
+    assert_unsteady_parity(
+        "lad_G05_unsteady_culvert",
+        &g05_cv,
+        &[
+            (0, &[13.9422, 13.8787, 13.8341, 13.8027, 13.7830, 12.4360, 12.1860, 11.9360, 11.6860, 11.4359, 11.2258]),
+            (4, &[15.8770, 15.8178, 15.7737, 15.7411, 15.7207, 13.3818, 13.0959, 12.8126, 12.5345, 12.2656, 12.0508]),
+            (6, &[19.7577, 19.7316, 19.7100, 19.6924, 19.6801, 15.0937, 14.8301, 14.5686, 14.3099, 14.0547, 13.8439]),
+            (8, &[21.0386, 21.0103, 20.9845, 20.9610, 20.9430, 16.1566, 15.9037, 15.6514, 15.3996, 15.1487, 14.9386]),
+            (10, &[20.5170, 20.4961, 20.4769, 20.4592, 20.4453, 15.6457, 15.4043, 15.1615, 14.9168, 14.6698, 14.4602]),
+            (12, &[17.2941, 17.2710, 17.2482, 17.2257, 17.2070, 14.3064, 14.0829, 13.8553, 13.6225, 13.3830, 13.1752]),
+            (16, &[13.9494, 13.8867, 13.8425, 13.8111, 13.7918, 12.4414, 12.1924, 11.9434, 11.6944, 11.4452, 11.2354]),
+            (24, &[13.9420, 13.8785, 13.8339, 13.8024, 13.7830, 12.4353, 12.1853, 11.9353, 11.6853, 11.4353, 11.2253]),
+        ],
+        &[900.00, 898.18, 896.35, 894.52, 892.98, 892.98, 891.29, 889.60, 887.90, 886.21, 884.78],
+    );
+}
