@@ -277,15 +277,163 @@ fn interpolate_conspan(span: f64, rise: f64, y: f64, field: &str) -> f64 {
 
 const GEOM_SLICES: usize = 64;
 
-/// Pipe-arch crown depth (spring line to crown) from span and rise.
-fn pipe_arch_crown_depth(span: f64, rise: f64) -> f64 {
-    let min = span / 16.0;
-    let max = rise * 0.5;
-    if min > max {
-        max
-    } else {
-        (rise * 0.375).clamp(min, max)
+/// Standard AISI / HEC-RAS Corrugated Metal & Structural Plate Pipe-Arch table (Charts 34/35,
+/// 2-2/3"x1/2" CMP & 6"x2" 18-in corner-radius structural plate):
+/// `(rise_ft, span_ft, area_full_ft2, perim_full_ft)` indexed by rise.
+/// Source: AISI Handbook of Steel Drainage & Highway Construction Products (1980) and
+/// HEC-RAS 7.0.2 `C_BEG`/`C_FULL` pipe-arch geometry lookup.
+const PIPE_ARCH_18IN_TABLE: [(f64, f64, f64, f64); 15] = [
+    (11.0 / 12.0, 18.0 / 12.0, 1.10, 3.927),
+    (13.0 / 12.0, 22.0 / 12.0, 1.60, 4.712),
+    (16.0 / 12.0, 25.0 / 12.0, 2.20, 5.498),
+    (18.0 / 12.0, 29.0 / 12.0, 2.80, 6.283),
+    (22.0 / 12.0, 36.0 / 12.0, 4.40, 7.854),
+    (27.0 / 12.0, 43.0 / 12.0, 6.40, 9.425),
+    (31.0 / 12.0, 50.0 / 12.0, 8.70, 10.996),
+    (36.0 / 12.0, 58.0 / 12.0, 11.40, 12.566),
+    (40.0 / 12.0, 65.0 / 12.0, 14.30, 14.137),
+    (44.0 / 12.0, 72.0 / 12.0, 17.60, 15.708),
+    (55.0 / 12.0, 73.0 / 12.0, 24.00, 18.050),
+    (57.0 / 12.0, 76.0 / 12.0, 25.29, 18.750),
+    (59.0 / 12.0, 81.0 / 12.0, 26.00, 18.670),
+    (61.0 / 12.0, 84.0 / 12.0, 28.00, 19.500),
+    (72.0 / 12.0, 104.5 / 12.0, 40.00, 23.800),
+];
+
+/// Interpolates standard HEC-RAS/AISI pipe-arch `(span_ft, area_full_ft2, perim_full_ft)` from `rise`.
+fn pipe_arch_table_full(rise: f64) -> (f64, f64, f64) {
+    let first = PIPE_ARCH_18IN_TABLE[0];
+    let last = PIPE_ARCH_18IN_TABLE[PIPE_ARCH_18IN_TABLE.len() - 1];
+    if rise <= first.0 {
+        let s = rise / first.0;
+        return (first.1 * s, first.2 * s * s, first.3 * s);
     }
+    if rise >= last.0 {
+        let s = rise / last.0;
+        return (last.1 * s, last.2 * s * s, last.3 * s);
+    }
+    for w in PIPE_ARCH_18IN_TABLE.windows(2) {
+        if rise <= w[1].0 {
+            let t = (rise - w[0].0) / (w[1].0 - w[0].0);
+            let span = w[0].1 + t * (w[1].1 - w[0].1);
+            let area = w[0].2 + t * (w[1].2 - w[0].2);
+            let perim = w[0].3 + t * (w[1].3 - w[0].3);
+            return (span, area, perim);
+        }
+    }
+    (last.1, last.2, last.3)
+}
+
+/// Raw AISI 3-arc pipe-arch half-width at depth `y` for `(span, rise)` with springline height
+/// `B = 0.31 * rise` and corner radius `Rc = 0.20 * rise`, tangent to top radius `Rt` and bottom
+/// radius `Rb`.
+fn pipe_arch_3arc_width(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || y >= rise || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let b = 0.31 * rise;
+    let rc = (0.20 * rise).min(0.45 * span).min(0.95 * b).min(0.95 * (rise - b));
+    let h_t = rise - b;
+    let x_c = (0.5 * span - rc).max(0.0);
+    let rt = (x_c * x_c + h_t * h_t - rc * rc) / (2.0 * (h_t - rc).max(1e-6));
+    let rb = (x_c * x_c + b * b - rc * rc) / (2.0 * (b - rc).max(1e-6));
+    let sin_t = (x_c / (rt - rc).max(1e-6)).clamp(-1.0, 1.0);
+    let y_t = rise - rt + rt * (1.0 - sin_t * sin_t).max(0.0).sqrt();
+    let sin_b = (x_c / (rb - rc).max(1e-6)).clamp(-1.0, 1.0);
+    let y_b = rb - rb * (1.0 - sin_b * sin_b).max(0.0).sqrt();
+    let half_w = if y >= y_t {
+        let dy = y - (rise - rt);
+        (rt * rt - dy * dy).max(0.0).sqrt()
+    } else if y <= y_b {
+        let dy = rb - y;
+        (rb * rb - dy * dy).max(0.0).sqrt()
+    } else {
+        let dy = y - b;
+        x_c + (rc * rc - dy * dy).max(0.0).sqrt()
+    };
+    2.0 * half_w
+}
+
+fn pipe_arch_3arc_raw_full(span: f64, rise: f64) -> (f64, f64) {
+    let a = integrate_partial_area(|d| pipe_arch_3arc_width(span, rise, d), rise);
+    let p = integrate_partial_perimeter(|d| pipe_arch_3arc_width(span, rise, d), rise, false);
+    (a.max(1e-9), p.max(1e-9))
+}
+
+fn pipe_arch_area(rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let (span_std, a_full, _) = pipe_arch_table_full(rise);
+    if y >= rise {
+        return a_full;
+    }
+    let (raw_a_full, _) = pipe_arch_3arc_raw_full(span_std, rise);
+    let raw_a = integrate_partial_area(|d| pipe_arch_3arc_width(span_std, rise, d), y);
+    raw_a * (a_full / raw_a_full)
+}
+
+fn pipe_arch_top_width(rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || y >= rise || rise <= 0.0 {
+        return 0.0;
+    }
+    let (span_std, a_full, _) = pipe_arch_table_full(rise);
+    let (raw_a_full, _) = pipe_arch_3arc_raw_full(span_std, rise);
+    pipe_arch_3arc_width(span_std, rise, y) * (a_full / raw_a_full)
+}
+
+fn pipe_arch_perimeter(rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let (span_std, _, p_full) = pipe_arch_table_full(rise);
+    if y >= rise {
+        return p_full;
+    }
+    let (_, raw_p_full) = pipe_arch_3arc_raw_full(span_std, rise);
+    let raw_p = integrate_partial_perimeter(|d| pipe_arch_3arc_width(span_std, rise, d), y, false);
+    raw_p * (p_full / raw_p_full)
+}
+
+/// Semi-elliptical arch (HEC-RAS `Arch` shape): flat invert of width `span`, semi-ellipse crown
+/// of height `rise`. Full area = `(pi / 4) * span * rise`.
+fn arch_semi_ellipse_area(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    if y >= rise {
+        return 0.25 * std::f64::consts::PI * span * rise;
+    }
+    let u = (y / rise).clamp(0.0, 1.0);
+    0.5 * span * rise * (u * (1.0 - u * u).max(0.0).sqrt() + u.asin())
+}
+
+fn arch_semi_ellipse_top_width(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || y >= rise || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let u = (y / rise).clamp(0.0, 1.0);
+    span * (1.0 - u * u).max(0.0).sqrt()
+}
+
+fn arch_semi_ellipse_perimeter(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let a = 0.5 * span;
+    let b = rise;
+    let u = (y.min(rise) / rise).clamp(0.0, 1.0);
+    let theta_end = u.asin();
+    let n = 64usize;
+    let dtheta = theta_end / n as f64;
+    let mut half_arc = 0.0;
+    for i in 0..n {
+        let th = (i as f64 + 0.5) * dtheta;
+        let dx = -a * th.sin();
+        let dy = b * th.cos();
+        half_arc += (dx * dx + dy * dy).sqrt() * dtheta;
+    }
+    span + 2.0 * half_arc
 }
 
 /// Horseshoe invert and crown arc depths derived from span/rise.
@@ -326,18 +474,7 @@ fn extended_shape_width(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f6
             }
             2.0 * a * (1.0 - (yc / b).powi(2)).max(0.0).sqrt()
         }
-        CulvertShape::PipeArch => {
-            let crown_h = pipe_arch_crown_depth(span, rise);
-            let spring = rise - crown_h;
-            if y_clamp <= spring {
-                return span;
-            }
-            let yi = y_clamp - spring;
-            if yi >= crown_h {
-                return 0.0;
-            }
-            arc_chord(span, crown_h, crown_h - yi)
-        }
+        CulvertShape::PipeArch => pipe_arch_top_width(rise, y_clamp),
         CulvertShape::Horseshoe => {
             let h_i = horseshoe_invert_depth(span, rise);
             let h_c = horseshoe_crown_depth(span, rise, h_i);
@@ -397,18 +534,63 @@ fn integrate_partial_perimeter(
     p
 }
 
+fn ellipse_area(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let a = 0.5 * span;
+    let b = 0.5 * rise;
+    if y >= rise {
+        return std::f64::consts::PI * a * b;
+    }
+    let u = ((y - b) / b).clamp(-1.0, 1.0);
+    a * b * (std::f64::consts::FRAC_PI_2 + u * (1.0 - u * u).max(0.0).sqrt() + u.asin())
+}
+
+fn ellipse_perimeter(span: f64, rise: f64, y: f64) -> f64 {
+    if y <= 0.0 || span <= 0.0 || rise <= 0.0 {
+        return 0.0;
+    }
+    let a = 0.5 * span;
+    let b = 0.5 * rise;
+    let u = ((y.min(rise) - b) / b).clamp(-1.0, 1.0);
+    let theta_start = -std::f64::consts::FRAC_PI_2;
+    let theta_end = u.asin();
+    let n = 64usize;
+    let dtheta = (theta_end - theta_start) / n as f64;
+    let mut half_p = 0.0;
+    for i in 0..n {
+        let th = theta_start + (i as f64 + 0.5) * dtheta;
+        let dx = -a * th.sin();
+        let dy = b * th.cos();
+        half_p += (dx * dx + dy * dy).sqrt() * dtheta;
+    }
+    2.0 * half_p
+}
+
 fn extended_shape_area(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f64 {
+    if shape == CulvertShape::Elliptical {
+        return ellipse_area(span, rise, y);
+    }
+    if shape == CulvertShape::PipeArch {
+        return pipe_arch_area(rise, y);
+    }
     let y_clamp = y.min(rise);
     integrate_partial_area(|d| extended_shape_width(shape, span, rise, d), y_clamp)
 }
 
 fn extended_shape_perimeter(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f64 {
+    if shape == CulvertShape::Elliptical {
+        return ellipse_perimeter(span, rise, y);
+    }
+    if shape == CulvertShape::PipeArch {
+        return pipe_arch_perimeter(rise, y);
+    }
     let y_clamp = y.min(rise);
-    let flat_bottom = matches!(shape, CulvertShape::PipeArch);
     integrate_partial_perimeter(
         |d| extended_shape_width(shape, span, rise, d),
         y_clamp,
-        flat_bottom,
+        false,
     )
 }
 
@@ -435,15 +617,7 @@ pub fn get_culvert_area(shape: CulvertShape, span: f64, rise: f64, y: f64) -> f6
             // span is width W
             span * y_clamp
         }
-        CulvertShape::Arch => {
-            // Parabolic arch profile: area = 2/3 * W * D * (1 - (1 - y/D)^1.5)
-            let w = span;
-            if y_clamp >= d {
-                (2.0 / 3.0) * w * d
-            } else {
-                (2.0 / 3.0) * w * d * (1.0 - (1.0 - y_clamp / d).powf(1.5))
-            }
-        }
+        CulvertShape::Arch => arch_semi_ellipse_area(span, d, y_clamp),
         CulvertShape::ConspanArch => interpolate_conspan(span, rise, y_clamp, "area"),
         CulvertShape::PipeArch | CulvertShape::Elliptical | CulvertShape::Horseshoe => {
             extended_shape_area(shape, span, rise, y_clamp)
@@ -462,10 +636,7 @@ pub fn get_culvert_top_width(shape: CulvertShape, span: f64, rise: f64, y: f64) 
     match shape {
         CulvertShape::Circular => 2.0 * (y * (d - y)).sqrt(),
         CulvertShape::Box => span,
-        CulvertShape::Arch => {
-            // Parabolic top width: T(y) = W * sqrt(1 - y/D)
-            span * (1.0 - y / d).sqrt()
-        }
+        CulvertShape::Arch => arch_semi_ellipse_top_width(span, d, y),
         CulvertShape::ConspanArch => interpolate_conspan(span, rise, y, "top_width"),
         CulvertShape::PipeArch | CulvertShape::Elliptical | CulvertShape::Horseshoe => {
             extended_shape_width(shape, span, rise, y)
@@ -498,22 +669,7 @@ pub fn get_culvert_perimeter(shape: CulvertShape, span: f64, rise: f64, y: f64) 
                 span + 2.0 * y_clamp
             }
         }
-        CulvertShape::Arch => {
-            // Bottom width + arc length of the parabolic arch sides.
-            if y_clamp >= d {
-                // Full perimeter using parabolic arc length formula.
-                // Parabola: y = D * (1 - 4x^2 / W^2)
-                let w = span;
-                let t = 4.0 * d / w;
-                let arc_len =
-                    (w / 2.0) * ((1.0 + t * t).sqrt() + (t + (1.0 + t * t).sqrt()).ln() / t);
-                w + arc_len
-            } else {
-                let w = span;
-                let t_width = get_culvert_top_width(shape, span, rise, y_clamp);
-                w + 2.0 * (y_clamp * y_clamp + (w - t_width).powi(2) / 4.0).sqrt()
-            }
-        }
+        CulvertShape::Arch => arch_semi_ellipse_perimeter(span, d, y_clamp),
         CulvertShape::ConspanArch => interpolate_conspan(span, rise, y_clamp, "perimeter"),
         CulvertShape::PipeArch | CulvertShape::Elliptical | CulvertShape::Horseshoe => {
             extended_shape_perimeter(shape, span, rise, y_clamp)
@@ -790,6 +946,11 @@ pub struct CulvertSolveParams {
     pub tapered_throat_chart_number: Option<i32>,
     /// Tapered inlet throat control FHWA HDS-5 scale number (optional).
     pub tapered_throat_scale_number: Option<i32>,
+    /// Steep-barrel outlet-control behavior when subcritical backwater draws down to critical depth.
+    /// `false` (default): match HEC-RAS 7.0.2 `C_OUTLET` (`z_up + yc + (1 + Ke) * hv(yc)`).
+    /// `true`: FHWA HDS-5 Eq. 26/27 / HY-8 handover to inlet control on steep barrels.
+    #[serde(default)]
+    pub use_hds5_steep_inlet_handover: bool,
 }
 
 fn default_num_barrels() -> i32 {
@@ -1052,6 +1213,8 @@ fn road_flow(params: &CulvertSolveParams, energy: f64) -> f64 {
         _ => 2.6,
     };
     let (level, tail) = (feet(energy), feet(params.tw_wsel));
+    let ds_vel_ft = feet(params.ds_velocity);
+    let eg_down = tail + (ds_vel_ft * ds_vel_ft) / (2.0 * G_ENGLISH);
     let profile = params
         .roadway_stations
         .as_ref()
@@ -1059,8 +1222,15 @@ fn road_flow(params: &CulvertSolveParams, energy: f64) -> f64 {
         .filter(|(s, e)| s.len() >= 2 && s.len() == e.len());
     let cfs = if let Some((stations, elevations)) = profile {
         let in_feet = |v: &[f64]| v.iter().copied().map(feet).collect::<Vec<f64>>();
-        roadway_profile_weir_flow(
-            coeff, level, tail, &in_feet(stations), &in_feet(elevations), params.skew_deg,
+        profile_weir_flow_with_eg(
+            coeff,
+            level,
+            tail,
+            eg_down,
+            &in_feet(stations),
+            &in_feet(elevations),
+            params.skew_deg,
+            crate::solvers::gates::Crest::default(),
         )
     } else if let Some(crest) = params.crest_elev {
         let length = if params.weir_length > 0.0 {
@@ -1128,6 +1298,7 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
     let mut max_inlet = f64::NEG_INFINITY;
     let mut max_outlet = f64::NEG_INFINITY;
 
+    let mut all_inlet_superseded = true;
     for (p, count) in &barrel_bases {
         let q_barrel = barrel_q_for_wsel(p, wsel);
         if q_barrel < 1e-9 {
@@ -1141,6 +1312,9 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
         total_fr += bi.barrel_froude * q_i;
         max_inlet = max_inlet.max(bi.wsel_inlet);
         max_outlet = max_outlet.max(bi.wsel_outlet);
+        if !bi.inlet_superseded && bi.wsel_inlet >= bi.wsel_outlet - 1e-6 {
+            all_inlet_superseded = false;
+        }
     }
 
     if total_q < 1e-9 {
@@ -1151,6 +1325,7 @@ fn solve_multi_barrel_barrels(base: &CulvertSolveParams, q_total: f64) -> Barrel
         wsel,
         wsel_inlet: max_inlet,
         wsel_outlet: max_outlet,
+        inlet_superseded: all_inlet_superseded,
         barrel_depth_ft: total_depth / total_q,
         barrel_velocity_ft: total_vel / total_q,
         barrel_froude: total_fr / total_q,
@@ -1179,7 +1354,7 @@ pub fn inlet_nomograph_coeffs(
     if inlet_type != 0 {
         return match (shape, inlet_type) {
             (CulvertShape::Circular, 1) => (0.0098, 2.0, 0.0398, 0.67),
-            (CulvertShape::Circular, 2) => (0.0018, 2.0, 0.0292, 0.74),
+            (CulvertShape::Circular, 2) => (0.0078, 2.0, 0.0292, 0.74),
             (CulvertShape::Circular, 3) => (0.0023, 2.0, 0.0317, 0.715),
             (CulvertShape::Circular, 4) => (0.0340, 1.5, 0.0553, 0.54),
             (CulvertShape::Box, 10) => (0.061, 0.75, 0.0400, 0.80),
@@ -1208,7 +1383,7 @@ pub fn inlet_nomograph_coeffs(
     match shape {
         CulvertShape::Circular => {
             if entrance_loss_coeff <= 0.2 {
-                (0.0018, 2.0, 0.0292, 0.74)
+                (0.0078, 2.0, 0.0292, 0.74)
             } else {
                 (0.0098, 2.0, 0.0398, 0.67)
             }
@@ -1240,7 +1415,7 @@ pub fn fhwa_nomograph_coeffs(chart: i32, scale: i32) -> Option<(f64, f64, f64, f
     match (chart, scale) {
         // Chart 1 (Circular Concrete Pipe)
         (1, 1) => Some((0.0098, 2.00, 0.0398, 0.67, false)),
-        (1, 2) => Some((0.0018, 2.00, 0.0292, 0.74, false)),
+        (1, 2) => Some((0.0078, 2.00, 0.0292, 0.74, false)),
         (1, 3) => Some((0.0045, 2.00, 0.0317, 0.69, false)),
 
         // Chart 2 (Circular CMP)
@@ -1341,10 +1516,12 @@ pub fn fhwa_nomograph_coeffs(chart: i32, scale: i32) -> Option<(f64, f64, f64, f
     }
 }
 
+#[derive(Clone, Copy)]
 struct BarrelSolveInternal {
     wsel: f64,
     wsel_inlet: f64,
     wsel_outlet: f64,
+    inlet_superseded: bool,
     barrel_depth_ft: f64,
     barrel_velocity_ft: f64,
     barrel_froude: f64,
@@ -1625,13 +1802,9 @@ impl CulvertGeometry {
         let dy = (y - d_b) / n_steps as f64;
         let mut sum = 0.0;
         for i in 0..n_steps {
-            let eta_i = d_b + i as f64 * dy;
-            let eta_ip1 = eta_i + dy;
-            let w_i = self.effective_top_width(eta_i, d_b);
-            let w_ip1 = self.effective_top_width(eta_ip1, d_b);
-            let term_i = (y - eta_i) * w_i;
-            let term_ip1 = (y - eta_ip1) * w_ip1;
-            sum += 0.5 * (term_i + term_ip1) * dy;
+            let eta_mid = d_b + (i as f64 + 0.5) * dy;
+            let w_mid = self.effective_top_width(eta_mid, d_b);
+            sum += (y - eta_mid) * w_mid * dy;
         }
         sum
     }
@@ -1692,28 +1865,35 @@ fn solve_inlet_control_elevation(
 
     let culv_slope = (z_up_ft - z_down_ft) / len_ft.max(1.0);
     let f_param = q_cfs / (a_full_eff * d_eff.sqrt());
+    // HDS-5 / HEC-RAS slope correction factor: 0.0 for Form 2 charts (Charts 9-13),
+    // +0.7 for mitered inlets (Chart 2 Scale 2, Chart 34 Scale 2), -0.5 otherwise.
+    let slope_corr = if is_form_2 {
+        0.0
+    } else {
+        match (chart_number, scale_number) {
+            (Some(2), Some(2)) | (Some(34), Some(2)) => 0.7,
+            _ => -0.5,
+        }
+    };
 
     let hw_d_unsub = if is_form_2 {
         k * f_param.powf(m)
     } else {
-        (hc_eff / d_eff) + k * f_param.powf(m) - 0.5 * culv_slope
+        (hc_eff / d_eff) + k * f_param.powf(m) + slope_corr * culv_slope
     };
-    let hw_d_sub = c * f_param.powi(2) + y - 0.5 * culv_slope;
+    let hw_d_sub = c * f_param.powi(2) + y + slope_corr * culv_slope;
 
-    let hw_d = if f_param <= 3.0 {
+    // HEC-RAS C_INLET (HDS-5 Eq. 26/27): unsubmerged <= 3.5, transition 3.5..4.0, submerged >= 4.0.
+    let hw_d = if f_param <= 3.5 {
         hw_d_unsub
     } else if f_param >= 4.0 {
         hw_d_sub
     } else {
-        let t = (f_param - 3.0) / (4.0 - 3.0);
+        let t = (f_param - 3.5) / (4.0 - 3.5);
         (1.0 - t) * hw_d_unsub + t * hw_d_sub
     };
 
-    let hw_inlet_eff = if is_form_2 {
-        hw_d * d_eff
-    } else {
-        (hw_d * d_eff).max(hc_eff)
-    };
+    let hw_inlet_eff = (hw_d * d_eff).max(0.0);
     z_up_ft + db_ft + hw_inlet_eff
 }
 
@@ -1810,6 +1990,404 @@ fn solve_gvf_step(
     best_y2
 }
 
+fn barrel_friction_slope(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    y: f64,
+    db: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+) -> f64 {
+    let y_clamped = y.min(geom.rise);
+    let area = geom.effective_area(y_clamped, db);
+    let p = geom.effective_perimeter(y_clamped, db);
+    let r = if p > 1e-9 { area / p } else { 0.0 };
+    let n = geom.composite_n(y_clamped, db, n_top, n_bottom, depth_bottom_n);
+    let k = if n > 1e-9 && r > 0.0 {
+        (1.486 / n) * area * r.powf(2.0 / 3.0)
+    } else {
+        0.0
+    };
+    if k > 1e-9 {
+        (q_cfs / k).powi(2)
+    } else {
+        0.0
+    }
+}
+
+fn barrel_velocity_head(geom: &CulvertGeometry, q_cfs: f64, y: f64, db: f64) -> f64 {
+    let area = geom.effective_area(y.min(geom.rise), db);
+    if area > 1e-9 {
+        let v = q_cfs / area;
+        (v * v) / (2.0 * G_ENGLISH)
+    } else {
+        0.0
+    }
+}
+
+/// HEC-RAS `C_OUTLET` / `C_DPTH_O` / `C_BCKWTR` / `C_FULL` outlet-control solver.
+///
+/// Uses the direct-step method (`dy = 0.02 ft`) upstream from the outlet depth to the inlet,
+/// switching to full-barrel pressure flow (`C_FULL`) when the open-channel profile reaches the
+/// crown (`y + dy > rise`) or switching from pressurized to open-channel flow when a steep
+/// barrel's HGL drops below the crown.
+fn compute_gvf_outlet_control_detailed(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+    depth_blocked: f64,
+    tw_ft: f64,
+    z_down_ft: f64,
+    z_up_ft: f64,
+    len_ft: f64,
+    yc: f64,
+    entrance_loss_coeff: f64,
+    exit_loss_coeff: f64,
+    ds_vel_hd: f64,
+    us_vel_hd: f64,
+    use_hds5_steep_inlet_handover: bool,
+) -> (f64, bool, f64) {
+    const DIRECT_STEP_DY_FT: f64 = 0.02;
+
+    let rise = geom.rise;
+    let db = depth_blocked.min(rise);
+    let tw_depth = tw_ft - z_down_ft;
+    let hv_full = barrel_velocity_head(geom, q_cfs, rise, db);
+    let sf_full = barrel_friction_slope(geom, q_cfs, rise, db, n_top, n_bottom, depth_bottom_n);
+    let s_bed = (z_up_ft - z_down_ft) / len_ft.max(1e-9);
+
+    let sf_at = |y: f64| barrel_friction_slope(geom, q_cfs, y, db, n_top, n_bottom, depth_bottom_n);
+    let hv_at = |y: f64| barrel_velocity_head(geom, q_cfs, y, db);
+
+    // 1. Downstream starting depth & energy (HEC-RAS C_OUTLET / C_DPTH_O)
+    let (mut y_curr, mut is_full, mut eg_curr) = if tw_depth >= rise {
+        let eg = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+        (rise, true, eg)
+    } else if yc >= rise - 1e-4 {
+        let eg_free = z_down_ft + rise + hv_full;
+        let eg_tw = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+        (rise, true, eg_free.max(eg_tw))
+    } else if tw_depth >= yc {
+        let exit_res = |y: f64| -> f64 {
+            let hv = hv_at(y);
+            (z_down_ft + y + hv)
+                - (tw_ft + ds_vel_hd + exit_loss_coeff * (hv - ds_vel_hd).max(0.0))
+        };
+        if exit_res(yc) >= 0.0 {
+            (yc, false, z_down_ft + yc + hv_at(yc))
+        } else if exit_res(rise) <= 0.0 {
+            let eg = tw_ft + ds_vel_hd + exit_loss_coeff * (hv_full - ds_vel_hd).max(0.0);
+            (rise, true, eg)
+        } else {
+            let mut lo = yc;
+            let mut hi = rise;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if exit_res(mid) < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let y_o = 0.5 * (lo + hi);
+            (y_o, false, z_down_ft + y_o + hv_at(y_o))
+        }
+    } else {
+        (yc, false, z_down_ft + yc + hv_at(yc))
+    };
+
+    let mut went_full = is_full;
+    let mut len_full_from_inlet = 0.0;
+    let mut x = 0.0;
+
+    // 2. If pressurized at outlet, advance full-flow HGL until inlet or crown break
+    if is_full {
+        let eg_at_inlet = eg_curr + len_ft * sf_full;
+        let hgl_at_inlet = eg_at_inlet - z_up_ft - hv_full;
+        if hgl_at_inlet >= rise {
+            eg_curr = eg_at_inlet;
+            len_full_from_inlet = len_ft;
+            x = len_ft;
+        } else {
+            let hgl_start = eg_curr - z_down_ft - hv_full;
+            let dhgl = (hgl_start - hgl_at_inlet).max(1e-12);
+            let frac_full = ((hgl_start - rise) / dhgl).clamp(0.0, 1.0);
+            x = frac_full * len_ft;
+            is_full = false;
+            y_curr = rise;
+            eg_curr = (z_down_ft + s_bed * x) + rise + hv_full;
+        }
+    }
+
+    // 3. Open-channel direct step upstream (HEC-RAS C_BCKWTR) from x toward len_ft
+    if !is_full && x < len_ft - 1e-9 {
+        let mut iter = 0usize;
+        let max_iter = ((rise / DIRECT_STEP_DY_FT).ceil() as usize + 64).min(5000);
+        while x < len_ft - 1e-9 && iter < max_iter {
+            iter += 1;
+            let sf1 = sf_at(y_curr);
+            let s_diff = sf1 - s_bed;
+
+            // At normal depth (sf == s_bed), depth stays constant to the inlet.
+            if s_diff.abs() <= 1e-12 {
+                eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                break;
+            }
+
+            if s_diff > 0.0 {
+                // Depth rises upstream (M2 / M1 below normal depth)
+                let y_next = y_curr + DIRECT_STEP_DY_FT;
+                if y_next > rise {
+                    // HEC-RAS C_BCKWTR stops stepping once y + dy exceeds the crown and
+                    // switches the remaining length (len_ft - x) to C_FULL.
+                    let z_trans = z_down_ft + s_bed * x;
+                    let len_full = (len_ft - x).max(0.0);
+                    eg_curr = (z_trans + rise + hv_full) + len_full * sf_full;
+                    is_full = true;
+                    went_full = true;
+                    len_full_from_inlet = len_full;
+                    y_curr = rise;
+                    break;
+                }
+                let sf2 = sf_at(y_next);
+                let sf_avg = 0.5 * (sf1 + sf2);
+                let denom = sf_avg - s_bed;
+                if denom <= 1e-12 {
+                    // Normal depth lies in [y_curr, y_next]; profile approaches it asymptotically.
+                    let mut lo = y_curr;
+                    let mut hi = y_next;
+                    for _ in 0..32 {
+                        let mid = 0.5 * (lo + hi);
+                        if sf_at(mid) > s_bed {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    y_curr = 0.5 * (lo + hi);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                let e1 = y_curr + hv_at(y_curr);
+                let e2 = y_next + hv_at(y_next);
+                let dx_step = (e2 - e1) / denom;
+                if dx_step <= 0.0 {
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                if x + dx_step >= len_ft {
+                    let frac = ((len_ft - x) / dx_step).clamp(0.0, 1.0);
+                    y_curr += frac * (y_next - y_curr);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                x += dx_step;
+                y_curr = y_next;
+                eg_curr = (z_down_ft + s_bed * x) + y_curr + hv_at(y_curr);
+            } else {
+                // Depth falls upstream (M1 / S1 above normal depth)
+                if y_curr <= yc + 1e-9 {
+                    if use_hds5_steep_inlet_handover {
+                        // Opt-in FHWA HDS-5 / HY-8 steep-barrel handover to inlet control.
+                        return (z_down_ft, went_full, len_full_from_inlet);
+                    }
+                    // HEC-RAS 7.0.2 C_OUTLET: steep barrel reaches critical depth at inlet
+                    // -> EG_inlet = z_up + yc + (1 + Ke) * hv(yc).
+                    y_curr = yc;
+                    eg_curr = z_up_ft + yc + hv_at(yc);
+                    break;
+                }
+                let y_next = (y_curr - DIRECT_STEP_DY_FT).max(yc);
+                let sf2 = sf_at(y_next);
+                let sf_avg = 0.5 * (sf1 + sf2);
+                let denom = sf_avg - s_bed; // negative when falling
+                if denom >= -1e-12 {
+                    // Normal depth lies in [y_next, y_curr]; profile approaches it asymptotically.
+                    let mut lo = y_next;
+                    let mut hi = y_curr;
+                    for _ in 0..32 {
+                        let mid = 0.5 * (lo + hi);
+                        if sf_at(mid) > s_bed {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    y_curr = 0.5 * (lo + hi);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                let e1 = y_curr + hv_at(y_curr);
+                let e2 = y_next + hv_at(y_next);
+                let dx_step = (e2 - e1) / denom; // neg / neg > 0
+                if dx_step <= 0.0 {
+                    if use_hds5_steep_inlet_handover {
+                        return (z_down_ft, went_full, len_full_from_inlet);
+                    }
+                    y_curr = yc;
+                    eg_curr = z_up_ft + yc + hv_at(yc);
+                    break;
+                }
+                if x + dx_step >= len_ft {
+                    let frac = ((len_ft - x) / dx_step).clamp(0.0, 1.0);
+                    y_curr += frac * (y_next - y_curr);
+                    eg_curr = z_up_ft + y_curr + hv_at(y_curr);
+                    break;
+                }
+                x += dx_step;
+                y_curr = y_next;
+                eg_curr = (z_down_ft + s_bed * x) + y_curr + hv_at(y_curr);
+                if y_curr <= yc + 1e-9 {
+                    if use_hds5_steep_inlet_handover {
+                        return (z_down_ft, went_full, len_full_from_inlet);
+                    }
+                    y_curr = yc;
+                    eg_curr = z_up_ft + yc + hv_at(yc);
+                    break;
+                }
+            }
+        }
+    }
+
+    let v_inlet_hd = if is_full {
+        hv_full
+    } else {
+        hv_at(y_curr)
+    };
+    let he = entrance_loss_coeff * v_inlet_hd;
+    let eg_inlet = eg_curr + he;
+    let wsel_outlet = eg_inlet - us_vel_hd;
+    (wsel_outlet, went_full, len_full_from_inlet)
+}
+
+/// HEC-RAS Ch. 6 (`C_I_SUP`) full-barrel supercritical stability ("burp") check.
+///
+/// When outlet-control backwater fills part or all of the barrel (`len_full_from_inlet > 0`) yet
+/// the inlet-control equation predicts a higher headwater energy, HEC-RAS checks whether the
+/// contracted supercritical jet behind the entrance (`y_vc = 0.70 * d_eff + db_ft`) can stay
+/// supercritical past the full-barrel zone and sweep out a pressurized hydraulic jump.
+/// If `HW / D <= 1.5`, if the M3 profile reaches critical depth inside the full-barrel zone
+/// (`l_m3 <= len_full_from_inlet`), or if pressurized tailwater momentum exceeds supercritical
+/// momentum (`F_tw >= F_sup`), the air pocket is swept out ("burps") and full-barrel outlet
+/// control governs.
+fn inlet_control_burps_to_full_outlet(
+    geom: &CulvertGeometry,
+    q_cfs: f64,
+    n_top: f64,
+    n_bottom: f64,
+    depth_bottom_n: f64,
+    db_ft: f64,
+    z_up_ft: f64,
+    z_down_ft: f64,
+    tw_ft: f64,
+    len_ft: f64,
+    len_full_from_inlet: f64,
+    yc: f64,
+    eg_inlet_ft: f64,
+) -> bool {
+    let rise = geom.rise;
+    let d_eff = (rise - db_ft).max(0.01);
+    let hw_inlet = eg_inlet_ft - (z_up_ft + db_ft);
+    if hw_inlet / d_eff <= 1.5 {
+        return true;
+    }
+    if len_ft <= 1e-6 || len_full_from_inlet <= 1e-6 || yc <= db_ft + 1e-6 {
+        return false;
+    }
+
+    let y_limit = yc.min(rise);
+    let s0 = (z_up_ft - z_down_ft) / len_ft.max(1e-9);
+    // Vena contracta depth matching an area contraction ratio Cc = A_vc / A_full = 0.72
+    // (corresponds to y/D ≈ 0.675 on circular/elliptical barrels and 0.72 on rectangular boxes).
+    let a_full_vc = geom.effective_area(rise, db_ft);
+    let target_a_vc = 0.72 * a_full_vc;
+    let y_vc = if target_a_vc <= 1e-9 {
+        db_ft + 0.70 * d_eff
+    } else {
+        let mut lo = db_ft;
+        let mut hi = rise;
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if geom.effective_area(mid, db_ft) < target_a_vc {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let (l_m3, y_end, reached_limit) = if y_vc >= y_limit {
+        (0.0, y_limit, true)
+    } else {
+        // Direct-step supercritical M3 integration downstream from y_vc toward y_limit
+        let steps = 80usize;
+        let dy = (y_limit - y_vc) / steps as f64;
+        let mut l_m3 = 0.0;
+        let mut y_end = y_vc;
+        let mut reached = true;
+        for i in 0..steps {
+            let ya = y_vc + (i as f64) * dy;
+            let yb = y_vc + ((i + 1) as f64) * dy;
+            let ea = ya + barrel_velocity_head(geom, q_cfs, ya, db_ft);
+            let eb = yb + barrel_velocity_head(geom, q_cfs, yb, db_ft);
+            let sfa =
+                barrel_friction_slope(geom, q_cfs, ya, db_ft, n_top, n_bottom, depth_bottom_n);
+            let sfb =
+                barrel_friction_slope(geom, q_cfs, yb, db_ft, n_top, n_bottom, depth_bottom_n);
+            let sf_avg = 0.5 * (sfa + sfb);
+            if s0 >= sf_avg - 1e-12 {
+                // Steep barrel: supercritical flow accelerates / stays below y_limit.
+                y_end = ya;
+                reached = false;
+                break;
+            }
+            let dx = (eb - ea) / (s0 - sf_avg);
+            if dx <= 0.0 {
+                y_end = ya;
+                reached = false;
+                break;
+            }
+            if l_m3 + dx >= len_ft {
+                let frac = ((len_ft - l_m3) / dx).clamp(0.0, 1.0);
+                y_end = ya + frac * (yb - ya);
+                l_m3 = len_ft;
+                reached = false;
+                break;
+            }
+            l_m3 += dx;
+            y_end = yb;
+        }
+        (l_m3, y_end, reached)
+    };
+
+    if reached_limit && l_m3 <= len_full_from_inlet {
+        return true;
+    }
+
+    let tw_depth = tw_ft - z_down_ft;
+    let sf_full = barrel_friction_slope(geom, q_cfs, rise, db_ft, n_top, n_bottom, depth_bottom_n);
+    let is_pressurized_outlet = tw_depth >= rise || (yc >= rise - 1e-4 && sf_full > s0);
+    if !is_pressurized_outlet {
+        return false;
+    }
+
+    // Check whether pressurized-barrel momentum forces a hydraulic jump inside the barrel
+    let f_sup = geom.specific_force(y_end, q_cfs, db_ft);
+    let a_full = geom.effective_area(rise, db_ft);
+    let hgl_start = tw_depth.max(rise);
+    let hgl_bar = (hgl_start + len_ft * (sf_full - s0)).max(hgl_start);
+    let m_press = geom.static_moment(rise, db_ft) + a_full * (hgl_bar - rise);
+    let f_tw = if a_full > 1e-9 {
+        m_press + (q_cfs * q_cfs) / (G_ENGLISH * a_full)
+    } else {
+        m_press
+    };
+    f_tw >= f_sup
+}
+
 fn compute_gvf_outlet_control(
     geom: &CulvertGeometry,
     q_cfs: f64,
@@ -1827,99 +2405,25 @@ fn compute_gvf_outlet_control(
     ds_vel_hd: f64,
     us_vel_hd: f64,
 ) -> f64 {
-    let rise = geom.rise;
-    let db = depth_blocked.min(rise);
-    let tw_depth = tw_ft - z_down_ft;
-    
-    let (mut y_start, mut is_full) = if tw_depth >= rise {
-        (rise, true)
-    } else {
-        (tw_depth.max(yc).min(rise), false)
-    };
-
-    let area_exit = geom.effective_area(y_start, db);
-    let v_exit = if area_exit > 1e-9 { q_cfs / area_exit } else { 0.0 };
-    let v_exit_hd = (v_exit * v_exit) / (2.0 * G_ENGLISH);
-    
-    let eg_start = if is_full {
-        tw_ft + ds_vel_hd + exit_loss_coeff * (v_exit_hd - ds_vel_hd).max(0.0)
-    } else if tw_depth >= yc {
-        tw_ft + ds_vel_hd + exit_loss_coeff * (v_exit_hd - ds_vel_hd).max(0.0)
-    } else {
-        z_down_ft + y_start + v_exit_hd
-    };
-
-    let n_steps = 10;
-    let dx = len_ft / n_steps as f64;
-    let mut y_curr = y_start;
-    let mut eg_curr = eg_start;
-
-    for i in 0..n_steps {
-        let z_i = z_down_ft + (i as f64) * (z_up_ft - z_down_ft) / n_steps as f64;
-        let z_ip1 = z_down_ft + ((i + 1) as f64) * (z_up_ft - z_down_ft) / n_steps as f64;
-
-        if is_full {
-            let area_full = geom.effective_area(rise, db);
-            let p_full = geom.effective_perimeter(rise, db);
-            let r_full = if p_full > 1e-9 { area_full / p_full } else { 0.0 };
-            let n_full = geom.composite_n(rise, db, n_top, n_bottom, depth_bottom_n);
-            let k_full = if n_full > 1e-9 && r_full > 0.0 {
-                (1.486 / n_full) * area_full * r_full.powf(2.0 / 3.0)
-            } else {
-                0.0
-            };
-            let sf_full = if k_full > 1e-9 { (q_cfs / k_full).powi(2) } else { 0.0 };
-            eg_curr += dx * sf_full; 
-            
-            let hgl_depth = eg_curr - z_ip1 - (q_cfs * q_cfs) / (2.0 * G_ENGLISH * area_full * area_full);
-            if hgl_depth < rise {
-                is_full = false;
-                y_curr = hgl_depth.max(db);
-            } else {
-                y_curr = rise;
-            }
-        } else {
-            let y_next = solve_gvf_step(
-                geom,
-                q_cfs,
-                n_top,
-                n_bottom,
-                depth_bottom_n,
-                depth_blocked,
-                y_curr,
-                z_i,
-                z_ip1,
-                dx,
-                true,
-                yc,
-            );
-            if y_next <= yc + 1e-4 && yc <= rise {
-                return z_down_ft; // Subcritical GVF profile drew down to critical depth; wave cannot propagate upstream
-            }
-            y_curr = y_next;
-
-            if y_curr >= rise {
-                is_full = true;
-                let area_full = geom.effective_area(rise, db);
-                let v_full = q_cfs / area_full;
-                let hv_full = (v_full * v_full) / (2.0 * G_ENGLISH);
-                eg_curr = y_curr + z_ip1 + hv_full;
-            } else {
-                let area_curr = geom.effective_area(y_curr, db);
-                let v_curr = if area_curr > 1e-9 { q_cfs / area_curr } else { 0.0 };
-                let hv_curr = (v_curr * v_curr) / (2.0 * G_ENGLISH);
-                eg_curr = y_curr + z_ip1 + hv_curr;
-            }
-        }
-    }
-
-    let area_inlet = geom.effective_area(y_curr, db);
-    let v_inlet = if area_inlet > 1e-9 { q_cfs / area_inlet } else { 0.0 };
-    let v_inlet_hd = (v_inlet * v_inlet) / (2.0 * G_ENGLISH);
-    let he = entrance_loss_coeff * v_inlet_hd;
-    let eg_inlet = eg_curr + he;
-    let wsel_outlet = eg_inlet - us_vel_hd;
-    wsel_outlet
+    compute_gvf_outlet_control_detailed(
+        geom,
+        q_cfs,
+        n_top,
+        n_bottom,
+        depth_bottom_n,
+        depth_blocked,
+        tw_ft,
+        z_down_ft,
+        z_up_ft,
+        len_ft,
+        yc,
+        entrance_loss_coeff,
+        exit_loss_coeff,
+        ds_vel_hd,
+        us_vel_hd,
+        false,
+    )
+    .0
 }
 
 fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelSolveInternal {
@@ -2066,7 +2570,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
     // Inlet control gives an energy level. Turn it into a water level, as for outlet control.
     wsel_inlet -= us_vel_hd;
 
-    let wsel_outlet = compute_gvf_outlet_control(
+    let (wsel_outlet, went_full_outlet, len_full_outlet) = compute_gvf_outlet_control_detailed(
         &geom,
         q_cfs,
         params.roughness_n,
@@ -2082,9 +2586,33 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
         params.exit_loss_coeff,
         ds_vel_hd,
         us_vel_hd,
+        params.use_hds5_steep_inlet_handover,
     );
 
-    let wsel_up_ft = wsel_inlet.max(wsel_outlet);
+    let eg_inlet_ft = wsel_inlet + us_vel_hd;
+    let inlet_superseded = went_full_outlet
+        && wsel_inlet > wsel_outlet
+        && inlet_control_burps_to_full_outlet(
+            &geom,
+            q_cfs,
+            params.roughness_n,
+            params.manning_n_bottom,
+            dbn_ft,
+            db_ft,
+            z_up_ft,
+            z_down_ft,
+            tw_ft,
+            len_ft,
+            len_full_outlet,
+            yc,
+            eg_inlet_ft,
+        );
+
+    let wsel_up_ft = if inlet_superseded {
+        wsel_outlet
+    } else {
+        wsel_inlet.max(wsel_outlet)
+    };
 
     let wsel_user = if params.units == UnitSystem::Metric {
         wsel_up_ft * FT_TO_M
@@ -2122,6 +2650,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
         wsel: wsel_user,
         wsel_inlet: wsel_inlet_user,
         wsel_outlet: wsel_outlet_user,
+        inlet_superseded,
         barrel_depth_ft: y_barrel,
         barrel_velocity_ft: v_barrel,
         barrel_froude,
@@ -2129,7 +2658,7 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
 }
 
 fn barrel_control_type(barrel: &BarrelSolveInternal) -> String {
-    if barrel.wsel_inlet >= barrel.wsel_outlet - 1e-6 {
+    if !barrel.inlet_superseded && barrel.wsel_inlet >= barrel.wsel_outlet - 1e-6 {
         "inlet".to_string()
     } else {
         "outlet".to_string()
@@ -2175,6 +2704,30 @@ pub(crate) fn profile_weir_flow(
     skew_deg: f64,
     crest: crate::solvers::gates::Crest,
 ) -> f64 {
+    profile_weir_flow_with_eg(
+        cw_us,
+        wsel_ft,
+        tw_ft,
+        tw_ft,
+        stations_ft,
+        elevations_ft,
+        skew_deg,
+        crest,
+    )
+}
+
+/// Flow over a crest profile using HEC-RAS `B_WEIR` midpoint head (`C * L * H_mid^1.5`) and
+/// effective downstream submergence (`WS_2` / `EG_2` blend for road crests).
+pub(crate) fn profile_weir_flow_with_eg(
+    cw_us: f64,
+    wsel_ft: f64,
+    tw_ft: f64,
+    eg_down_ft: f64,
+    stations_ft: &[f64],
+    elevations_ft: &[f64],
+    skew_deg: f64,
+    crest: crate::solvers::gates::Crest,
+) -> f64 {
     if stations_ft.len() < 2 || elevations_ft.len() != stations_ft.len() {
         return 0.0;
     }
@@ -2185,7 +2738,6 @@ pub(crate) fn profile_weir_flow(
         if w <= 0.0 {
             continue;
         }
-        // Integrate over the wet part of the segment, where the head varies linearly.
         let (h0, h1) = (wsel_ft - elevations_ft[i], wsel_ft - elevations_ft[i + 1]);
         let (low, high) = (h0.min(h1), h0.max(h1));
         if high < 1e-9 {
@@ -2193,14 +2745,22 @@ pub(crate) fn profile_weir_flow(
         }
         let wet = if low >= 0.0 { w } else { w * high / (high - low) };
         let low = low.max(0.0);
-        let mean_head_power = if high - low > 1e-6 {
-            0.4 * (high.powf(2.5) - low.powf(2.5)) / (high - low)
-        } else {
-            high.powf(1.5)
-        };
         let head = 0.5 * (low + high);
-        let tail_above = (tw_ft - (wsel_ft - head)).max(0.0);
-        let submergence_ratio = (tail_above / head).clamp(0.0, 1.0);
+        // HEC-RAS B_WEIR evaluates free weir flow per linear segment from segment length and
+        // midpoint head `H_mid = 0.5 * (low + high)` (`Q_free = C * L * H_mid^1.5`).
+        let mean_head_power = head.powf(1.5);
+        let crest_mid = wsel_ft - head;
+        let submergence_ratio = if eg_down_ft > tw_ft {
+            crate::solvers::bridge::effective_weir_submergence(
+                wsel_ft,
+                tw_ft,
+                eg_down_ft,
+                crest_mid,
+            )
+        } else {
+            let tail_above = (tw_ft - crest_mid).max(0.0);
+            (tail_above / head).clamp(0.0, 1.0)
+        };
         let factor = crest.factor(head, submergence_ratio);
         total_q += cw_us * wet * mean_head_power * factor;
     }
@@ -2310,10 +2870,26 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
         }
     }
 
+    let ds_vel_ft = if params.units == UnitSystem::Metric {
+        params.ds_velocity / FT_TO_M
+    } else {
+        params.ds_velocity
+    };
+    let eg_down_ft = tw_ft + (ds_vel_ft * ds_vel_ft) / (2.0 * G_ENGLISH);
+
     let get_q_weir_cfs = |wsel_f: f64| -> f64 {
         let wsel_f = wsel_f + velocity_head_ft;
         if let (Some(ref sts), Some(ref els)) = (&roadway_stations_ft, &roadway_elevations_ft) {
-            roadway_profile_weir_flow(cw_us, wsel_f, tw_ft, sts, els, params.skew_deg)
+            profile_weir_flow_with_eg(
+                cw_us,
+                wsel_f,
+                tw_ft,
+                eg_down_ft,
+                sts,
+                els,
+                params.skew_deg,
+                crate::solvers::gates::Crest::default(),
+            )
         } else {
             weir_flow_us(cw_us, length_ft, wsel_f, crest_ft, tw_ft)
         }
@@ -2364,6 +2940,46 @@ pub fn solve_culvert(params: &CulvertSolveParams) -> CulvertSolveResult {
         best_q_barrel = mid_q;
         best_q_weir = q_weir;
         best_barrel = mid_barrel;
+    }
+
+    // HEC-RAS two-pass culvert+weir check: when `C_I_SUP` creates a non-monotonic drop from
+    // inlet control to full-barrel outlet control as Q rises, the combined bisection above can
+    // stop on the higher-energy un-burped branch. Also solve the monotonic outlet-control pass;
+    // if `C_I_SUP` supersedes inlet control at that outlet equilibrium, it governs.
+    if !best_barrel.inlet_superseded && best_barrel.wsel_inlet > best_barrel.wsel_outlet + 1e-6 {
+        let mut lo = 0.0;
+        let mut hi = q_total;
+        let mut out_q_barrel = 0.0;
+        let mut out_q_weir = q_total;
+        let mut out_barrel = best_barrel;
+        for _ in 0..32 {
+            let mid_q = 0.5 * (lo + hi);
+            let mid_barrel = solve_culvert_barrels(&params, mid_q);
+            let mid_wsel_ft = if params.units == UnitSystem::Metric {
+                mid_barrel.wsel_outlet / FT_TO_M
+            } else {
+                mid_barrel.wsel_outlet
+            };
+            let q_weir_cfs = get_q_weir_cfs(mid_wsel_ft);
+            let q_weir = if params.units == UnitSystem::Metric {
+                q_weir_cfs * CFS_TO_CMS
+            } else {
+                q_weir_cfs
+            };
+            if mid_q + q_weir < q_total {
+                lo = mid_q;
+            } else {
+                hi = mid_q;
+            }
+            out_q_barrel = mid_q;
+            out_q_weir = q_weir;
+            out_barrel = mid_barrel;
+        }
+        if out_barrel.inlet_superseded {
+            best_q_barrel = out_q_barrel;
+            best_q_weir = out_q_weir;
+            best_barrel = out_barrel;
+        }
     }
 
     let control = if best_q_weir > 0.01 * q_total {
@@ -2766,26 +3382,21 @@ mod tests {
 
     #[test]
     fn culvert_headwater_residual_matches_solve_culvert() {
-        let params = us_circular_baseline();
-        let solved = solve_culvert(&params);
-        assert_eq!(solved.control_type, "inlet");
-        let y_ds = if params.units == UnitSystem::Metric {
-            params.tw_wsel
-        } else {
-            params.tw_wsel * FT_TO_M
-        };
-        let q = if params.units == UnitSystem::Metric {
-            params.q
-        } else {
-            params.q * CFS_TO_CMS
-        };
-        let y_us = if params.units == UnitSystem::Metric {
-            solved.wsel
-        } else {
-            solved.wsel * FT_TO_M
-        };
-        let residual = culvert_headwater_residual(y_us, y_ds, q, &params).expect("inlet residual");
-        assert!(residual.r.abs() < 0.05);
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET (default; old HDS-5 Eq. 26 handed Q=100 to
+        // "inlet" at ~14.25 ft), us_circular_baseline (Q=100, D=5, S=0.01, Ke=0.5) is "outlet"
+        // at ~14.595 ft, while Q=200 is "inlet". Verify residual matches solve_culvert for both.
+        for (q, expected_ctrl) in [(100.0, "outlet"), (200.0, "inlet")] {
+            let mut params = us_circular_baseline();
+            params.q = q;
+            let solved = solve_culvert(&params);
+            assert_eq!(solved.control_type, expected_ctrl);
+            let y_ds = params.tw_wsel * FT_TO_M;
+            let q_cms = params.q * CFS_TO_CMS;
+            let y_us = solved.wsel * FT_TO_M;
+            let residual = culvert_headwater_residual(y_us, y_ds, q_cms, &params)
+                .expect("culvert residual");
+            assert!(residual.r.abs() < 0.05);
+        }
     }
 
     #[test]
@@ -2835,9 +3446,24 @@ mod tests {
         let area_circ_half = get_culvert_area(CulvertShape::Circular, 5.0, 5.0, 2.5);
         assert!((area_circ_half - expected_circ_full / 2.0).abs() < 1e-6);
 
-        // Arch area full (2/3 * W * D)
+        // Arch area full: HEC-RAS semi-ellipse (A = pi/4 * W * D; old parabolic approximation was
+        // 2/3 * W * D = 16.0 ft^2).
         let area_arch_full = get_culvert_area(CulvertShape::Arch, 6.0, 4.0, 4.0);
-        assert!((area_arch_full - 16.0).abs() < 1e-6);
+        let expected_arch_full = 0.25 * std::f64::consts::PI * 6.0 * 4.0;
+        assert!((area_arch_full - expected_arch_full).abs() < 1e-6);
+
+        // Pipe-Arch area full: AISI / HEC-RAS 7.0.2 table (58"x36" = 11.40 ft^2, 72"x44" = 17.60 ft^2,
+        // and interpolated rise=4.0 ft = 19.927 ft^2).
+        assert!((get_culvert_area(CulvertShape::PipeArch, 4.833, 3.0, 3.0) - 11.40).abs() < 1e-6);
+        assert!(
+            (get_culvert_area(CulvertShape::PipeArch, 6.0, 44.0 / 12.0, 44.0 / 12.0) - 17.60).abs()
+                < 1e-6
+        );
+        let expected_pa_4ft = 17.60 + (4.0 / 11.0) * (24.00 - 17.60);
+        assert!(
+            (get_culvert_area(CulvertShape::PipeArch, 5.68, 4.0, 4.0) - expected_pa_4ft).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -2886,12 +3512,12 @@ mod tests {
             0.0,   // us_velocity
         );
 
-        // Under inlet control, HW depth above inlet invert is ~4.25 ft.
-        // So WSEL_up should be ~14.25 ft. Let's verify.
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET (z_up + yc + (1 + Ke) * hv(yc)), HW depth
+        // above inlet invert is ~4.595 ft (old HDS-5 Eq. 26 / HY-8 inlet-handover value: ~4.25 ft).
         let hw_depth_low = wsel_up_low - 10.0;
         assert!(
-            (hw_depth_low - 4.25).abs() < 0.05,
-            "expected ~4.25, got {}",
+            (hw_depth_low - 4.595).abs() < 0.05,
+            "expected ~4.595 (HEC-RAS 7.0.2 C_OUTLET; old HDS-5 ~4.25), got {}",
             hw_depth_low
         );
 
@@ -2928,8 +3554,11 @@ mod tests {
 
     #[test]
     fn test_explicit_inlet_type_differs_from_legacy() {
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, Q=100 cfs is outlet-controlled at ~14.595 ft
+        // (old HDS-5 handed Q=100 to inlet control at ~14.25 vs ~14.37 ft). At Q=200 cfs,
+        // submerged inlet control governs and differentiates explicit vs legacy inlet nomographs.
         let base = CulvertSolveParams {
-            q: 100.0,
+            q: 200.0,
             shape_type: 0,
             inlet_type: 0,
             span: 5.0,
@@ -2943,26 +3572,6 @@ mod tests {
             tw_wsel: 12.0,
             units: UnitSystem::USCustomary,
             manning_n_bottom: 0.012,
-            depth_bottom_n: 0.0,
-            depth_blocked: 0.0,
-            ds_velocity: 0.0,
-            us_velocity: 0.0,
-            crest_elev: None,
-            weir_coeff: 0.0,
-            weir_length: 0.0,
-            num_barrels: 1,
-            active_barrels: 0,
-            skew_deg: 0.0,
-            barrel_spans: None,
-            barrel_rises: None,
-            custom_shape_tbl_y: None,
-            custom_shape_tbl_area: None,
-            custom_shape_tbl_perimeter: None,
-            custom_shape_tbl_top_width: None,
-            roadway_stations: None,
-            roadway_elevations: None,
-            chart_number: None,
-            scale_number: None,
             ..Default::default()
         };
         let legacy = solve_culvert(&base).wsel;
@@ -3103,7 +3712,13 @@ mod tests {
             scale_number: None,
             ..Default::default()
         };
-        assert_eq!(solve_culvert(&params).control_type, "inlet");
+        // HEC-RAS 7.0.2 steep-barrel C_OUTLET governs at Q=100 ("outlet", ~14.595 ft; old HDS-5
+        // value was "inlet", ~14.25 ft). Higher discharge Q=200 enters inlet control.
+        assert_eq!(solve_culvert(&params).control_type, "outlet");
+
+        let mut inlet_params = params.clone();
+        inlet_params.q = 200.0;
+        assert_eq!(solve_culvert(&inlet_params).control_type, "inlet");
 
         let mut outlet_params = params.clone();
         outlet_params.tw_wsel = 15.0;
@@ -3236,13 +3851,17 @@ mod tests {
         };
         let result = solve_culvert(&params);
         assert!(result.wsel < 20.0);
-        assert_eq!(result.control_type, "inlet");
+        // HEC-RAS 7.0.2 steep-barrel C_OUTLET governs over unsubmerged inlet control at Q=100
+        // (~14.595 ft, "outlet"; old HDS-5 Eq. 26 value was ~14.25 ft, "inlet").
+        assert_eq!(result.control_type, "outlet");
     }
 
     #[test]
     fn test_extended_diagnostics_inlet_control() {
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, Q=100 cfs is outlet-controlled (~14.595 ft;
+        // old HDS-5 was "inlet" at ~14.25 ft). Q=200 cfs exercises inlet-control diagnostics.
         let params = CulvertSolveParams {
-            q: 100.0,
+            q: 200.0,
             shape_type: 0,
             inlet_type: 0,
             span: 5.0,
@@ -3256,33 +3875,13 @@ mod tests {
             tw_wsel: 12.0,
             units: UnitSystem::USCustomary,
             manning_n_bottom: 0.012,
-            depth_bottom_n: 0.0,
-            depth_blocked: 0.0,
-            ds_velocity: 0.0,
-            us_velocity: 0.0,
-            crest_elev: None,
-            weir_coeff: 0.0,
-            weir_length: 0.0,
-            num_barrels: 1,
-            active_barrels: 0,
-            skew_deg: 0.0,
-            barrel_spans: None,
-            barrel_rises: None,
-            custom_shape_tbl_y: None,
-            custom_shape_tbl_area: None,
-            custom_shape_tbl_perimeter: None,
-            custom_shape_tbl_top_width: None,
-            roadway_stations: None,
-            roadway_elevations: None,
-            chart_number: None,
-            scale_number: None,
             ..Default::default()
         };
         let result = solve_culvert(&params);
         assert_eq!(result.control_type, "inlet");
         assert!((result.wsel - result.wsel_inlet).abs() < 1e-6);
         assert!(result.wsel_outlet < result.wsel_inlet);
-        assert!((result.q_barrel - 100.0).abs() < 1e-6);
+        assert!((result.q_barrel - 200.0).abs() < 1e-6);
         assert!(result.q_weir.abs() < 1e-6);
         assert!(result.barrel_depth > 0.0);
         assert!(result.barrel_velocity > 0.0);
@@ -3291,13 +3890,18 @@ mod tests {
 
     #[test]
     fn test_adverse_barrel_slope_increases_headwater() {
+        // HEC-RAS 7.0.2 steep-barrel C_OUTLET evaluates critical depth + entrance loss at the
+        // inlet on smooth steep barrels (downhill = 14.595 ft vs flat M2 = 14.585 ft at n=0.012;
+        // old HDS-5 Eq. 26 handed downhill to inlet control at ~14.25 ft). With realistic CMP
+        // roughness (n=0.024) friction losses exceed the entrance-loss difference, so
+        // adverse > flat > downhill holds under HEC-RAS 7.0.2 as well as HDS-5.
         let base = CulvertSolveParams {
             q: 100.0,
             shape_type: 0,
             inlet_type: 1,
             span: 5.0,
             rise: 5.0,
-            roughness_n: 0.012,
+            roughness_n: 0.024,
             length: 100.0,
             entrance_loss_coeff: 0.5,
             exit_loss_coeff: 1.0,
@@ -3305,27 +3909,7 @@ mod tests {
             z_up: 10.0,
             tw_wsel: 12.0,
             units: UnitSystem::USCustomary,
-            manning_n_bottom: 0.012,
-            depth_bottom_n: 0.0,
-            depth_blocked: 0.0,
-            ds_velocity: 0.0,
-            us_velocity: 0.0,
-            crest_elev: None,
-            weir_coeff: 0.0,
-            weir_length: 0.0,
-            num_barrels: 1,
-            active_barrels: 0,
-            skew_deg: 0.0,
-            barrel_spans: None,
-            barrel_rises: None,
-            custom_shape_tbl_y: None,
-            custom_shape_tbl_area: None,
-            custom_shape_tbl_perimeter: None,
-            custom_shape_tbl_top_width: None,
-            roadway_stations: None,
-            roadway_elevations: None,
-            chart_number: None,
-            scale_number: None,
+            manning_n_bottom: 0.024,
             ..Default::default()
         };
         let flat = CulvertSolveParams {
@@ -3350,6 +3934,22 @@ mod tests {
             flat_hw,
             downhill_hw
         );
+    }
+
+    #[test]
+    fn test_hds5_steep_inlet_handover_opt_in() {
+        // Explicit HDS-5 Eq. 26/27 opt-in (`use_hds5_steep_inlet_handover = true`) preserves
+        // HY-8 steep-barrel handover to inlet control (~14.25 ft, "inlet"), while the default
+        // (`false`) matches HEC-RAS 7.0.2 C_OUTLET (~14.595 ft, "outlet").
+        let mut params = us_circular_baseline();
+        let hecras = solve_culvert(&params);
+        assert_eq!(hecras.control_type, "outlet");
+        assert!((hecras.wsel - 14.5955).abs() < 0.01, "hecras={}", hecras.wsel);
+
+        params.use_hds5_steep_inlet_handover = true;
+        let hds5 = solve_culvert(&params);
+        assert_eq!(hds5.control_type, "inlet");
+        assert!((hds5.wsel - 14.25).abs() < 0.05, "hds5={}", hds5.wsel);
     }
 
     #[test]
@@ -3879,13 +4479,18 @@ mod tests {
 
     #[test]
     fn test_box_culvert_inlet_and_outlet_regimes() {
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, Q=100 cfs in an 8x6 box (S=0.01) is
+        // outlet-controlled at critical depth + entrance loss (old HDS-5 Eq. 26 value: "inlet").
+        // Q=600 cfs exercises submerged inlet control, and tw=15.0 exercises tailwater outlet control.
         let mut inlet_case = us_circular_baseline();
         inlet_case.shape_type = 1;
         inlet_case.span = 8.0;
         inlet_case.rise = 6.0;
         inlet_case.inlet_type = 11;
+        inlet_case.q = 600.0;
         assert_eq!(solve_culvert(&inlet_case).control_type, "inlet");
 
+        inlet_case.q = 100.0;
         inlet_case.tw_wsel = 15.0;
         let outlet = solve_culvert(&inlet_case);
         assert_eq!(outlet.control_type, "outlet");
@@ -3894,9 +4499,12 @@ mod tests {
 
     #[test]
     fn test_metric_units_circular_inlet_control() {
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, Q=2.83 cms (100 cfs) in D=1.524 m (5 ft)
+        // is "outlet" at HW~1.40 m (old HDS-5 Eq. 26 value: "inlet" at ~1.295 m).
+        // Q=5.66 cms (200 cfs) enters inlet control in metric units.
         let mut p = us_circular_baseline();
         p.units = UnitSystem::Metric;
-        p.q = 2.83;
+        p.q = 5.66;
         p.span = 1.524;
         p.rise = 1.524;
         p.length = 30.48;
@@ -3906,7 +4514,7 @@ mod tests {
         let r = solve_culvert(&p);
         assert_eq!(r.control_type, "inlet");
         let hw_depth = r.wsel - p.z_up;
-        assert!(hw_depth > 1.0 && hw_depth < 2.0);
+        assert!(hw_depth > 1.5 && hw_depth < 3.5, "hw_depth={hw_depth}");
     }
 
     #[test]
@@ -4362,8 +4970,11 @@ mod tests {
 
     #[test]
     fn test_tapered_inlet_throat_and_face_control() {
+        // Under HEC-RAS 7.0.2 steep-barrel C_OUTLET, Q=150 cfs in a 5x5 box (S=0.01) is
+        // outlet-controlled (old HDS-5 Eq. 26 handed Q=150 to inlet control). At Q=320 cfs,
+        // submerged inlet control governs so tapered throat/face control differs from standard.
         let mut params = us_circular_baseline();
-        params.q = 150.0;
+        params.q = 320.0;
         params.shape_type = 1; // Box
         params.span = 5.0;
         params.rise = 5.0;

@@ -53,8 +53,9 @@
       "tw_wsel": 102.0,
       "q_cfs": 500.0,
       "num_barrels": 1,
-      "expected_control": "inlet",
-      "expected_wsel_ft": 108.606
+      "expected_control": "outlet",
+      "expected_wsel_ft": 108.666,
+      "note": "HEC-RAS 7.0.2 steep-barrel C_OUTLET = z_up + yc + (1+Ke)*hv(yc) = 108.666 ft (old HDS-5 Eq. 26 inlet-handover value: inlet, 108.606 ft)"
     },
     {
       "name": "circular_multi_barrel_2x36in",
@@ -73,7 +74,7 @@
       "num_barrels": 2,
       "active_barrels": 2,
       "expected_control": "outlet",
-      "expected_wsel_ft": 33.623
+      "expected_wsel_ft": 33.679
     },
     {
       "name": "circular_adverse_slope",

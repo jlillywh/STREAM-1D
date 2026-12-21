@@ -390,70 +390,73 @@ pub(crate) fn flow_weighted_length(k1: [f64; 3], k2: [f64; 3], lengths: [f64; 3]
     sum
 }
 
-/// Schneider et al. (1977) optimum approach section distance `L_opt` for opening width `b`
-/// and approach top width `B` (`m' = 1 - b/B`).
+/// Schneider et al. (1977) / HEC-RAS Appendix D optimum approach section distance `L_opt`
+/// for opening width `b` and approach wetted span `B` (`m' = 1 - b/B`).
 pub(crate) fn schneider_l_opt(b: f64, width_approach: f64) -> f64 {
     if b <= 1e-6 || width_approach <= b * 1.001 {
         return 0.0;
     }
     let mp = (1.0 - b / width_approach).clamp(0.0, 0.999);
-    let delta = (0.5 * std::f64::consts::PI * mp).tan().powi(2);
+    let delta = 2.0 * (0.5 * std::f64::consts::PI * mp).tan().powi(2);
     let eps = 1.0 + delta + (delta * delta + 2.0 * delta).sqrt();
-    let t2 = 3.0 * eps + 1.0 + (8.0 * eps * eps + 8.0).sqrt();
-    let phi = 0.5 * (t2 / (eps + 7.0)).ln();
+    let num = 3.0 * eps + 1.0 / eps + (8.0 * eps * eps + 8.0).sqrt();
+    let den = eps + 3.0 / eps + (8.0 + 8.0 / (eps * eps)).sqrt();
+    let phi = 0.5 * (num / den).ln();
     b * phi / (std::f64::consts::PI * (1.0 - mp))
 }
 
 /// WSPRO effective approach flow length `L_av` between Section 4 (`approach`) and Section 3 (`sec3`)
-/// using 20 equal-conveyance stream tubes and the Schneider et al. (1977) parabola construction.
+/// using HEC-RAS `B_CO`'s 21-boundary trapezoidal average over 20 equal-conveyance stream tubes.
+///
+/// For `L >= L_opt`, streamlines are parallel from `L` down to `L_opt` and straight from `L_opt`
+/// to Section 3. For `L < L_opt`, HEC-RAS contracts each interior streamline onto the water-edge
+/// parabola `y_p = min(L_opt, sqrt(L^2 + 2 * L * x_edge))` with length `(L / y_p) * hypot(y_p, dx)`.
 pub(crate) fn effective_approach_length(
     approach: &WsproSectionData,
     sec3: &WsproSectionData,
     reach_lengths: [f64; 3],
-    open_center: f64,
-    approach_centroid: Option<f64>,
+    _open_center: f64,
+    _approach_centroid: Option<f64>,
 ) -> f64 {
-    let l_fw = flow_weighted_length(sec3.zone_k, approach.zone_k, reach_lengths);
+    let l_ch = if reach_lengths[1] > 1e-6 {
+        reach_lengths[1]
+    } else {
+        flow_weighted_length(sec3.zone_k, approach.zone_k, reach_lengths)
+    };
     let width_approach = (approach.wet_right - approach.wet_left).max(0.0);
     let width_sec3 = (sec3.wet_right - sec3.wet_left).max(0.0);
     if width_sec3 <= 1e-6 || width_approach <= width_sec3 * 1.01 {
-        return l_fw;
+        return l_ch;
     }
     let l_opt = schneider_l_opt(width_sec3, width_approach);
-    if l_opt <= width_sec3 {
-        return l_fw;
+    if l_opt <= 1e-6 {
+        return l_ch;
     }
     let t4 = approach.equal_conveyance_stations(20);
     let t3 = sec3.equal_conveyance_stations(20);
     if t4.len() != 21 || t3.len() != 21 {
-        return l_fw;
+        return l_ch;
     }
-    let shift = match approach_centroid {
-        Some(c) => open_center - c,
-        None => t3[10] - t4[10],
-    };
-    let mut sum_s = 0.0;
-    for i in 0..20 {
-        let a_sh = 0.5 * (t4[i] + t4[i + 1]) + shift;
-        let b_mid = 0.5 * (t3[i] + t3[i + 1]);
-        let dx = (a_sh - b_mid).abs();
-        // Schneider et al. (1977) / HEC-RAS Ch. 5 contraction parabola with focus at the opening
-        // center passing through the abutment edges (0, +-b/2): x_p = y^2 / b - b / 4.
-        let y_ctr = (a_sh - open_center).abs();
-        let x_p = (y_ctr * y_ctr / width_sec3 - 0.25 * width_sec3).max(0.0);
-        let s = if x_p < l_opt {
-            (l_opt - x_p) + x_p.hypot(dx)
+    let mut lav = 0.0;
+    for i in 0..21 {
+        let w = if i == 0 || i == 20 { 0.5 / 20.0 } else { 1.0 / 20.0 };
+        let dx = (t4[i] - t3[i]).abs();
+        let s = if l_ch >= l_opt {
+            (l_ch - l_opt) + l_opt.hypot(dx)
         } else {
-            l_opt.hypot(dx)
+            let x_edge = (t4[i] - approach.wet_left)
+                .min(approach.wet_right - t4[i])
+                .max(0.0);
+            let yp = (l_ch * l_ch + 2.0 * l_ch * x_edge).sqrt().min(l_opt);
+            if yp > 1e-12 {
+                (l_ch / yp) * yp.hypot(dx)
+            } else {
+                dx
+            }
         };
-        sum_s += s;
+        lav += w * s;
     }
-    let s_avg = sum_s / 20.0;
-    if l_fw < l_opt {
-        s_avg * (l_fw / l_opt)
-    } else {
-        s_avg + (l_fw - l_opt)
-    }
+    lav
 }
 
 // ---------------------------------------------------------------------------
@@ -705,11 +708,12 @@ mod tests {
         let pu = WsproParams { user_coeff: Some(0.83), ..Default::default() };
         assert!((compute_wspro_cd(&pu, 0.80, 0.50, 0.0, 0.0, 0.50, 0.05) - 0.83).abs() < 1e-12);
 
-        // Schneider L_opt for b = 20 m, B = 100 m (m' = 0.80): 23.595586 m.
+        // Exact Schneider et al. (1977) / HEC-RAS Appendix D L_opt for b = 20 m, B = 100 m
+        // (m' = 0.80): 26.939790 m.
         let l_opt = schneider_l_opt(20.0, 100.0);
-        assert!((l_opt - 23.595586).abs() < 1e-5, "got L_opt={l_opt}");
+        assert!((l_opt - 26.939790).abs() < 1e-5, "got L_opt={l_opt}");
 
-        // 20-stream-tube L_av over reach length 25.0 m: 41.034623 m.
+        // 21-boundary trapezoidal L_av across L << L_opt, L < L_opt, and L > L_opt.
         let xs4 = CrossSection {
             station: 50.0,
             x: vec![0.0, 0.0, 100.0, 100.0],
@@ -730,7 +734,11 @@ mod tests {
         });
         let d4 = wspro_section_data(&xs4, 3.5, true).unwrap();
         let d3 = wspro_section_data(&xs3, 3.5, false).unwrap();
-        let l_av = effective_approach_length(&d4, &d3, [25.0, 25.0, 25.0], 50.0, None);
-        assert!((l_av - 35.315486).abs() < 1e-4, "got L_av={l_av}");
+        let l_av_5 = effective_approach_length(&d4, &d3, [5.0, 5.0, 5.0], 50.0, None);
+        assert!((l_av_5 - 11.117873).abs() < 1e-4, "got L_av(5)={l_av_5}");
+        let l_av_25 = effective_approach_length(&d4, &d3, [25.0, 25.0, 25.0], 50.0, None);
+        assert!((l_av_25 - 32.510322).abs() < 1e-4, "got L_av(25)={l_av_25}");
+        let l_av_75 = effective_approach_length(&d4, &d3, [75.0, 75.0, 75.0], 50.0, None);
+        assert!((l_av_75 - 82.962868).abs() < 1e-4, "got L_av(75)={l_av_75}");
     }
 }

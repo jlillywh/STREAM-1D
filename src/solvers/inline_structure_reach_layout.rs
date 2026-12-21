@@ -154,7 +154,7 @@ pub fn apply_inline_structure_reach_layout_steady(
             center, raw_units, approach, departure, length,
         );
         face_list.push(faces);
-        let has_explicit = approach.is_some() || departure.is_some() || length > 0.0;
+        let has_explicit = approach.is_some() || departure.is_some();
         if has_explicit {
             all_cuts.extend(layout_cuts_for_inline_structure(faces));
         }
@@ -187,13 +187,7 @@ pub fn apply_inline_structure_reach_layout_steady(
             .as_ref()
             .and_then(|v| v.get(is_idx))
             .copied();
-        let length = inputs
-            .inline_structure_lengths
-            .as_ref()
-            .and_then(|v| v.get(is_idx))
-            .copied()
-            .unwrap_or(0.0);
-        let has_explicit = approach.is_some() || departure.is_some() || length > 0.0;
+        let has_explicit = approach.is_some() || departure.is_some();
         if has_explicit {
             crate::solvers::bridge_interior::remove_internal_nodes_inside_bounds(
                 stations,
@@ -220,13 +214,7 @@ pub fn apply_inline_structure_reach_layout_steady(
                 .as_ref()
                 .and_then(|v| v.get(is_idx))
                 .copied();
-            let length = inputs
-                .inline_structure_lengths
-                .as_ref()
-                .and_then(|v| v.get(is_idx))
-                .copied()
-                .unwrap_or(0.0);
-            let has_explicit = approach.is_some() || departure.is_some() || length > 0.0;
+            let has_explicit = approach.is_some() || departure.is_some();
 
             if has_explicit {
                 find_inline_structure_face_interval(*faces, stations)
@@ -268,7 +256,7 @@ pub fn re_resolve_inline_structure_intervals(
             let faces = resolve_inline_structure_face_stations_metric(
                 center, raw_units, approach, departure, length,
             );
-            let has_explicit = approach.is_some() || departure.is_some() || length > 0.0;
+            let has_explicit = approach.is_some() || departure.is_some();
             if has_explicit {
                 find_inline_structure_face_interval(faces, stations)
             } else {

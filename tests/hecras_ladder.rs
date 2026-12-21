@@ -4,6 +4,7 @@
 //! agree with HEC-RAS 7.0.2 within 0.01 ft.
 
 use stream1d::geometry::{BlockedObstruction, CrossSection, IneffectiveBlock, IneffectiveFlowAreas};
+use stream1d::solvers::lateral::LateralStructure;
 use stream1d::solvers::{solve_steady, SteadyInputs};
 use stream1d::utils::UnitSystem;
 
@@ -6116,6 +6117,1361 @@ fn audit_m6_a12_high_elevation_real4_jitter_band() {
                 (res.wsel[10] - 111.3163).abs() <= 0.001,
                 "M-6 single-profile Q=3000 RS 0: got {:.4} vs HEC-RAS 1-profile 111.3163",
                 res.wsel[10]
+            );
+        }
+    }
+}
+
+/// Shared builder for Stage C ladder culvert reaches matching `verification/ladder/models.py::_build_c_culvert_case`.
+fn build_stage_c_culvert_inputs(
+    s0: f64,
+    bridge_span_len: f64,
+    open_left: f64,
+    open_right: f64,
+    crest_offset: f64,
+    dn_type: i32,
+    dn_val: f64,
+    q: f64,
+    shape_type: i32,
+    rise: f64,
+    span: f64,
+    length: f64,
+    roughness_n: f64,
+    ke: f64,
+    kexit: f64,
+    chart: i32,
+    scale: i32,
+    z_up_rel: f64,
+    z_down_rel: f64,
+) -> SteadyInputs {
+    let reach_lengths: [(f64, f64, f64); 10] = [
+        (440.0, 400.0, 360.0),
+        (430.0, 400.0, 370.0),
+        (220.0, 200.0, 180.0),
+        (bridge_span_len, bridge_span_len, bridge_span_len),
+        (260.0, 250.0, 240.0),
+        (340.0, 320.0, 300.0),
+        (300.0, 320.0, 340.0),
+        (310.0, 310.0, 310.0),
+        (330.0, 320.0, 310.0),
+        (0.0, 0.0, 0.0),
+    ];
+    let n_sec = reach_lengths.len();
+    let mut ch_dists = vec![0.0; n_sec];
+    let mut inverts = vec![10.0; n_sec];
+    for k in (0..n_sec - 1).rev() {
+        let l_ch = reach_lengths[k].1;
+        ch_dists[k] = ch_dists[k + 1] + l_ch;
+        inverts[k] = inverts[k + 1] + s0 * l_ch;
+    }
+    let z_br = (0.5 * (inverts[3] + inverts[4]) * 1e4).round() / 1e4;
+    let z_hi = ((z_br + crest_offset) * 1e4).round() / 1e4;
+    let ineff_trig = ((z_hi - 0.5) * 1e4).round() / 1e4;
+
+    let mut sections = Vec::with_capacity(n_sec);
+    for k in 0..n_sec {
+        let z0 = (inverts[k] * 1e4).round() / 1e4;
+        let x = vec![0.0, 20.0, 140.0, 150.0, 174.0, 184.0, 364.0, 384.0];
+        let y = vec![
+            ((z0 + 60.0) * 1e4).round() / 1e4,
+            ((z0 + 6.5) * 1e4).round() / 1e4,
+            ((z0 + 5.0) * 1e4).round() / 1e4,
+            z0,
+            z0,
+            ((z0 + 5.0) * 1e4).round() / 1e4,
+            ((z0 + 7.0) * 1e4).round() / 1e4,
+            ((z0 + 60.0) * 1e4).round() / 1e4,
+        ];
+        let (exp, contr) = if (2..=4).contains(&k) { (0.5, 0.3) } else { (0.3, 0.1) };
+        let ineff = if k == 3 || k == 4 {
+            Some(IneffectiveFlowAreas {
+                left_blocks: vec![IneffectiveBlock {
+                    station: open_left,
+                    elevation: ineff_trig,
+                    start: None,
+                    permanent: false,
+                }],
+                right_blocks: vec![IneffectiveBlock {
+                    station: open_right,
+                    elevation: ineff_trig,
+                    start: None,
+                    permanent: false,
+                }],
+            })
+        } else {
+            None
+        };
+        sections.push(CrossSection {
+            station: ch_dists[k].round(),
+            x,
+            y,
+            n_stations: vec![0.0, 140.0, 184.0],
+            n_values: vec![0.080, 0.032, 0.060],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+            coeff_contraction: Some(contr),
+            coeff_expansion: Some(exp),
+            ineffective_flow_areas: ineff,
+            ..Default::default()
+        });
+    }
+
+    let mut inputs = SteadyInputs::default();
+    inputs.cross_sections = sections;
+    inputs.flow_rate = q;
+    inputs.reach_lengths_left = Some(reach_lengths.iter().map(|r| r.0).collect());
+    inputs.reach_lengths_right = Some(reach_lengths.iter().map(|r| r.2).collect());
+    inputs.downstream_bc_type = Some(dn_type);
+    if dn_type == 0 {
+        inputs.downstream_wsel = Some(dn_val);
+    } else if dn_type == 2 {
+        inputs.downstream_bc_slope = Some(dn_val);
+    }
+    inputs.std_step_tol = Some(0.0001);
+    inputs.critical_tol = Some(0.0001);
+    inputs.max_std_step_trials = Some(40);
+    inputs.culvert_stations = Some(vec![0.5 * (ch_dists[3].round() + ch_dists[4].round())]);
+    inputs.culvert_approach_reach_stations = Some(vec![ch_dists[3].round()]);
+    inputs.culvert_departure_reach_stations = Some(vec![ch_dists[4].round()]);
+    inputs.culvert_shape_types = Some(vec![shape_type]);
+    inputs.culvert_rises = Some(vec![rise]);
+    inputs.culvert_spans = Some(vec![span]);
+    inputs.culvert_lengths = Some(vec![length]);
+    inputs.culvert_roughness_ns = Some(vec![roughness_n]);
+    inputs.culvert_entrance_loss_coeffs = Some(vec![ke]);
+    inputs.culvert_exit_loss_coeffs = Some(vec![kexit]);
+    inputs.culvert_chart_numbers = Some(vec![chart]);
+    inputs.culvert_scale_numbers = Some(vec![scale]);
+    inputs.culvert_z_ups = Some(vec![((z_br + z_up_rel) * 1e4).round() / 1e4]);
+    inputs.culvert_z_downs = Some(vec![((z_br + z_down_rel) * 1e4).round() / 1e4]);
+    inputs.culvert_barrels = Some(vec![1]);
+    inputs.culvert_crest_elevs = Some(vec![z_hi]);
+    inputs.culvert_weir_coeffs = Some(vec![2.6]);
+    inputs.culvert_roadway_stations = Some(vec![vec![0.0, 120.0, 140.0, 184.0, 204.0, 384.0]]);
+    inputs.culvert_roadway_elevations = Some(vec![vec![z_hi; 6]]);
+    inputs
+}
+
+/// Stage C01: One circular pipe under outlet control (partly full, submerged full, and high-friction
+/// CMP transitioning from partly full to full with HEC-RAS `C_BCKWTR` + `C_FULL` + `C_I_SUP` burp).
+#[test]
+fn ladder_c01_circular_outlet_control() {
+    // 1. lad_C01_circ_outlet_partly_full (Concrete D=6 ft, Chart 1 Scale 1)
+    let pf_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [14.1904, 14.1818, 14.1745, 14.1700, 14.0199, 14.0161, 14.0113, 14.0070, 14.0034, 14.0000]),
+        (80.0, [14.7002, 14.6797, 14.6618, 14.6492, 14.0775, 14.0629, 14.0445, 14.0279, 14.0134, 14.0000]),
+        (130.0, [15.6111, 15.5864, 15.5643, 15.5446, 14.1939, 14.1594, 14.1142, 14.0725, 14.0353, 14.0000]),
+        (190.0, [16.8132, 16.7939, 16.7770, 16.7515, 14.3800, 14.3178, 14.2324, 14.1506, 14.0747, 14.0000]),
+        (260.0, [18.2099, 18.2003, 18.1919, 18.1571, 14.6335, 14.5409, 14.4061, 14.2704, 14.1379, 14.0000]),
+    ];
+    for &(q, expected) in pf_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 14.0, q,
+            0, 6.0, 6.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 partly_full Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C01_circ_outlet_full (Concrete D=5 ft, Chart 1 Scale 2, K=0.0078)
+    let full_cases: &[(f64, [f64; 10])] = &[
+        (60.0, [17.7342, 17.7334, 17.7327, 17.7305, 17.5016, 17.5016, 17.5012, 17.5007, 17.5003, 17.5000]),
+        (120.0, [18.4340, 18.4323, 18.4309, 18.4233, 17.5064, 17.5066, 17.5046, 17.5029, 17.5014, 17.5000]),
+        (180.0, [19.5965, 19.5950, 19.5937, 19.5806, 17.5143, 17.5147, 17.5103, 17.5064, 17.5031, 17.5000]),
+        (240.0, [21.2222, 21.2213, 21.2205, 21.2038, 17.5252, 17.5261, 17.5183, 17.5114, 17.5055, 17.5000]),
+        (320.0, [24.1118, 24.1114, 24.1110, 24.0927, 17.5442, 17.5460, 17.5325, 17.5203, 17.5098, 17.5000]),
+    ];
+    for &(q, expected) in full_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 100.0, 149.5, 174.5, 30.0, 0, 17.5, q,
+            0, 5.0, 5.0, 80.0, 0.015, 0.2, 1.0, 1, 2, 0.08, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 full Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C01_circ_outlet_cmp (CMP D=6 ft, Chart 2 Scale 3, including went-full transition)
+    let cmp_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [15.6198, 15.6171, 15.6147, 15.6128, 15.5058, 15.5048, 15.5033, 15.5021, 15.5010, 15.5000]),
+        (90.0, [16.0822, 16.0724, 16.0640, 16.0562, 15.5292, 15.5241, 15.5168, 15.5104, 15.5049, 15.5000]),
+        (150.0, [16.9970, 16.9846, 16.9741, 16.9584, 15.5796, 15.5659, 15.5462, 15.5287, 15.5137, 15.5000]),
+        (220.0, [18.4148, 18.4079, 18.4020, 18.3775, 15.6659, 15.6382, 15.5976, 15.5611, 15.5294, 15.5000]),
+        (300.0, [20.7083, 20.7061, 20.7042, 20.6765, 15.7931, 15.7467, 15.6767, 15.6120, 15.5544, 15.5000]),
+    ];
+    for &(q, expected) in cmp_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0005, 90.0, 149.0, 175.0, 30.0, 0, 15.5, q,
+            0, 6.0, 6.0, 70.0, 0.024, 0.9, 1.0, 2, 3, 0.14, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C01 cmp Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 4. C_I_SUP full-barrel burp check at Q=381 cfs on CMP (inlet EG > outlet EG, M3 hits yc inside L-D)
+    let inp_burp = build_stage_c_culvert_inputs(
+        0.0005, 90.0, 149.0, 175.0, 30.0, 0, 15.5, 381.0,
+        0, 6.0, 6.0, 70.0, 0.024, 0.9, 1.0, 2, 3, 0.14, 0.0,
+    );
+    let res_burp = solve_steady(&inp_burp);
+    assert!(
+        (res_burp.wsel[3] - 23.740).abs() <= 0.01,
+        "C01 cmp C_I_SUP burp Q=381 RS 1610: got {:.4} vs HEC-RAS 23.740",
+        res_burp.wsel[3]
+    );
+}
+
+/// Stage C04: Several barrels and sizes — flow divided between twin identical barrels,
+/// mixed circular + perched box groups, and multi-barrel mixed-diameter concrete + CMP groups.
+#[test]
+fn ladder_c04_multi_barrel() {
+    // 1. lad_C04_twin_circular (2x 5 ft Concrete)
+    let twin_cases: &[(f64, [f64; 10])] = &[
+        (100.0, [15.2812, 15.2621, 15.2453, 15.2373, 15.0516, 15.0421, 15.0301, 15.0190, 15.0092, 15.0000]),
+        (200.0, [16.0111, 15.9678, 15.9287, 15.9078, 15.1958, 15.1619, 15.1170, 15.0750, 15.0368, 15.0000]),
+        (320.0, [17.3072, 17.2718, 17.2403, 17.2051, 15.4564, 15.3847, 15.2844, 15.1863, 15.0935, 15.0000]),
+        (440.0, [19.1543, 19.1422, 19.1314, 19.0835, 15.7668, 15.6592, 15.5010, 15.3381, 15.1750, 15.0000]),
+        (560.0, [21.5436, 21.5395, 21.5357, 21.4886, 16.0908, 15.9558, 15.7472, 15.5214, 15.2806, 15.0000]),
+    ];
+    for &(q, expected) in twin_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 144.5, 179.5, 30.0, 0, 15.0, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        inp.culvert_barrels = Some(vec![2]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 twin Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C04_mixed_circ_and_box (5 ft Circular + perched 6x4 ft Box)
+    let mix_cases: &[(f64, [f64; 10])] = &[
+        (60.0, [14.6217, 14.6093, 14.5986, 14.5938, 14.5286, 14.5229, 14.5162, 14.5102, 14.5049, 14.5000]),
+        (140.0, [15.0812, 15.0363, 14.9957, 14.9774, 14.6483, 14.6202, 14.5861, 14.5547, 14.5267, 14.5000]),
+        (250.0, [15.9977, 15.9282, 15.8640, 15.8334, 14.9227, 14.8512, 14.7584, 14.6685, 14.5841, 14.5000]),
+        (380.0, [17.4484, 17.4043, 17.3649, 17.3227, 15.3321, 15.2123, 15.0435, 14.8685, 14.6917, 14.5000]),
+        (520.0, [19.6172, 19.6054, 19.5947, 19.5420, 15.8020, 15.6453, 15.4079, 15.1440, 14.8540, 14.5000]),
+    ];
+    for &(q, expected) in mix_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 142.5, 181.0, 30.0, 0, 14.5, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let st = inp.culvert_stations.as_ref().unwrap()[0];
+        let us = inp.culvert_approach_reach_stations.as_ref().unwrap()[0];
+        let ds = inp.culvert_departure_reach_stations.as_ref().unwrap()[0];
+        let z_hi = inp.culvert_crest_elevs.as_ref().unwrap()[0];
+        let rw_x = inp.culvert_roadway_stations.as_ref().unwrap()[0].clone();
+        let rw_y = inp.culvert_roadway_elevations.as_ref().unwrap()[0].clone();
+        inp.culvert_stations = Some(vec![st, st]);
+        inp.culvert_approach_reach_stations = Some(vec![us, us]);
+        inp.culvert_departure_reach_stations = Some(vec![ds, ds]);
+        inp.culvert_shape_types = Some(vec![0, 1]);
+        inp.culvert_rises = Some(vec![5.0, 4.0]);
+        inp.culvert_spans = Some(vec![5.0, 6.0]);
+        inp.culvert_lengths = Some(vec![60.0, 60.0]);
+        inp.culvert_roughness_ns = Some(vec![0.013, 0.015]);
+        inp.culvert_entrance_loss_coeffs = Some(vec![0.5, 0.4]);
+        inp.culvert_exit_loss_coeffs = Some(vec![1.0, 1.0]);
+        inp.culvert_chart_numbers = Some(vec![1, 8]);
+        inp.culvert_scale_numbers = Some(vec![1, 1]);
+        inp.culvert_z_ups = Some(vec![z_br + 0.06, z_br + 0.56]);
+        inp.culvert_z_downs = Some(vec![z_br, z_br + 0.50]);
+        inp.culvert_barrels = Some(vec![1, 1]);
+        inp.culvert_crest_elevs = Some(vec![z_hi, z_hi]);
+        inp.culvert_weir_coeffs = Some(vec![2.6, 2.6]);
+        inp.culvert_roadway_stations = Some(vec![rw_x.clone(), rw_x]);
+        inp.culvert_roadway_elevations = Some(vec![rw_y.clone(), rw_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 mix Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C04_triple_mixed_sizes (2x 4 ft Concrete + 1x 6 ft CMP)
+    let triple_cases: &[(f64, [f64; 10])] = &[
+        (100.0, [15.2354, 15.2155, 15.1979, 15.1900, 15.0522, 15.0421, 15.0301, 15.0190, 15.0092, 15.0000]),
+        (220.0, [16.0030, 15.9498, 15.9013, 15.8789, 15.2362, 15.1938, 15.1406, 15.0903, 15.0445, 15.0000]),
+        (360.0, [17.2972, 17.2514, 17.2103, 17.1737, 15.5621, 15.4727, 15.3524, 15.2329, 15.1179, 15.0000]),
+        (500.0, [19.0074, 18.9897, 18.9739, 18.9207, 15.9356, 15.8059, 15.6213, 15.4263, 15.2249, 15.0000]),
+        (640.0, [21.2543, 21.2480, 21.2422, 21.1888, 16.3143, 16.1573, 15.9210, 15.6569, 15.3636, 15.0000]),
+    ];
+    for &(q, expected) in triple_cases {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0004, 90.0, 142.0, 182.0, 30.0, 0, 15.0, q,
+            0, 4.0, 4.0, 70.0, 0.013, 0.5, 1.0, 1, 1, 0.07, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let st = inp.culvert_stations.as_ref().unwrap()[0];
+        let us = inp.culvert_approach_reach_stations.as_ref().unwrap()[0];
+        let ds = inp.culvert_departure_reach_stations.as_ref().unwrap()[0];
+        let z_hi = inp.culvert_crest_elevs.as_ref().unwrap()[0];
+        let rw_x = inp.culvert_roadway_stations.as_ref().unwrap()[0].clone();
+        let rw_y = inp.culvert_roadway_elevations.as_ref().unwrap()[0].clone();
+        inp.culvert_stations = Some(vec![st, st]);
+        inp.culvert_approach_reach_stations = Some(vec![us, us]);
+        inp.culvert_departure_reach_stations = Some(vec![ds, ds]);
+        inp.culvert_shape_types = Some(vec![0, 0]);
+        inp.culvert_rises = Some(vec![4.0, 6.0]);
+        inp.culvert_spans = Some(vec![4.0, 6.0]);
+        inp.culvert_lengths = Some(vec![70.0, 70.0]);
+        inp.culvert_roughness_ns = Some(vec![0.013, 0.024]);
+        inp.culvert_entrance_loss_coeffs = Some(vec![0.5, 0.9]);
+        inp.culvert_exit_loss_coeffs = Some(vec![1.0, 1.0]);
+        inp.culvert_chart_numbers = Some(vec![1, 2]);
+        inp.culvert_scale_numbers = Some(vec![1, 3]);
+        inp.culvert_z_ups = Some(vec![z_br + 0.07, z_br + 0.07]);
+        inp.culvert_z_downs = Some(vec![z_br, z_br]);
+        inp.culvert_barrels = Some(vec![2, 1]);
+        inp.culvert_crest_elevs = Some(vec![z_hi, z_hi]);
+        inp.culvert_weir_coeffs = Some(vec![2.6, 2.6]);
+        inp.culvert_roadway_stations = Some(vec![rw_x.clone(), rw_x]);
+        inp.culvert_roadway_elevations = Some(vec![rw_y.clone(), rw_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C04 triple Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C05: Road overtopping — culvert and weir flow together (level road free, sagging road
+/// profile free with two-pass `C_I_SUP` burp, and submerged level road).
+#[test]
+fn ladder_c05_road_overtopping() {
+    // 1. lad_C05_level_road_free
+    let lvl_free: &[(f64, [f64; 10])] = &[
+        (150.0, [17.2119, 17.1930, 17.1786, 17.1601, 13.6704, 13.4766, 13.2205, 12.9644, 12.7163, 12.4602]),
+        (350.0, [19.5460, 19.5345, 19.5257, 19.5220, 15.1684, 14.9906, 14.7345, 14.4785, 14.2304, 13.9743]),
+        (700.0, [19.9680, 19.9353, 19.9094, 19.8980, 16.8081, 16.6703, 16.4142, 16.1579, 15.9095, 15.6531]),
+        (1200.0, [20.4411, 20.3726, 20.3160, 20.2908, 17.8757, 17.8740, 17.6184, 17.3618, 17.1136, 16.8576]),
+        (1800.0, [20.9208, 20.8080, 20.7108, 20.6665, 18.9405, 18.7408, 18.4859, 18.2284, 17.9799, 17.7241]),
+    ];
+    for &(q, expected) in lvl_free {
+        let inp = build_stage_c_culvert_inputs(
+            0.0008, 80.0, 149.5, 174.5, 8.0, 2, 0.0008, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 level_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 2. lad_C05_sag_road_free
+    let sag_free: &[(f64, [f64; 10])] = &[
+        (120.0, [15.4066, 15.3473, 15.3020, 15.2736, 13.3726, 13.1796, 12.9236, 12.6676, 12.4195, 12.1634]),
+        (320.0, [18.8793, 18.8613, 18.8480, 18.8424, 14.9773, 14.7964, 14.5402, 14.2840, 14.0356, 13.7792]),
+        (680.0, [20.1555, 20.1291, 20.1080, 20.0988, 16.7492, 16.6020, 16.3458, 16.0895, 15.8411, 15.5847]),
+        (1150.0, [20.8984, 20.8539, 20.8170, 20.8005, 17.9826, 17.7827, 17.5271, 17.2705, 17.0224, 16.7664]),
+        (1750.0, [21.5044, 21.4338, 21.3732, 21.3457, 18.8768, 18.6771, 18.4221, 18.1647, 17.9162, 17.6603]),
+    ];
+    for &(q, expected) in sag_free {
+        let mut inp = build_stage_c_culvert_inputs(
+            0.0008, 80.0, 149.0, 175.0, 7.0, 2, 0.0008, q,
+            1, 4.0, 6.0, 60.0, 0.013, 0.5, 1.0, 8, 1, 0.06, 0.0,
+        );
+        let z_br = inp.culvert_z_downs.as_ref().unwrap()[0];
+        let sag_x = vec![0.0, 60.0, 120.0, 150.0, 174.0, 210.0, 300.0, 384.0];
+        let sag_y: Vec<f64> = [11.0, 9.5, 8.2, 7.0, 7.0, 8.4, 9.8, 11.5]
+            .iter()
+            .map(|&dh| ((z_br + dh) * 1e4).round() / 1e4)
+            .collect();
+        inp.culvert_crest_elevs = Some(vec![((z_br + 7.0) * 1e4).round() / 1e4]);
+        inp.culvert_roadway_stations = Some(vec![sag_x]);
+        inp.culvert_roadway_elevations = Some(vec![sag_y]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 sag_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    // 3. lad_C05_level_road_submerged
+    let lvl_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [19.2084, 19.2071, 19.2059, 19.2054, 19.2032, 19.2026, 19.2018, 19.2012, 19.2006, 19.2000]),
+        (400.0, [19.2507, 19.2414, 19.2332, 19.2293, 19.2226, 19.2182, 19.2130, 19.2083, 19.2040, 19.2000]),
+        (800.0, [19.3957, 19.3620, 19.3314, 19.3170, 19.2890, 19.2719, 19.2518, 19.2329, 19.2161, 19.2000]),
+        (1300.0, [19.6604, 19.5851, 19.5144, 19.4806, 19.4264, 19.3847, 19.3345, 19.2864, 19.2426, 19.2000]),
+        (1900.0, [20.0465, 19.9199, 19.7961, 19.7353, 19.6544, 19.5764, 19.4790, 19.3822, 19.2913, 19.2000]),
+    ];
+    for &(q, expected) in lvl_sub {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.5, 174.5, 7.5, 0, 19.2, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C05 level_submerged Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C02: Circular pipe inlet control (concrete square edge, concrete groove end, and CMP
+/// projecting — both unsubmerged and submerged inlet control, matching HEC-RAS 7.0.2 within 0.01 ft).
+#[test]
+fn ladder_c02_circular_inlet_control() {
+    let sq_cases: &[(f64, [f64; 10])] = &[
+        (30.0, [17.2787, 17.2681, 17.2641, 17.2623, 13.7680, 13.2715, 12.6316, 11.9916, 11.3715, 10.7315]),
+        (75.0, [18.8219, 18.8098, 18.8036, 18.7986, 14.2933, 13.7983, 13.1583, 12.5183, 11.8983, 11.2578]),
+        (130.0, [20.3368, 20.3271, 20.3229, 20.3131, 14.7702, 14.2771, 13.6371, 12.9971, 12.3770, 11.7364]),
+        (200.0, [22.3324, 22.3294, 22.3278, 22.3123, 15.2597, 14.7706, 14.1305, 13.4905, 12.8703, 12.2294]),
+        (290.0, [26.8810, 26.8806, 26.8802, 26.8657, 15.7826, 15.3010, 14.6610, 14.0209, 13.4007, 12.7601]),
+    ];
+    for &(q, expected) in sq_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.002, 80.0, 149.5, 174.5, 30.0, 2, 0.002, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.5, 1.0, 1, 1, 1.8, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C02 conc_sq Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let grv_cases: &[(f64, [f64; 10])] = &[
+        (35.0, [17.3060, 17.2920, 17.2866, 17.2842, 13.8379, 13.3417, 12.7016, 12.0616, 11.4418, 10.8013]),
+        (85.0, [18.8071, 18.7914, 18.7833, 18.7769, 14.3892, 13.8944, 13.2544, 12.6145, 11.9944, 11.3542]),
+        (145.0, [20.3047, 20.2923, 20.2869, 20.2746, 14.8836, 14.3912, 13.7512, 13.1112, 12.4912, 11.8509]),
+        (215.0, [22.0568, 22.0525, 22.0503, 22.0313, 15.3536, 14.8656, 14.2256, 13.5855, 12.9655, 12.3254]),
+        (310.0, [25.8294, 25.8286, 25.8280, 25.8085, 15.8876, 15.4080, 14.7680, 14.1279, 13.5078, 12.8673]),
+    ];
+    for &(q, expected) in grv_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.002, 80.0, 149.5, 174.5, 30.0, 2, 0.002, q,
+            0, 5.0, 5.0, 60.0, 0.013, 0.2, 1.0, 1, 2, 1.8, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C02 conc_groove Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let cmp_cases: &[(f64, [f64; 10])] = &[
+        (45.0, [18.5224, 18.5167, 18.5138, 18.5120, 13.9643, 13.4705, 12.8305, 12.1905, 11.5705, 10.9305]),
+        (110.0, [20.4374, 20.4312, 20.4285, 20.4222, 14.6047, 14.1155, 13.4756, 12.8355, 12.2155, 11.5755]),
+        (200.0, [22.5771, 22.5747, 22.5733, 22.5597, 15.2547, 14.7706, 14.1305, 13.4905, 12.8703, 12.2294]),
+        (310.0, [25.2938, 25.2927, 25.2920, 25.2723, 15.8838, 15.4080, 14.7680, 14.1279, 13.5078, 12.8673]),
+        (440.0, [32.0359, 32.0357, 32.0356, 32.0193, 16.4992, 16.0365, 15.3965, 14.7565, 14.1364, 13.4963]),
+    ];
+    for &(q, expected) in cmp_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.002, 80.0, 149.0, 175.0, 30.0, 2, 0.002, q,
+            0, 6.0, 6.0, 60.0, 0.024, 0.9, 1.0, 2, 3, 2.4, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C02 cmp_proj Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C03: Box culvert under outlet control (8x5 ft Chart 8 Scale 1) and steep-barrel inlet
+/// control (6x4 ft flared wingwall Chart 8 Scale 2 and beveled top Chart 9 Scale 1) matching
+/// HEC-RAS 7.0.2 within 0.01 ft.
+#[test]
+fn ladder_c03_box_culvert() {
+    let out_cases: &[(f64, [f64; 10])] = &[
+        (80.0, [16.6158, 16.6118, 16.6083, 16.6044, 16.5089, 16.5075, 16.5053, 16.5033, 16.5016, 16.5000]),
+        (180.0, [17.0736, 17.0599, 17.0480, 17.0301, 16.5445, 16.5378, 16.5267, 16.5167, 16.5080, 16.5000]),
+        (300.0, [18.0492, 18.0341, 18.0210, 17.9795, 16.6197, 16.6026, 16.5731, 16.5461, 16.5223, 16.5000]),
+        (450.0, [19.9176, 19.9104, 19.9040, 19.8417, 16.7543, 16.7215, 16.6601, 16.6025, 16.5502, 16.5000]),
+        (620.0, [22.9157, 22.9131, 22.9107, 22.8437, 16.9431, 16.8952, 16.7918, 16.6907, 16.5955, 16.5000]),
+    ];
+    for &(q, expected) in out_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 90.0, 148.0, 176.0, 30.0, 0, 16.5, q,
+            1, 5.0, 8.0, 70.0, 0.013, 0.4, 1.0, 8, 1, 0.07, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C03 box_outlet Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let wng_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [16.9147, 16.8813, 16.8701, 16.8662, 13.9022, 13.4078, 12.7678, 12.1277, 11.5078, 10.8677]),
+        (100.0, [18.5528, 18.5250, 18.5109, 18.5018, 14.5197, 14.0300, 13.3900, 12.7500, 12.1300, 11.4899]),
+        (180.0, [20.2635, 20.2434, 20.2346, 20.2171, 15.1241, 14.6388, 13.9987, 13.3587, 12.7387, 12.0984]),
+        (280.0, [23.5134, 23.5110, 23.5095, 23.4873, 15.7246, 15.2462, 14.6062, 13.9661, 13.3459, 12.7052]),
+        (400.0, [29.1760, 29.1756, 29.1753, 29.1566, 16.3209, 15.8538, 15.2138, 14.5738, 13.9537, 13.3136]),
+    ];
+    for &(q, expected) in wng_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.002, 80.0, 149.0, 175.0, 30.0, 2, 0.002, q,
+            1, 4.0, 6.0, 60.0, 0.013, 0.5, 1.0, 8, 2, 1.8, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C03 box_wingwall Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let bev_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [16.7830, 16.7411, 16.7277, 16.7234, 13.9022, 13.4078, 12.7678, 12.1277, 11.5078, 10.8677]),
+        (100.0, [18.3029, 18.2670, 18.2496, 18.2393, 14.5197, 14.0300, 13.3900, 12.7500, 12.1300, 11.4899]),
+        (180.0, [19.8954, 19.8672, 19.8539, 19.8351, 15.1241, 14.6388, 13.9987, 13.3587, 12.7387, 12.0984]),
+        (280.0, [22.3410, 22.3353, 22.3321, 22.3040, 15.7246, 15.2462, 14.6062, 13.9661, 13.3459, 12.7052]),
+        (400.0, [26.7109, 26.7100, 26.7093, 26.6830, 16.3209, 15.8538, 15.2138, 14.5738, 13.9537, 13.3136]),
+    ];
+    for &(q, expected) in bev_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.002, 80.0, 149.0, 175.0, 30.0, 2, 0.002, q,
+            1, 4.0, 6.0, 60.0, 0.013, 0.2, 1.0, 9, 1, 1.8, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C03 box_bevel Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage C06: Other culvert shapes — horizontal concrete ellipse (`4x6 ft`, Chart 29 Scale 1),
+/// corrugated metal pipe-arch (`4x5.68 ft`, Chart 34 Scale 1, AISI/HEC-RAS 3-arc table), and
+/// corrugated metal semi-elliptical arch (`4x6 ft`, Chart 41 Scale 1) matching HEC-RAS 7.0.2
+/// within 0.01 ft across all 15 profiles.
+#[test]
+fn ladder_c06_other_shapes() {
+    let ell_cases: &[(f64, [f64; 10])] = &[
+        (50.0, [15.2127, 15.2077, 15.2033, 15.1998, 15.0129, 15.0106, 15.0076, 15.0048, 15.0023, 15.0000]),
+        (110.0, [16.0053, 15.9924, 15.9810, 15.9696, 15.0613, 15.0508, 15.0363, 15.0230, 15.0112, 15.0000]),
+        (180.0, [17.6353, 17.6273, 17.6203, 17.6016, 15.1583, 15.1325, 15.0954, 15.0610, 15.0299, 15.0000]),
+        (250.0, [20.0426, 20.0406, 20.0388, 20.0175, 15.2909, 15.2460, 15.1793, 15.1159, 15.0574, 15.0000]),
+        (330.0, [23.7435, 23.7430, 23.7425, 23.7235, 15.4740, 15.4061, 15.3009, 15.1976, 15.0993, 15.0000]),
+    ];
+    for &(q, expected) in ell_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 15.0, q,
+            5, 4.0, 6.0, 60.0, 0.013, 0.5, 1.0, 29, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C06 ellipse Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let pa_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [15.1583, 15.1550, 15.1521, 15.1498, 15.0083, 15.0068, 15.0048, 15.0031, 15.0015, 15.0000]),
+        (90.0, [15.7875, 15.7773, 15.7682, 15.7597, 15.0413, 15.0342, 15.0244, 15.0154, 15.0075, 15.0000]),
+        (150.0, [17.1458, 17.1370, 17.1293, 17.1149, 15.1118, 15.0932, 15.0669, 15.0425, 15.0208, 15.0000]),
+        (210.0, [19.1708, 19.1681, 19.1657, 19.1476, 15.2114, 15.1776, 15.1285, 15.0825, 15.0406, 15.0000]),
+        (280.0, [22.3842, 22.3835, 22.3829, 22.3658, 15.3563, 15.3027, 15.2220, 15.1443, 15.0718, 15.0000]),
+    ];
+    for &(q, expected) in pa_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 15.0, q,
+            4, 4.0, 5.68, 60.0, 0.024, 0.5, 1.0, 34, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C06 pipe_arch Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+
+    let arch_cases: &[(f64, [f64; 10])] = &[
+        (40.0, [15.1816, 15.1783, 15.1754, 15.1731, 15.0083, 15.0068, 15.0048, 15.0031, 15.0015, 15.0000]),
+        (90.0, [15.9039, 15.8946, 15.8863, 15.8783, 15.0413, 15.0342, 15.0244, 15.0154, 15.0075, 15.0000]),
+        (150.0, [17.4702, 17.4637, 17.4581, 17.4447, 15.1118, 15.0932, 15.0669, 15.0425, 15.0208, 15.0000]),
+        (210.0, [19.8125, 19.8108, 19.8093, 19.7936, 15.2114, 15.1776, 15.1285, 15.0825, 15.0406, 15.0000]),
+        (280.0, [23.5281, 23.5277, 23.5273, 23.5132, 15.3563, 15.3027, 15.2220, 15.1443, 15.0718, 15.0000]),
+    ];
+    for &(q, expected) in arch_cases {
+        let inp = build_stage_c_culvert_inputs(
+            0.0004, 80.0, 149.0, 175.0, 30.0, 0, 15.0, q,
+            2, 4.0, 6.0, 60.0, 0.024, 0.5, 1.0, 41, 1, 0.06, 0.0,
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "C06 arch Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+            );
+        }
+    }
+}
+
+/// Stage D01: Inline weir — broad-crested (level free & notched submerged) and ogee spillway
+/// (free & submerged, EM 1110-2-1603 Plate 3-5) matching HEC-RAS 7.0.2 within 0.01 ft across all
+/// 20 profiles.
+#[test]
+fn ladder_d01_inline_weir() {
+    let stations: [f64; 10] = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0];
+    let make_inputs = |q: f64,
+                       dn_type: i32,
+                       dn_val: f64,
+                       weir_coeff: f64,
+                       weir_shape: i32,
+                       design_head: f64,
+                       crest_x: Vec<f64>,
+                       crest_y: Vec<f64>|
+     -> SteadyInputs {
+        let cross_sections: Vec<CrossSection> = stations
+            .iter()
+            .map(|&rm| {
+                let z = ((10.0 + 0.0005 * rm) * 1e4).round() / 1e4;
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 80.0, 120.0, 200.0],
+                    y: vec![z + 40.0, z, z, z + 40.0],
+                    n_stations: vec![0.0, 80.0, 120.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(dn_type);
+        if dn_type == 0 {
+            inp.downstream_wsel = Some(dn_val);
+        } else if dn_type == 2 {
+            inp.downstream_bc_slope = Some(dn_val);
+        }
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.inline_structure_stations = Some(vec![1560.0]);
+        inp.inline_structure_lengths = Some(vec![40.0]);
+        inp.inline_structure_weir_coeffs = Some(vec![weir_coeff]);
+        inp.inline_structure_weir_shapes = Some(vec![weir_shape]);
+        inp.inline_structure_design_heads = Some(vec![design_head]);
+        inp.inline_structure_roadway_stations = Some(vec![crest_x]);
+        inp.inline_structure_roadway_elevations = Some(vec![crest_y]);
+        inp.inline_structure_crest_on_section = Some(vec![true]);
+        inp
+    };
+
+    let broad_free: &[(f64, [f64; 10])] = &[
+        (150.0, [20.6247, 20.6240, 20.6233, 20.6229, 12.7685, 12.7085, 12.5584, 12.4083, 12.2081, 12.0078]),
+        (400.0, [21.3733, 21.3693, 21.3656, 21.3638, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [22.2697, 22.2582, 22.2473, 22.2422, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [23.3429, 23.3180, 23.2944, 23.2831, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [24.5152, 24.4718, 24.4304, 24.4104, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+    ];
+    for &(q, expected) in broad_free {
+        let inp = make_inputs(q, 2, 0.0005, 2.6, 0, 0.0, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 broad_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let broad_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [21.5099, 21.5094, 21.5089, 21.5087, 21.5015, 21.5014, 21.5011, 21.5007, 21.5004, 21.5000]),
+        (400.0, [21.6122, 21.6086, 21.6052, 21.6036, 21.5108, 21.5098, 21.5075, 21.5053, 21.5026, 21.5000]),
+        (800.0, [22.2698, 22.2582, 22.2474, 22.2422, 21.5429, 21.5391, 21.5300, 21.5213, 21.5103, 21.5000]),
+        (1400.0, [23.3406, 23.3157, 23.2921, 23.2807, 21.6306, 21.6192, 21.5916, 21.5651, 21.5316, 21.5000]),
+        (2200.0, [24.5126, 24.4692, 24.4277, 24.4077, 21.8175, 21.7906, 21.7248, 21.6609, 21.5788, 21.5000]),
+    ];
+    for &(q, expected) in broad_sub {
+        let inp = make_inputs(
+            q, 0, 21.5, 2.6, 0, 0.0,
+            vec![0.0, 50.0, 54.0, 146.0, 150.0, 200.0],
+            vec![23.8, 23.8, 19.8, 19.8, 23.8, 23.8],
+        );
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 broad_sub Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let ogee_free: &[(f64, [f64; 10])] = &[
+        (150.0, [20.4982, 20.4975, 20.4967, 20.4964, 12.7685, 12.7085, 12.5584, 12.4083, 12.2081, 12.0078]),
+        (400.0, [21.0999, 21.0954, 21.0913, 21.0894, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [21.7902, 21.7764, 21.7636, 21.7575, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [22.6038, 22.5719, 22.5417, 22.5273, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [23.4606, 23.4001, 23.3423, 23.3144, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+    ];
+    for &(q, expected) in ogee_free {
+        let inp = make_inputs(q, 2, 0.0005, 3.9, 1, 3.5, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 ogee_free Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let ogee_sub: &[(f64, [f64; 10])] = &[
+        (150.0, [21.5528, 21.5523, 21.5518, 21.5516, 21.5015, 21.5014, 21.5011, 21.5007, 21.5004, 21.5000]),
+        (400.0, [21.6550, 21.6514, 21.6481, 21.6465, 21.5108, 21.5098, 21.5075, 21.5053, 21.5026, 21.5000]),
+        (800.0, [21.9991, 21.9864, 21.9745, 21.9688, 21.5429, 21.5391, 21.5300, 21.5213, 21.5103, 21.5000]),
+        (1400.0, [22.6928, 22.6618, 22.6326, 22.6185, 21.6306, 21.6192, 21.5916, 21.5651, 21.5316, 21.5000]),
+        (2200.0, [23.5352, 23.4762, 23.4198, 23.3926, 21.8175, 21.7906, 21.7248, 21.6609, 21.5788, 21.5000]),
+    ];
+    for &(q, expected) in ogee_sub {
+        let inp = make_inputs(q, 0, 21.5, 3.9, 1, 3.5, vec![0.0, 200.0], vec![19.8, 19.8]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D01 ogee_sub Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+}
+
+/// Stage D02: Inline gates — single sluice, single radial (ogee sill), multi-group sluice + radial,
+/// and sluice gates with overtopping broad-crested weir across free, partial, and full submergence
+/// matching HEC-RAS 7.0.2 within 0.01 ft across all 20 profiles.
+#[test]
+fn ladder_d02_inline_gates() {
+    use stream1d::solvers::GateGroup;
+    let stations: [f64; 10] = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0];
+    let make_inputs = |q: f64, dn_type: i32, dn_val: f64, crest: f64, gates: Vec<GateGroup>| -> SteadyInputs {
+        let cross_sections: Vec<CrossSection> = stations
+            .iter()
+            .map(|&rm| {
+                let z = ((10.0 + 0.0005 * rm) * 1e4).round() / 1e4;
+                CrossSection {
+                    station: rm,
+                    x: vec![0.0, 80.0, 120.0, 200.0],
+                    y: vec![z + 40.0, z, z, z + 40.0],
+                    n_stations: vec![0.0, 80.0, 120.0],
+                    n_values: vec![0.030, 0.030, 0.030],
+                    unit_system: UnitSystem::USCustomary,
+                    is_overbank: Some(vec![true, false, false, true]),
+                    coeff_contraction: Some(0.1),
+                    coeff_expansion: Some(0.3),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(dn_type);
+        if dn_type == 0 {
+            inp.downstream_wsel = Some(dn_val);
+        } else if dn_type == 2 {
+            inp.downstream_bc_slope = Some(dn_val);
+        }
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.inline_structure_stations = Some(vec![1560.0]);
+        inp.inline_structure_lengths = Some(vec![40.0]);
+        inp.inline_structure_weir_coeffs = Some(vec![2.6]);
+        inp.inline_structure_roadway_stations = Some(vec![vec![0.0, 200.0]]);
+        inp.inline_structure_roadway_elevations = Some(vec![vec![crest, crest]]);
+        inp.inline_structure_crest_on_section = Some(vec![true]);
+        inp.inline_structure_gates = Some(vec![gates]);
+        inp
+    };
+
+    let sluice = |w: f64, inv: f64, open: f64, count: i32| GateGroup {
+        gate_type: 0,
+        width: w,
+        invert: inv,
+        opening: open,
+        count,
+        discharge_coeff: 0.60,
+        orifice_coeff: 0.80,
+        weir_coeff: Some(2.60),
+        weir_shape: 0,
+        ..Default::default()
+    };
+    let radial = |w: f64, inv: f64, open: f64, count: i32| GateGroup {
+        gate_type: 1,
+        width: w,
+        invert: inv,
+        opening: open,
+        count,
+        discharge_coeff: 0.80,
+        trunnion_height: 10.0,
+        trunnion_exponent: 0.16,
+        opening_exponent: 0.72,
+        head_exponent: 0.62,
+        orifice_coeff: 0.80,
+        weir_coeff: Some(3.76),
+        weir_shape: 1,
+        design_head: 10.0,
+        ..Default::default()
+    };
+
+    let sl_cases: &[(f64, f64, f64, [f64; 10])] = &[
+        (350.0, 14.0, 6.0, [18.5784, 18.5682, 18.5589, 18.5545, 14.4320, 14.3930, 14.2992, 14.2106, 14.1006, 14.0000]),
+        (650.0, 14.0, 3.8, [19.4017, 19.3777, 19.3556, 19.3452, 15.1196, 15.0424, 14.8437, 14.6349, 14.3353, 14.0000]),
+        (950.0, 14.0, 3.0, [25.8220, 25.8165, 25.8113, 25.8088, 15.8277, 15.7278, 15.4621, 15.1654, 14.6894, 14.0000]),
+        (950.0, 21.8, 3.0, [25.8261, 25.8206, 25.8154, 25.8129, 21.8546, 21.8498, 21.8382, 21.8271, 21.8131, 21.8000]),
+        (950.0, 25.0, 4.5, [27.6420, 27.6385, 27.6352, 27.6337, 25.0208, 25.0190, 25.0147, 25.0104, 25.0051, 25.0000]),
+    ];
+    for &(q, tw, open, expected) in sl_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![sluice(20.0, 15.0, open, 1)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 sluice_single Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let rd_cases: &[(f64, f64, f64, [f64; 10])] = &[
+        (400.0, 14.0, 8.0, [18.3271, 18.3118, 18.2980, 18.2915, 14.5384, 14.4919, 14.3786, 14.2694, 14.1306, 14.0000]),
+        (800.0, 14.0, 4.8, [19.9125, 19.8835, 19.8565, 19.8438, 15.4774, 15.3874, 15.1507, 14.8930, 14.4993, 14.0000]),
+        (1200.0, 14.0, 4.0, [19.8569, 19.7885, 19.7241, 19.6932, 16.3875, 16.2763, 15.9764, 15.6337, 15.0542, 14.0000]),
+        (1200.0, 20.5, 4.0, [22.7411, 22.7188, 22.6978, 22.6877, 20.6373, 20.6252, 20.5961, 20.5682, 20.5331, 20.5000]),
+        (1200.0, 24.0, 6.0, [26.3486, 26.3410, 26.3338, 26.3303, 24.0439, 24.0401, 24.0309, 24.0220, 24.0107, 24.0000]),
+    ];
+    for &(q, tw, open, expected) in rd_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![radial(20.0, 15.0, open, 1)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 radial_single Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let gw_cases: &[(f64, [f64; 10])] = &[
+        (400.0, [16.8877, 16.8524, 16.8206, 16.8059, 14.2900, 14.2300, 14.0800, 13.9300, 13.7300, 13.5300]),
+        (800.0, [21.5828, 21.5680, 21.5541, 21.5475, 15.9717, 15.9116, 15.7615, 15.6114, 15.4113, 15.2111]),
+        (1400.0, [23.2745, 23.2490, 23.2249, 23.2133, 17.8510, 17.7910, 17.6410, 17.4909, 17.2909, 17.0908]),
+        (2200.0, [24.6344, 24.5925, 24.5525, 24.5332, 19.8045, 19.7445, 19.5943, 19.4442, 19.2441, 19.0439]),
+        (3000.0, [25.7166, 25.6587, 25.6030, 25.5760, 21.4171, 21.3571, 21.2069, 21.0568, 20.8566, 20.6564]),
+    ];
+    for &(q, expected) in gw_cases {
+        let inp = make_inputs(q, 2, 0.0005, 21.5, vec![sluice(12.0, 14.0, 2.5, 2)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 gates_and_weir Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+
+    let mlt_cases: &[(f64, f64, (f64, i32), (f64, i32), [f64; 10])] = &[
+        (600.0, 14.0, (3.0, 1), (3.0, 2), [18.1366, 18.0981, 18.0629, 18.0464, 14.9999, 14.9279, 14.7440, 14.5538, 14.2871, 14.0000]),
+        (1100.0, 14.0, (3.0, 2), (3.0, 2), [18.4871, 18.3751, 18.2682, 18.2167, 16.1673, 16.0600, 15.7720, 15.4452, 14.9018, 14.0000]),
+        (1700.0, 14.0, (4.0, 2), (4.0, 3), [19.4288, 19.2531, 19.0794, 18.9934, 17.4264, 17.3034, 16.9698, 16.5846, 15.9204, 14.0000]),
+        (2200.0, 20.5, (4.0, 2), (4.0, 3), [22.7757, 22.6995, 22.6265, 22.5912, 20.9471, 20.9099, 20.8182, 20.7286, 20.6125, 20.5000]),
+        (2200.0, 23.0, (5.0, 2), (5.0, 3), [24.8102, 24.7704, 24.7324, 24.7141, 23.1972, 23.1803, 23.1392, 23.0995, 23.0486, 23.0000]),
+    ];
+    for &(q, tw, (so, sc), (ro, rc), expected) in mlt_cases {
+        let inp = make_inputs(q, 0, tw, 38.0, vec![sluice(12.0, 15.0, so, sc), radial(10.0, 15.0, ro, rc)]);
+        let res = solve_steady(&inp);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            assert!((got - exp).abs() <= 0.01, "D02 multi_openings Q={q} tw={tw} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}");
+        }
+    }
+}
+
+/// Stage D03: Lateral weir — water level and energy as the head, multi-section sloping/notched
+/// crest, and left-bank unequal L/Ch/R reach lengths with flow leaving the river (`<= 0.01 ft`
+/// at every section and `<= 1.0 cfs` lateral outflow vs HEC-RAS 7.0.2).
+#[test]
+fn ladder_d03_lateral_weir() {
+    let stations: [f64; 9] = [2400.0, 2000.0, 1600.0, 1400.0, 1200.0, 1000.0, 600.0, 200.0, 0.0];
+    let make_inputs = |q: f64,
+                       side: i32,
+                       distance: f64,
+                       weir_coeff: f64,
+                       use_energy: bool,
+                       weir_stations: Vec<f64>,
+                       weir_elevations: Vec<f64>,
+                       ratios: (f64, f64, f64)|
+     -> SteadyInputs {
+        let mut cross_sections = Vec::with_capacity(stations.len());
+        let mut rl = Vec::with_capacity(stations.len());
+        let mut rr = Vec::with_capacity(stations.len());
+        for (idx, &rm) in stations.iter().enumerate() {
+            let dx = if idx + 1 < stations.len() { stations[idx] - stations[idx + 1] } else { 0.0 };
+            let z = ((10.0 + 0.0006 * rm) * 1e4).round() / 1e4;
+            rl.push(((dx * ratios.0) * 1e3).round() / 1e3);
+            rr.push(((dx * ratios.2) * 1e3).round() / 1e3);
+            cross_sections.push(CrossSection {
+                station: rm,
+                x: vec![0.0, 52.5, 77.5, 130.0],
+                y: vec![z + 35.0, z, z, z + 35.0],
+                n_stations: vec![0.0, 52.5, 77.5],
+                n_values: vec![0.028, 0.028, 0.028],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, false, false, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            });
+        }
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = cross_sections;
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; stations.len()]);
+        inp.regime = 0;
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0006);
+        inp.reach_lengths_left = Some(rl);
+        inp.reach_lengths_right = Some(rr);
+        inp.friction_slope_method = Some(0);
+        inp.std_step_tol = Some(0.0001);
+        inp.critical_tol = Some(0.0001);
+        inp.max_std_step_trials = Some(40);
+        inp.calc_critical_always = Some(true);
+        inp.lateral_structures = Some(vec![LateralStructure {
+            upstream_station: 1600.0,
+            distance,
+            side,
+            weir_stations,
+            weir_elevations,
+            weir_coeff: Some(weir_coeff),
+            weir_shape: 0,
+            use_energy,
+            ..Default::default()
+        }]);
+        inp
+    };
+
+    let cases: &[(&str, i32, f64, f64, bool, &[f64], &[f64], (f64, f64, f64), &[(f64, f64, [f64; 9])])] = &[
+        (
+            "lad_D03_ws_head",
+            2, 20.0, 2.0, false,
+            &[0.0, 150.0], &[19.2, 19.2], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 25.08, [19.9424, 19.6937, 19.4437, 19.3313, 19.2113, 19.0912, 18.8511, 18.6110, 18.4909]),
+                (2100.0, 317.10, [20.9436, 20.6010, 20.2388, 20.2238, 20.1038, 19.9837, 19.7435, 19.5033, 19.3832]),
+                (2700.0, 650.42, [21.7621, 21.3185, 20.8217, 20.9336, 20.8135, 20.6934, 20.4533, 20.2131, 20.0930]),
+                (3400.0, 1055.87, [22.6167, 22.0560, 21.3787, 21.6635, 21.5434, 21.4234, 21.1834, 20.9433, 20.8233]),
+            ],
+        ),
+        (
+            "lad_D03_eg_head",
+            2, 20.0, 2.0, true,
+            &[0.0, 150.0], &[19.2, 19.2], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 79.94, [19.8003, 19.5311, 19.2574, 19.1626, 19.0426, 18.9225, 18.6824, 18.4423, 18.3222]),
+                (2100.0, 425.54, [20.7058, 20.3152, 19.8888, 19.9194, 19.7993, 19.6792, 19.4391, 19.1989, 19.0788]),
+                (2700.0, 813.37, [21.4609, 20.9349, 20.3050, 20.5061, 20.3860, 20.2660, 20.0258, 19.7856, 19.6655]),
+                (3400.0, 1290.14, [22.2713, 21.5835, 20.6311, 21.0872, 20.9671, 20.8470, 20.6069, 20.3667, 20.2466]),
+            ],
+        ),
+        (
+            "lad_D03_multi_xs_sloping",
+            2, 30.0, 2.0, false,
+            &[0.0, 120.0, 260.0, 420.0, 500.0], &[20.8, 19.6, 19.0, 19.4, 20.8], (1.0, 1.0, 1.0),
+            &[
+                (900.0, 0.00, [17.9570, 17.7170, 17.4770, 17.3570, 17.2369, 17.1169, 16.8769, 16.6368, 16.5168]),
+                (1500.0, 20.91, [19.9565, 19.7097, 19.4619, 19.3377, 19.2240, 19.1039, 18.8638, 18.6236, 18.5036]),
+                (2100.0, 374.40, [20.8675, 20.5105, 20.1296, 19.9623, 19.9285, 19.8240, 19.5839, 19.3437, 19.2235]),
+                (2700.0, 797.25, [21.5851, 21.0958, 20.5281, 20.3280, 20.3845, 20.3091, 20.0689, 19.8287, 19.7086]),
+                (3400.0, 1314.06, [22.3697, 21.7227, 20.8711, 20.6409, 20.8173, 20.7864, 20.5462, 20.3060, 20.1859]),
+            ],
+        ),
+        (
+            "lad_D03_left_unequal_lengths",
+            0, 40.0, 2.2, true,
+            &[0.0, 220.0, 400.0], &[20.6, 20.0, 19.8], (1.3, 1.0, 0.8),
+            &[
+                (900.0, 0.00, [17.9665, 17.7255, 17.4842, 17.3635, 17.2428, 17.1220, 16.8801, 16.6380, 16.5168]),
+                (1500.0, 0.00, [20.0207, 19.7790, 19.5372, 19.4161, 19.2951, 19.1739, 18.9314, 18.6885, 18.5669]),
+                (2100.0, 348.32, [20.9187, 20.5663, 20.1915, 20.0780, 20.0254, 19.9042, 19.6614, 19.4182, 19.2965]),
+                (2700.0, 826.69, [21.5064, 20.9858, 20.3665, 20.3343, 20.3589, 20.2375, 19.9947, 19.7514, 19.6297]),
+                (3400.0, 1416.03, [22.1991, 21.4649, 20.3814, 20.5328, 20.6525, 20.5311, 20.2882, 20.0449, 19.9231]),
+            ],
+        ),
+    ];
+
+    for &(name, side, dist, cw, use_eg, ws_x, ws_y, ratios, profiles) in cases {
+        for &(q, exp_qlat, expected) in profiles {
+            let inp = make_inputs(q, side, dist, cw, use_eg, ws_x.to_vec(), ws_y.to_vec(), ratios);
+            let res = solve_steady(&inp);
+            let got_qlat = res.lateral_structures.as_ref().expect("lateral")[0].q_weir;
+            assert!(
+                (got_qlat - exp_qlat).abs() <= (0.005 * exp_qlat).max(0.5),
+                "{name} Q={q}: got q_weir={got_qlat:.2} vs HEC-RAS {exp_qlat:.2}"
+            );
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (got - exp).abs() <= 0.01,
+                    "{name} Q={q} sec {i}: got {got:.4} vs HEC-RAS {exp:.4}"
+                );
+            }
+        }
+    }
+}
+
+fn build_stage_e_junction_inputs(
+    method: i32,
+    q_main: f64,
+    q_trib: f64,
+    main_width: f64,
+    trib_width: f64,
+    lower_width: f64,
+    main_junc_len: f64,
+    trib_junc_len: f64,
+    trib_angle: f64,
+    dn_known_ws: Option<f64>,
+) -> SteadyInputs {
+    let s0 = 0.0006_f64;
+    let depth = 35.0_f64;
+    let ss = 2.0_f64;
+    let make_xs = |station: f64, bw: f64, z: f64| -> CrossSection {
+        let lb = ss * depth;
+        let rb = lb + bw;
+        let z = (z * 1e4).round() / 1e4;
+        CrossSection {
+            station,
+            x: vec![0.0, lb, rb, rb + lb],
+            y: vec![z + depth, z, z, z + depth],
+            n_stations: vec![0.0, lb, rb],
+            n_values: vec![0.030, 0.030, 0.030],
+            unit_system: UnitSystem::USCustomary,
+            is_overbank: Some(vec![true, false, false, true]),
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ..Default::default()
+        }
+    };
+    let dn_rms = [1200.0, 900.0, 600.0, 300.0, 0.0];
+    let up_rms = [2500.0, 2200.0, 1900.0, 1600.0, 1300.0];
+    let tr_rms = [1200.0, 900.0, 600.0, 300.0, 0.0];
+    let z_dn = 10.0;
+    let z_junc = z_dn + s0 * dn_rms[0];
+
+    let mut main_xs = Vec::with_capacity(10);
+    // Upper stations spaced so station[4] - station[5] == main_junc_len.
+    let up_shift = 1200.0 + main_junc_len - up_rms[4];
+    for &rm in &up_rms {
+        let z = z_junc + s0 * main_junc_len + s0 * (rm - up_rms[4]);
+        main_xs.push(make_xs(rm + up_shift, main_width, z));
+    }
+    for &rm in &dn_rms {
+        main_xs.push(make_xs(rm, lower_width, z_dn + s0 * rm));
+    }
+    let trib_xs: Vec<CrossSection> = tr_rms
+        .iter()
+        .map(|&rm| make_xs(rm, trib_width, z_junc + s0 * trib_junc_len + s0 * rm))
+        .collect();
+
+    let mut inp = SteadyInputs::default();
+    inp.cross_sections = main_xs;
+    inp.flow_rate = q_main;
+    inp.flow_rates = Some(vec![q_main; 10]);
+    inp.regime = 0;
+    if let Some(ws) = dn_known_ws {
+        inp.downstream_bc_type = Some(0);
+        inp.downstream_wsel = Some(ws);
+    } else {
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(s0);
+    }
+    inp.friction_slope_method = Some(0);
+    inp.std_step_tol = Some(0.0001);
+    inp.critical_tol = Some(0.0001);
+    inp.max_std_step_trials = Some(40);
+    inp.calc_critical_always = Some(true);
+    inp.tributary_cross_sections = Some(trib_xs);
+    inp.tributary_flow_rate = Some(q_trib);
+    inp.junction_main_station = Some(1200.0);
+    inp.junction_method = Some(method);
+    inp.junction_tributary_length = Some(trib_junc_len);
+    inp.junction_tributary_angle = Some(trib_angle);
+    inp.junction_main_angle = Some(0.0);
+    inp
+}
+
+/// Stage E01: Two streams join, energy method — equal flows, unequal flow splits, and asymmetric
+/// channel widths under downstream backwater (`<= 0.01 ft` across all 3 reaches of all 15 profiles).
+#[test]
+fn ladder_e01_energy_junction() {
+    type Prof = (f64, f64, [f64; 10], [f64; 5]);
+    let cases: &[(&str, f64, f64, f64, f64, f64, Option<f64>, &[Prof])] = &[
+        (
+            "lad_E01_energy_equal",
+            30.0, 30.0, 50.0, 100.0, 100.0, None,
+            &[
+                (200.0, 200.0, [14.2937, 14.1550, 14.0242, 13.9020, 13.7890, 13.6980, 13.5180, 13.3379, 13.1579, 12.9779], [14.2937, 14.1550, 14.0242, 13.9020, 13.7890]),
+                (500.0, 500.0, [16.3328, 16.2119, 16.0967, 15.9874, 15.8840, 15.7463, 15.5662, 15.3861, 15.2060, 15.0259], [16.3328, 16.2119, 16.0967, 15.9874, 15.8840]),
+                (1000.0, 1000.0, [18.7324, 18.6245, 18.5209, 18.4215, 18.3264, 18.1205, 17.9405, 17.7605, 17.5804, 17.4004], [18.7324, 18.6245, 18.5209, 18.4215, 18.3264]),
+                (1800.0, 1800.0, [21.5828, 21.4855, 21.3915, 21.3008, 21.2132, 20.9126, 20.7325, 20.5525, 20.3724, 20.1924], [21.5828, 21.4855, 21.3915, 21.3008, 21.2132]),
+                (2800.0, 2800.0, [24.3617, 24.2721, 24.1852, 24.1009, 24.0192, 23.6159, 23.4359, 23.2559, 23.0759, 22.8958], [24.3617, 24.2721, 24.1852, 24.1009, 24.0192]),
+            ],
+        ),
+        (
+            "lad_E01_energy_unequal",
+            30.0, 30.0, 50.0, 100.0, 100.0, None,
+            &[
+                (800.0, 200.0, [16.8124, 16.5720, 16.3184, 16.0472, 15.7517, 15.7463, 15.5662, 15.3861, 15.2060, 15.0259], [16.0371, 16.0145, 15.9945, 15.9769, 15.9612]),
+                (1300.0, 700.0, [18.9026, 18.7283, 18.5546, 18.3815, 18.2091, 18.1205, 17.9405, 17.7604, 17.5804, 17.4004], [18.6030, 18.5484, 18.4974, 18.4497, 18.4053]),
+                (700.0, 1300.0, [18.6030, 18.5484, 18.4974, 18.4497, 18.4053, 18.1205, 17.9404, 17.7604, 17.5804, 17.4004], [18.9026, 18.7283, 18.5546, 18.3815, 18.2091]),
+                (400.0, 1600.0, [18.5163, 18.4980, 18.4813, 18.4660, 18.4519, 18.1205, 17.9404, 17.7604, 17.5804, 17.4004], [19.1602, 18.9141, 18.6576, 18.3882, 18.1025]),
+                (3000.0, 1000.0, [22.4074, 22.1917, 21.9726, 21.7496, 21.5222, 21.5028, 21.3226, 21.1423, 20.9621, 20.7818], [22.0831, 22.0594, 22.0370, 22.0159, 21.9960]),
+            ],
+        ),
+        (
+            "lad_E01_energy_asymmetric_bw",
+            40.0, 18.0, 55.0, 120.0, 90.0, Some(19.5),
+            &[
+                (300.0, 150.0, [19.5313, 19.5273, 19.5237, 19.5204, 19.5173, 19.5134, 19.5097, 19.5062, 19.5030, 19.5000], [19.5301, 19.5270, 19.5241, 19.5215, 19.5191]),
+                (900.0, 450.0, [19.7706, 19.7385, 19.7085, 19.6804, 19.6541, 19.6191, 19.5866, 19.5559, 19.5271, 19.5000], [19.7612, 19.7356, 19.7119, 19.6900, 19.6696]),
+                (1500.0, 900.0, [20.2681, 20.1944, 20.1241, 20.0570, 19.9932, 19.8676, 19.7707, 19.6771, 19.5869, 19.5000], [20.2976, 20.2152, 20.1366, 20.0617, 19.9904]),
+                (2200.0, 1100.0, [20.8595, 20.7311, 20.6055, 20.4828, 20.3631, 20.1742, 20.0045, 19.8355, 19.6673, 19.5000], [20.8213, 20.7230, 20.6283, 20.5373, 20.4499]),
+                (3200.0, 1400.0, [21.8406, 21.6457, 21.4496, 21.2521, 21.0531, 20.7707, 20.4808, 20.1752, 19.8501, 19.5000], [21.7210, 21.6110, 21.5043, 21.4009, 21.3009]),
+            ],
+        ),
+    ];
+
+    for &(name, mw, tw, lw, ml, tl, bw, profiles) in cases {
+        for &(qm, qt, exp_main, exp_trib) in profiles {
+            let inp = build_stage_e_junction_inputs(1, qm, qt, mw, tw, lw, ml, tl, 0.0, bw);
+            let res = solve_steady(&inp);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(exp_main.iter()).enumerate() {
+                assert!((got - exp).abs() <= 0.01, "{name} Q=({qm},{qt}) main[{i}]: got {got:.4} vs {exp:.4}");
+            }
+            let trib = res.tributary_wsel.as_ref().expect("trib wsel");
+            for (i, (&got, &exp)) in trib.iter().zip(exp_trib.iter()).enumerate() {
+                assert!((got - exp).abs() <= 0.01, "{name} Q=({qm},{qt}) trib[{i}]: got {got:.4} vs {exp:.4}");
+            }
+        }
+    }
+}
+
+/// Stage E02: Two streams join, momentum method — angles 0, 30, and 60 degrees with overbank
+/// side slopes (`<= 0.01 ft` across all 3 reaches of all 15 profiles vs HEC-RAS 7.0.2).
+#[test]
+fn ladder_e02_momentum_junction() {
+    type Prof = (f64, f64, [f64; 10], [f64; 5]);
+    let cases: &[(&str, f64, &[Prof])] = &[
+        (
+            "lad_E02_mom_angle_0",
+            0.0,
+            &[
+                (400.0, 400.0, [15.6958, 15.5660, 15.4421, 15.3245, 15.2134, 15.1495, 14.9694, 14.7893, 14.6092, 14.4291], [15.6958, 15.5660, 15.4421, 15.3245, 15.2134]),
+                (1000.0, 1000.0, [18.6798, 18.5687, 18.4618, 18.3591, 18.2608, 18.1205, 17.9404, 17.7604, 17.5804, 17.4004], [18.6798, 18.5687, 18.4618, 18.3591, 18.2608]),
+                (1800.0, 600.0, [19.7719, 19.5427, 19.3068, 19.0632, 18.8103, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.2942, 19.2664, 19.2407, 19.2167, 19.1945]),
+                (800.0, 1600.0, [19.3395, 19.2905, 19.2446, 19.2016, 19.1613, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.6516, 19.4672, 19.2823, 19.0970, 18.9110]),
+                (2600.0, 1400.0, [22.2333, 22.0674, 21.9024, 21.7384, 21.5756, 21.5028, 21.3226, 21.1423, 20.9621, 20.7818], [22.0461, 21.9983, 21.9528, 21.9096, 21.8685]),
+            ],
+        ),
+        (
+            "lad_E02_mom_angle_30",
+            30.0,
+            &[
+                (400.0, 400.0, [15.6958, 15.5660, 15.4421, 15.3245, 15.2134, 15.1495, 14.9694, 14.7893, 14.6092, 14.4291], [15.6958, 15.5660, 15.4421, 15.3245, 15.2134]),
+                (1000.0, 1000.0, [18.6798, 18.5687, 18.4618, 18.3592, 18.2608, 18.1205, 17.9404, 17.7604, 17.5804, 17.4004], [18.6798, 18.5687, 18.4618, 18.3592, 18.2608]),
+                (1800.0, 600.0, [19.7723, 19.5431, 19.3074, 19.0638, 18.8110, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.2942, 19.2664, 19.2407, 19.2167, 19.1945]),
+                (800.0, 1600.0, [19.3395, 19.2905, 19.2446, 19.2016, 19.1613, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.6519, 19.4675, 19.2826, 19.0973, 18.9114]),
+                (2600.0, 1400.0, [22.2336, 22.0677, 21.9027, 21.7388, 21.5759, 21.5028, 21.3226, 21.1423, 20.9621, 20.7818], [22.0461, 21.9983, 21.9528, 21.9096, 21.8685]),
+            ],
+        ),
+        (
+            "lad_E02_mom_angle_60",
+            60.0,
+            &[
+                (400.0, 400.0, [15.8767, 15.7668, 15.6635, 15.5669, 15.4769, 15.1495, 14.9694, 14.7893, 14.6092, 14.4291], [15.8767, 15.7668, 15.6635, 15.5669, 15.4769]),
+                (1000.0, 1000.0, [18.8674, 18.7673, 18.6715, 18.5799, 18.4925, 18.1205, 17.9404, 17.7604, 17.5804, 17.4004], [18.8674, 18.7673, 18.6715, 18.5799, 18.4925]),
+                (1800.0, 600.0, [19.9469, 19.7391, 19.5281, 19.3134, 19.0945, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.2942, 19.2664, 19.2407, 19.2167, 19.1945]),
+                (800.0, 1600.0, [19.4759, 19.4301, 19.3872, 19.3471, 19.3095, 18.8989, 18.7188, 18.5387, 18.3586, 18.1785], [19.9354, 19.7763, 19.6189, 19.4632, 19.3095]),
+                (2600.0, 1400.0, [22.3628, 22.2054, 22.0494, 21.8948, 21.7419, 21.5028, 21.3226, 21.1423, 20.9621, 20.7818], [22.0461, 21.9983, 21.9528, 21.9096, 21.8685]),
+            ],
+        ),
+    ];
+
+    for &(name, angle, profiles) in cases {
+        for &(qm, qt, exp_main, exp_trib) in profiles {
+            let inp = build_stage_e_junction_inputs(2, qm, qt, 30.0, 30.0, 50.0, 100.0, 100.0, angle, None);
+            let res = solve_steady(&inp);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(exp_main.iter()).enumerate() {
+                assert!((got - exp).abs() <= 0.01, "{name} Q=({qm},{qt}) main[{i}]: got {got:.4} vs {exp:.4}");
+            }
+            let trib = res.tributary_wsel.as_ref().expect("trib wsel");
+            for (i, (&got, &exp)) in trib.iter().zip(exp_trib.iter()).enumerate() {
+                assert!((got - exp).abs() <= 0.01, "{name} Q=({qm},{qt}) trib[{i}]: got {got:.4} vs {exp:.4}");
+            }
+        }
+    }
+}
+
+/// Stage F01 follow-up: WSPRO effective approach length `L_av` for short approach reaches
+/// (`L < L_opt`, water-edge parabola `y_p = min(L_opt, sqrt(L^2 + 2*L*x_edge))`) on B12 at
+/// `L = 15 ft` and `L = 50 ft` (`L_opt ~= 95 ft`), plus upstream persistence of WSPRO Section 4
+/// panel-subdivided overbank conveyance (`<= 0.01 ft` across all 100 sections vs HEC-RAS 7.0.2).
+#[test]
+fn stage_f01_wspro_lav_short_approach_and_panel_upstream() {
+    let cases: &[(&str, f64, &[(f64, [f64; 10])])] = &[
+        (
+            "probe_b12_L15",
+            15.0,
+            &[
+                (300.0, [15.4412, 15.1814, 14.9157, 14.9131, 14.8541, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.3135, 17.0562, 16.7939, 16.7811, 16.7067, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.5685, 18.3369, 18.1070, 17.9677, 17.8267, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.5539, 19.3614, 19.1767, 18.8373, 18.5709, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.4420, 20.2772, 20.1212, 19.5867, 19.1702, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+        (
+            "probe_b12_L50",
+            50.0,
+            &[
+                (300.0, [15.4550, 15.1993, 14.9389, 14.9131, 14.8541, 14.7139, 14.5218, 14.3298, 14.1437, 13.9517]),
+                (650.0, [17.3282, 17.0749, 16.8179, 16.7811, 16.7066, 16.5798, 16.3878, 16.1957, 16.0097, 15.8176]),
+                (1100.0, [18.5854, 18.3586, 18.1349, 17.9684, 17.8264, 17.7424, 17.5507, 17.3582, 17.1721, 16.9801]),
+                (1600.0, [19.5739, 19.3852, 19.2047, 18.8383, 18.5706, 18.5470, 18.3559, 18.1630, 17.9769, 17.7853]),
+                (2100.0, [20.4640, 20.3021, 20.1491, 19.5878, 19.1699, 19.2115, 19.0207, 18.8273, 18.6411, 18.4495]),
+            ],
+        ),
+    ];
+
+    let z_br = 10.936_f64;
+    let z_top = ((z_br + 33.0) * 10000.0).round() / 10000.0;
+    let z_toe = ((z_br + 5.0) * 10000.0).round() / 10000.0;
+
+    for &(name, l_app, profiles) in cases {
+        for (p_idx, &(q, expected)) in profiles.iter().enumerate() {
+            let mut inp = stage_b_a05_bridge_inputs(q, 140.0, 184.0, 4);
+            // Set approach reach length (XS 1800 -> XS 1600, index 2) to `l_app` (< L_opt ~= 95 ft)
+            // matching probe_b12_L15 / probe_b12_L50 (stations upstream shift by delta = 200 - l_app).
+            let delta = 200.0 - l_app;
+            for idx in 0..=2 {
+                inp.cross_sections[idx].station -= delta;
+            }
+            if let Some(ref mut rl) = inp.reach_lengths_left {
+                rl[2] = l_app;
+            }
+            if let Some(ref mut rr) = inp.reach_lengths_right {
+                rr[2] = l_app;
+            }
+            inp.bridge_wspro_abutment_types = Some(vec![1]);
+            inp.bridge_wspro_top_elevations_left = Some(vec![Some(z_top)]);
+            inp.bridge_wspro_top_elevations_right = Some(vec![Some(z_top)]);
+            inp.bridge_wspro_toe_elevations_left = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_toe_elevations_right = Some(vec![Some(z_toe)]);
+            inp.bridge_wspro_abutment_widths = Some(vec![Some(40.0)]);
+            inp.bridge_wspro_approach_centroids = Some(vec![Some(162.0)]);
+            inp.bridge_wspro_piers_continuous = Some(vec![true]);
+            inp.bridge_wspro_use_geom_mean_sf = Some(vec![true]);
+
+            let res = solve_steady(&inp);
+            for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+                let diff = (got - exp).abs();
+                assert!(
+                    diff <= 0.01,
+                    "{name} P{} (Q={q}) sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})",
+                    p_idx + 1
+                );
+            }
+        }
+    }
+}
+
+/// Stage F03 follow-up gate: verifies the four general HEC-RAS 7.0.2 mixed-flow / levee / bridge
+/// rules isolated from the Wailupe River scaled-flow suite:
+/// 1. High-flow bridge Pressure/Weir falls back to High-Flow Energy (`B_D_END`) when pressure/weir
+///    upstream EGL drops below Section 3's controlling critical-depth EGL (`w1_5 P1` Bridge 0.105
+///    at RS `0.12`, restoring the downstream jump at `.228571` within `0.01 ft`).
+/// 2. Supercritical `4x` divergence escape preserves secant history and averages the clamped secant
+///    target with `ws_crit` at `iter == 9` (`w0_75 P3` & `w1_2 P2` `.821667`) and when secant
+///    already reaches `ws_crit` (`w1_5 P1` `0.89`).
+/// 3. Supercritical `iter > 10` unbracketed escape lets normal secant run when error improved by
+///    `>= 0.01 ft` (`w0_9 P3` `1.04`).
+/// 4. Post-levee `CRIT_SEC` slicing uses `chan_zone_top` (20/15 slices), local downhill basin
+///    refinement (`w1_5 P3` `.54` -> `31.0929`), and the near-crest `[zl, zl + 2*cliff_h]` minimum
+///    check (`w1_5 P3` `0.51` -> `28.0000`).
+#[test]
+fn stage_f03_wailupe_bridge_pressure_energy_fallback_and_jump_edges() {
+    #[derive(serde::Deserialize)]
+    struct WCase {
+        name: String,
+        geometry: String,
+        flow_rate: f64,
+        flow_rates: Vec<f64>,
+        downstream_wsel: f64,
+        upstream_wsel: f64,
+        friction_slope_method: u8,
+        regime: u8,
+        hecras_wsel: Vec<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WFix {
+        base_payloads: std::collections::HashMap<String, SteadyInputs>,
+        river_stations: std::collections::HashMap<String, Vec<String>>,
+        cases: Vec<WCase>,
+    }
+
+    let fix: WFix = serde_json::from_str(include_str!("../verification/fixtures/hecras_wailupe.json"))
+        .expect("wailupe fixture");
+
+    let checks: &[(&str, &[(&str, f64)])] = &[
+        ("w1_5_wailupe_lower_p1", &[("0.12", 0.01), (".228571", 0.01), ("0.89", 0.01)]),
+        ("w0_75_wailupe_lower_p3", &[(".821667", 0.01)]),
+        ("w1_2_wailupe_lower_p2", &[(".821667", 0.01)]),
+        ("w0_9_wailupe_lower_p3", &[("1.04", 0.01)]),
+        ("w1_5_wailupe_lower_p3", &[(".54", 0.01), (".53", 0.08), ("0.51", 0.01)]),
+    ];
+
+    for &(case_name, sec_checks) in checks {
+        let case = fix.cases.iter().find(|c| c.name == case_name).expect("case");
+        let mut payload = fix.base_payloads.get(&case.geometry).expect("geom").clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let rs = fix.river_stations.get(&case.geometry).expect("rs");
+
+        let res = solve_steady(&payload);
+        for &(station, tol) in sec_checks {
+            let idx = rs.iter().position(|s| s == station).expect("station");
+            let got = res.wsel[idx];
+            let exp = case.hecras_wsel[idx];
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= tol,
+                "{case_name} RS {station} (idx {idx}): got {got:.4}, exp {exp:.4} (diff {diff:.4} > {tol:.4})"
             );
         }
     }

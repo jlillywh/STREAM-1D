@@ -9,7 +9,7 @@ use crate::solvers::culvert::{
     profile_weir_flow, CulvertSolveParams, CulvertSolveResult,
 };
 use crate::solvers::gates::{Crest, GateGroup};
-use crate::solvers::steady::{culvert_face_row, SteadyInputs};
+use crate::solvers::steady::{culvert_face_row, full_section_face_row, SteadyInputs};
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
 /// Highest velocity (m/s) used for the velocity head below a culvert.
@@ -22,11 +22,17 @@ pub(crate) struct Face<'a> {
     pub xs: Option<&'a CrossSection>,
     pub bed: f64,
     pub critical: f64,
+    pub full_section: bool,
 }
 
 impl Face<'_> {
     fn velocity(&self, level: f64, q: f64) -> f64 {
-        let area = culvert_face_row(self.table, self.xs, level).channel_area;
+        let row = if self.full_section {
+            full_section_face_row(self.table, self.xs, level)
+        } else {
+            culvert_face_row(self.table, self.xs, level)
+        };
+        let area = row.channel_area;
         if area > 1e-9 { q / area } else { 0.0 }
     }
 
@@ -176,6 +182,7 @@ impl<'a> CulvertCrossing<'a> {
         reversed: bool,
     ) -> Self {
         let u = Units(units);
+        let (inlet, outlet) = if reversed { (downstream, upstream) } else { (upstream, downstream) };
         let culverts = indices
             .iter()
             .map(|&i| {
@@ -187,10 +194,34 @@ impl<'a> CulvertCrossing<'a> {
                     // A tapered inlet is only at the normal upstream end.
                     p.tapered_type = 0;
                 }
+                // Clip roadway crest against the approach cross-section ground (matching
+                // HEC-RAS culvert weir and bridge/inline weir behavior).
+                if let (Some(xs), Some(sts), Some(els)) = (
+                    inlet.xs,
+                    p.roadway_stations.as_ref(),
+                    p.roadway_elevations.as_ref(),
+                ) {
+                    if sts.len() >= 2 && sts.len() == els.len() {
+                        let to_ft = |v: f64| if units == UnitSystem::Metric { v / FT_TO_M } else { v };
+                        let from_ft = |v: f64| if units == UnitSystem::Metric { v * FT_TO_M } else { v };
+                        let s_ft: Vec<f64> = sts.iter().copied().map(to_ft).collect();
+                        let e_ft: Vec<f64> = els.iter().copied().map(to_ft).collect();
+                        let (cs_ft, ce_ft) = crest_above_ground(&s_ft, &e_ft, xs);
+                        if cs_ft.len() >= 2 {
+                            let cs: Vec<f64> = cs_ft.into_iter().map(from_ft).collect();
+                            let ce: Vec<f64> = ce_ft.into_iter().map(from_ft).collect();
+                            let min_crest = ce.iter().copied().fold(f64::INFINITY, f64::min);
+                            if min_crest.is_finite() {
+                                p.crest_elev = Some(min_crest);
+                            }
+                            p.roadway_stations = Some(cs);
+                            p.roadway_elevations = Some(ce);
+                        }
+                    }
+                }
                 p
             })
             .collect();
-        let (inlet, outlet) = if reversed { (downstream, upstream) } else { (upstream, downstream) };
         Self { inlet, outlet, culverts, q, units: u }
     }
 
@@ -284,7 +315,37 @@ fn crest_above_ground(stations: &[f64], crest: &[f64], xs: &CrossSection) -> (Ve
         s.push(b);
         e.push(cb.max(gb));
     }
-    (s, e)
+    // Deduplicate identical consecutive points and merge collinear segments so ground stations
+    // strictly below a straight roadway slope do not artificially split B_WEIR segments.
+    let mut ms: Vec<f64> = Vec::with_capacity(s.len());
+    let mut me: Vec<f64> = Vec::with_capacity(e.len());
+    for (x, y) in s.into_iter().zip(e) {
+        if let (Some(&lx), Some(&ly)) = (ms.last(), me.last()) {
+            if (x - lx).abs() < 1e-9 && (y - ly).abs() < 1e-9 {
+                continue;
+            }
+        }
+        while ms.len() >= 2 {
+            let n = ms.len();
+            let (x0, y0) = (ms[n - 2], me[n - 2]);
+            let (x1, y1) = (ms[n - 1], me[n - 1]);
+            let dx0 = x1 - x0;
+            let dx1 = x - x1;
+            if dx0 > 1e-9 && dx1 > 1e-9 {
+                let slope0 = (y1 - y0) / dx0;
+                let slope1 = (y - y1) / dx1;
+                if (slope0 - slope1).abs() < 1e-6 {
+                    ms.pop();
+                    me.pop();
+                    continue;
+                }
+            }
+            break;
+        }
+        ms.push(x);
+        me.push(y);
+    }
+    (ms, me)
 }
 
 /// Inline weir between two sections, with the side the water comes from as `inlet`.
@@ -319,10 +380,12 @@ impl<'a> WeirCrossing<'a> {
         inputs: &SteadyInputs,
         i: usize,
         units: UnitSystem,
-        inlet: Face<'a>,
-        outlet: Face<'a>,
+        mut inlet: Face<'a>,
+        mut outlet: Face<'a>,
         q: f64,
     ) -> Self {
+        inlet.full_section = true;
+        outlet.full_section = true;
         let feet = |v: f64| if units == UnitSystem::Metric { v / FT_TO_M } else { v };
         let coeff = pick(&inputs.inline_structure_weir_coeffs, i);
         let coeff = match units {

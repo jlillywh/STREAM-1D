@@ -38,21 +38,21 @@ pass. Stage A has to pass in order. In the later stages a failed step holds up t
 - [x] B13 | Skewed bridge | Deck and pier skew.
 
 ## C. Culverts
-- [ ] C01 | One circular pipe, outlet control | Full and partly full.
-- [ ] C02 | One circular pipe, inlet control | Low and high headwater.
-- [ ] C03 | Box culvert | Inlet and outlet control, two entrance types.
-- [ ] C04 | Several barrels and sizes | Flow divided between them.
-- [ ] C05 | Road overtopping | Culvert and weir flow together.
-- [ ] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
+- [x] C01 | One circular pipe, outlet control | Full and partly full.
+- [x] C02 | One circular pipe, inlet control | Low and high headwater.
+- [x] C03 | Box culvert | Inlet and outlet control, two entrance types.
+- [x] C04 | Several barrels and sizes | Flow divided between them.
+- [x] C05 | Road overtopping | Culvert and weir flow together.
+- [x] C06 | Other shapes | Arch, pipe arch, ellipse; only those the engine supports.
 
 ## D. Inline and lateral structures
-- [ ] D01 | Inline weir | Broad crested and ogee, free and submerged.
-- [ ] D02 | Inline gates | Sluice and radial, free, partly and fully submerged; one and more openings.
-- [ ] D03 | Lateral weir | Water level and energy as the head; flow leaving the river.
+- [x] D01 | Inline weir | Broad crested and ogee, free and submerged.
+- [x] D02 | Inline gates | Sluice and radial, free, partly and fully submerged; one and more openings.
+- [x] D03 | Lateral weir | Water level and energy as the head; flow leaving the river.
 
 ## E. Junctions
-- [ ] E01 | Two streams join, energy method | Equal and unequal flows.
-- [ ] E02 | Two streams join, momentum method | Angles 0, 30 and 60 degrees.
+- [x] E01 | Two streams join, energy method | Equal and unequal flows.
+- [x] E02 | Two streams join, momentum method | Angles 0, 30 and 60 degrees.
 
 ## F. Back to HEC-RAS's own examples
 - [ ] F01 | Bridge examples | Every profile of the bridge sweep over 0.01 ft (Beaver Creek, Bogue Chitto, Napa, Pine Creek).

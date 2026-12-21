@@ -179,6 +179,100 @@ class BridgeSpec:
     wspro: WsproSpec | None = None
 
 
+@dataclass(frozen=True)
+class CulvertGroupSpec:
+    """Single HEC-RAS culvert group (1 or more identical barrels)."""
+    hec_shape: int  # 1=Circular, 2=Box, 3=Arch, 4=PipeArch, 5=Ellipse, 6=Horseshoe, 9=ConSpan
+    rise: float
+    span: float
+    length: float
+    roughness_n: float
+    ke: float
+    kexit: float
+    chart: int
+    scale: int
+    z_up: float
+    z_down: float
+    barrel_stations: tuple[tuple[float, float], ...]  # ((us_sta, ds_sta), ...)
+    name: str = "Culvert # 1"
+    depth_blocked: float = 0.0
+    dist_to_us: float = 10.0
+    n_bottom: float | None = None
+    depth_bottom_n: float = 0.0
+
+
+@dataclass(frozen=True)
+class CulvertCrossingSpec:
+    """HEC-RAS Type-2 culvert crossing (roadway embankment + one or more culvert groups)."""
+    rm: str
+    distance: float
+    width: float
+    deck_x: tuple[float, ...]
+    deck_high: tuple[float, ...]
+    groups: tuple[CulvertGroupSpec, ...]
+    weir_coeff: float = 2.6
+    max_submergence: float = 0.95
+    is_ogee: bool = False
+    hw_max: float | None = None
+
+
+@dataclass(frozen=True)
+class InlineGateSpec:
+    """Single HEC-RAS inline gate group (Type 0=Sluice, 1=Radial, 3=Overflow)."""
+    name: str
+    width: float
+    height: float
+    invert: float
+    gate_coeff: float
+    exp_trunnion: float
+    exp_opening: float
+    exp_head: float
+    gate_type: int  # 0=Sluice, 1=Radial, 3=Open-top overflow
+    weir_coeff: float
+    is_ogee: bool
+    spill_height: float
+    design_head: float
+    stations: tuple[float, ...]
+    trunnion_height: float = 0.0
+    orifice_coeff: float = 0.8
+
+
+@dataclass(frozen=True)
+class InlineWeirSpec:
+    """HEC-RAS Type-5 inline structure (weir crest + optional gate groups)."""
+    rm: str
+    distance: float
+    width: float
+    weir_coeff: float
+    crest_x: tuple[float, ...]
+    crest_y: tuple[float, ...]
+    skew: float = 0.0
+    max_submergence: float = 0.95
+    min_el: float | None = None
+    is_ogee: bool = False
+    spill_height: float = 0.0
+    design_head: float = 0.0
+    us_slope: float = 2.0
+    ds_slope: float = 2.0
+    gates: tuple[InlineGateSpec, ...] = ()
+    description: str = "Inline Weir"
+
+
+@dataclass(frozen=True)
+class LateralWeirSpec:
+    """HEC-RAS Type-6 lateral structure (weir crest, flow leaving the river)."""
+    rm: str
+    distance: float
+    weir_coeff: float
+    crest_x: tuple[float, ...]
+    crest_y: tuple[float, ...]
+    pos: int = 3  # 0=Left OB, 3=Right OB
+    use_energy: bool = False  # False => WSCriteria=-1 (WS), True => WSCriteria=0 (EG)
+    weir_width: float = 10.0
+    weir_type: int = 0  # 0=Broad crested
+    description: str = "Lateral Weir"
+
+
 def write_prj(
     path: Path,
     title: str,
@@ -289,6 +383,129 @@ def _format_bridge_lines(b: BridgeSpec) -> list[str]:
     return lines
 
 
+def _format_culvert_lines(c: CulvertCrossingSpec) -> list[str]:
+    og = -1 if c.is_ogee else 0
+    min_crest = min(c.deck_high)
+    hw_max = c.hw_max if c.hw_max is not None else max(c.deck_high) + 5.0
+    blank_lo = " " * (8 * min(len(c.deck_x), 10))
+    lines = [
+        f"Type RM Length L Ch R = 2 ,{c.rm:<8s},,,",
+        "Bridge Culvert-0,0,1,-1, 0 ",
+        "Deck Dist Width WeirC Skew NumUp NumDn MinLoCord MaxHiCord MaxSubmerge Is_Ogee",
+        f"{c.distance:g},{c.width:g},{c.weir_coeff:g},0, {len(c.deck_x)}, {len(c.deck_x)}, {min_crest:g}, , {c.max_submergence:g}, {og}, 2,2,,",
+    ]
+    lines.extend(format_fixed8_lines(c.deck_x, per_line=10))
+    lines.extend(format_fixed8_lines(c.deck_high, per_line=10))
+    lines.append(blank_lo)
+    lines.extend(format_fixed8_lines(c.deck_x, per_line=10))
+    lines.extend(format_fixed8_lines(c.deck_high, per_line=10))
+    lines.append(blank_lo)
+    for g in c.groups:
+        n_bar = len(g.barrel_stations)
+        span_tok = "" if g.hec_shape == 1 else f"{g.span:g}"
+        if n_bar == 1:
+            us_sta, ds_sta = g.barrel_stations[0]
+            lines.append(
+                f"Culvert={g.hec_shape},{g.rise:g},{span_tok},{g.length:g},{g.roughness_n:g},"
+                f"{g.ke:g},{g.kexit:g},{g.chart},{g.scale},{g.z_up:g},{us_sta:g},{g.z_down:g},"
+                f"{ds_sta:g},{g.name} , {g.depth_blocked:g} ,{g.dist_to_us:g}"
+            )
+        else:
+            lines.append(
+                f"Multiple Barrel Culv={g.hec_shape},{g.rise:g},{span_tok},{g.length:g},"
+                f"{g.roughness_n:g},{g.ke:g},{g.kexit:g},{g.chart},{g.scale},{g.z_up:g},"
+                f"{g.z_down:g},{n_bar},{g.name} , {g.depth_blocked:g} ,{g.dist_to_us:g}"
+            )
+            flat_sta = [v for pair in g.barrel_stations for v in pair]
+            lines.extend(format_fixed8_lines(flat_sta, per_line=10))
+        if g.n_bottom is not None:
+            lines.append(f"Culvert Bottom n={g.n_bottom:g}")
+        if g.depth_bottom_n > 0.0:
+            lines.append(f"Culvert Bottom Depth={g.depth_bottom_n:g}")
+    lines.extend(
+        [
+            "BC Design=,, 0 ,, 0 ,,,,,,",
+            f"BC HTab HWMax={hw_max:g}",
+            "BC Use User HTab Curves=0",
+            "BC User HTab FreeFlow(D)= 0 ",
+            "",
+        ]
+    )
+    return lines
+
+
+def _format_inline_lines(iw: InlineWeirSpec) -> list[str]:
+    """Format a HEC-RAS Type-5 inline structure block."""
+    if len(iw.crest_x) != len(iw.crest_y):
+        raise ValueError("InlineWeirSpec crest_x/crest_y lengths must match")
+    flat_se = [v for pair in zip(iw.crest_x, iw.crest_y) for v in pair]
+    min_el_tok = f"{iw.min_el:g}" if iw.min_el is not None else ""
+    ogee_tok = "-1 " if iw.is_ogee else " 0 "
+    spill_tok = f"{iw.spill_height:g}" if iw.is_ogee else ""
+    des_tok = f"{iw.design_head:g}" if iw.is_ogee else ""
+    lines = [
+        f"Type RM Length L Ch R = 5 ,{iw.rm:<8s},,,",
+        "BEGIN DESCRIPTION:",
+        iw.description,
+        "END DESCRIPTION:",
+        "IW Pilot Flow=0",
+        f"#Inline Weir SE= {len(iw.crest_x)} ",
+        *format_fixed8_lines(flat_se, per_line=10),
+        "IW Dist,WD,Coef,Skew,MaxSub,Min_El,Is_Ogee,SpillHt,DesHd",
+        (
+            f"{iw.distance:g},{iw.width:g},{iw.weir_coeff:g},{iw.skew:g},"
+            f"{iw.max_submergence:g},{min_el_tok},{ogee_tok},{spill_tok},"
+            f"{des_tok},{iw.us_slope:g},{iw.ds_slope:g},"
+        ),
+    ]
+    for g in iw.gates:
+        g_ogee = "-1 " if g.is_ogee else " 0 "
+        g_spill = f"{g.spill_height:g}" if g.is_ogee else ""
+        g_des = f"{g.design_head:g}" if g.is_ogee else ""
+        lines.append(
+            "IW Gate Name Wd,H,Inv,GCoef,Exp_T,Exp_O,Exp_H,Type,WCoef,Is_Ogee,SpillHt,DesHd,#Openings"
+        )
+        lines.append(
+            f"{g.name:<12s},{g.width:g},{g.height:g},{g.invert:g},{g.gate_coeff:g},"
+            f"{g.exp_trunnion:g},{g.exp_opening:g},{g.exp_head:g}, {g.gate_type} ,"
+            f"{g.weir_coeff:g},{g_ogee},{g_spill},{g_des}, {len(g.stations)} ,"
+            f"{g.trunnion_height:g},{g.orifice_coeff:g}, 0 ,0.8,,0,0,0, 0 "
+        )
+        lines.extend(format_fixed8_lines(g.stations, per_line=10))
+    lines.append("")
+    return lines
+
+
+def _format_lateral_lines(lw: LateralWeirSpec) -> list[str]:
+    """Format a HEC-RAS Type-6 lateral weir block (flow leaving the system)."""
+    if len(lw.crest_x) != len(lw.crest_y):
+        raise ValueError("LateralWeirSpec crest_x/crest_y lengths must match")
+    flat_se = [v for pair in zip(lw.crest_x, lw.crest_y) for v in pair]
+    ws_crit = " 0 " if lw.use_energy else "-1 "
+    return [
+        f"Type RM Length L Ch R = 6 ,{lw.rm:<8s},,,",
+        "BEGIN DESCRIPTION:",
+        lw.description,
+        "END DESCRIPTION:",
+        f"Lateral Weir Pos= {lw.pos} ",
+        "Lateral Weir End=                ,                ,        ,                ",
+        f"Lateral Weir Distance={lw.distance:g}",
+        "Lateral Weir TW Multiple XS=0",
+        f"Lateral Weir WD={lw.weir_width:g}",
+        f"Lateral Weir Coef={lw.weir_coeff:g}",
+        f"Lateral Weir WSCriteria={ws_crit}",
+        "Lateral Weir Flap Gates= 0 ",
+        "Lateral Weir Hagers EQN= 0 ,,,,,",
+        "Lateral Weir SS=0.05,0.05,",
+        f"Lateral Weir Type= {lw.weir_type} ",
+        "Lateral Weir Connection Pos and Dist= 1 ,",
+        f"Lateral Weir SE= {len(lw.crest_x)} ",
+        *format_fixed8_lines(flat_se, per_line=10),
+        "LW Div RC= 0 ,False,",
+        "",
+    ]
+
+
 def write_geometry(
     path: Path,
     title: str,
@@ -296,6 +513,9 @@ def write_geometry(
     reach: str,
     sections: Sequence[CrossSection],
     bridges: dict[int, BridgeSpec] | None = None,
+    culverts: dict[int, CulvertCrossingSpec] | None = None,
+    inline_weirs: dict[int, InlineWeirSpec] | None = None,
+    lateral_weirs: dict[int, LateralWeirSpec] | None = None,
 ) -> None:
     lines = [
         f"Geom Title={title}",
@@ -365,6 +585,12 @@ def write_geometry(
         lines.append("")
         if bridges and idx in bridges:
             lines.extend(_format_bridge_lines(bridges[idx]))
+        if culverts and idx in culverts:
+            lines.extend(_format_culvert_lines(culverts[idx]))
+        if inline_weirs and idx in inline_weirs:
+            lines.extend(_format_inline_lines(inline_weirs[idx]))
+        if lateral_weirs and idx in lateral_weirs:
+            lines.extend(_format_lateral_lines(lateral_weirs[idx]))
 
     lines.extend(
         [
@@ -385,6 +611,7 @@ def write_flow(
     profile_names: Sequence[str],
     flow_changes: Sequence[tuple[str, Sequence[float]]],
     boundaries: Sequence[BoundarySpec],
+    gate_openings: Sequence[tuple[str, str, Sequence[tuple[float, int]]]] | None = None,
 ) -> None:
     if len(boundaries) != len(profile_names):
         raise ValueError("boundaries length must match profile_names length")
@@ -422,6 +649,16 @@ def write_flow(
             assert bc.dn_val is not None
             lines.append(f"Dn Slope={bc.dn_val:g}")
 
+    if gate_openings:
+        for rm, group_name, per_prof in gate_openings:
+            if len(per_prof) != len(profile_names):
+                raise ValueError(f"Gate opening count for {group_name} does not match profile count")
+            lines.append(
+                f"Gate Openings={river:<16s},{reach:<16s},{rm:<8s},{group_name:<16s}"
+            )
+            flat_open = [v for h, cnt in per_prof for v in (h, float(cnt))]
+            lines.extend(format_fixed8_lines(flat_open, per_line=10))
+
     lines.extend(
         [
             "DSS Import StartDate=",
@@ -450,6 +687,9 @@ def write_plan(
     num_trials: int = 40,
     flow_tol_ratio: float = 0.00001,
     log_level: int = 6,
+    split_flow_tol: float = 0.02,
+    split_flow_ratio: float = 0.02,
+    optimized_weirs: Sequence[tuple[str, str, str]] = (),
 ) -> None:
     regime_line = {
         "Subcritical": "Subcritical Flow",
@@ -475,8 +715,8 @@ def write_plan(
         "Max Error Tol= 0.3 ",
         f"Flow Tol Ratio= {flow_tol_ratio:g} ",
         "Split Flow NTrial= 30 ",
-        "Split Flow Tol= 0.02 ",
-        "Split Flow Ratio= 0.02 ",
+        f"Split Flow Tol= {split_flow_tol:g} ",
+        f"Split Flow Ratio= {split_flow_ratio:g} ",
         f"Log Output Level= {log_level} ",
         f"Friction Slope Method= {friction_method} ",
         "Unsteady Friction Slope Method= 2 ",
@@ -487,6 +727,7 @@ def write_plan(
         f"Global Log Level= {log_level} ",
         "CheckData=True",
         "Encroach Param=-1 ,0,0, 0 ",
+        *[f"Optimized Weir={rv:<16s},{rc:<16s},{rm}" for rv, rc, rm in optimized_weirs],
         "Computation Interval=1HOUR",
         "Output Interval=1HOUR",
         "Instantaneous Interval=1HOUR",
@@ -5923,6 +6164,1476 @@ def build_b13(work_root: Path = WORK_ROOT) -> list[Path]:
     ]
 
 
+def _build_c_culvert_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    groups: Sequence[CulvertGroupSpec],
+    flows: Sequence[float],
+    deck_dist: float = 10.0,
+    deck_width: float = 40.0,
+    bridge_span_len: float = 80.0,
+    crest_offset: float = 30.0,
+    custom_deck_high: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    weir_coeff: float = 2.6,
+    s0: float = 0.0005,
+    z_down: float = 10.0,
+    dn_type: int = 3,
+    dn_val: float = 0.0005,
+    n_ch: float = 0.032,
+    open_left: float = 156.0,
+    open_right: float = 168.0,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage C culvert model on the 10-section A05 compound channel with crossing at RM 1560."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "CulvChan"
+    reach = "Main"
+
+    reach_lengths = [
+        (440.0, 400.0, 360.0),
+        (430.0, 400.0, 370.0),
+        (220.0, 200.0, 180.0),
+        (bridge_span_len, bridge_span_len, bridge_span_len),  # k=3 (Sec 3 -> Sec 2 across culvert)
+        (260.0, 250.0, 240.0),
+        (340.0, 320.0, 300.0),
+        (300.0, 320.0, 340.0),
+        (310.0, 310.0, 310.0),
+        (330.0, 320.0, 310.0),
+        (0.0, 0.0, 0.0),
+    ]
+    n_sec = len(reach_lengths)
+    ch_dists = [0.0] * n_sec
+    inverts = [z_down] * n_sec
+    for k in range(n_sec - 2, -1, -1):
+        l_ch = reach_lengths[k][1]
+        ch_dists[k] = ch_dists[k + 1] + l_ch
+        inverts[k] = inverts[k + 1] + s0 * l_ch
+
+    z_br = round(0.5 * (inverts[3] + inverts[4]), 4)
+    x_end = 384.0
+    if custom_deck_high is not None:
+        deck_x = custom_deck_high[0]
+        deck_high = tuple(round(z_br + dh, 4) for dh in custom_deck_high[1])
+    else:
+        z_hi = round(z_br + crest_offset, 4)
+        deck_x = (0.0, 120.0, 140.0, 184.0, 204.0, x_end)
+        deck_high = (z_hi, z_hi, z_hi, z_hi, z_hi, z_hi)
+    ineff_trig = round(min(deck_high) - 0.5, 4)
+
+    sections: list[CrossSection] = []
+    for k in range(n_sec):
+        z0 = round(inverts[k], 4)
+        pts, banks = asymmetric_compound_section(
+            z0,
+            bottom_width=24.0,
+            ch_side_slope=2.0,
+            left_bank_height=5.0,
+            right_bank_height=5.0,
+            lob_width=120.0,
+            rob_width=180.0,
+            lob_rise=1.5,
+            rob_rise=2.0,
+            wall_run=20.0,
+            total_depth=60.0,
+        )
+        ec = (0.5, 0.3) if k in (2, 3, 4) else (0.3, 0.1)
+        ineff: tuple[IneffectiveArea, ...] = ()
+        if k in (3, 4):
+            ineff = (
+                IneffectiveArea(left_sta=None, right_sta=open_left, elev=ineff_trig, permanent=False),
+                IneffectiveArea(left_sta=open_right, right_sta=None, elev=ineff_trig, permanent=False),
+            )
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(ch_dists[k]))}",
+                lengths=reach_lengths[k],
+                sta_elev=pts,
+                mann=[(0.0, 0.080), (banks[0], n_ch), (banks[1], 0.060)],
+                banks=banks,
+                exp_contr=ec,
+                ineff=ineff,
+            )
+        )
+
+    # Offset culvert inverts relative to z_br
+    resolved_groups = tuple(
+        CulvertGroupSpec(
+            hec_shape=g.hec_shape,
+            rise=g.rise,
+            span=g.span,
+            length=g.length,
+            roughness_n=g.roughness_n,
+            ke=g.ke,
+            kexit=g.kexit,
+            chart=g.chart,
+            scale=g.scale,
+            z_up=round(z_br + g.z_up, 4),
+            z_down=round(z_br + g.z_down, 4),
+            barrel_stations=g.barrel_stations,
+            name=g.name,
+            depth_blocked=g.depth_blocked,
+            dist_to_us=g.dist_to_us,
+            n_bottom=g.n_bottom,
+            depth_bottom_n=g.depth_bottom_n,
+        )
+        for g in groups
+    )
+    crossing = CulvertCrossingSpec(
+        rm=f"{int(round(0.5 * (ch_dists[3] + ch_dists[4])))}",
+        distance=deck_dist,
+        width=deck_width,
+        deck_x=deck_x,
+        deck_high=deck_high,
+        groups=resolved_groups,
+        weir_coeff=weir_coeff,
+    )
+
+    profile_names = [f"P{i + 1}" for i in range(len(flows))]
+    boundaries = [BoundarySpec(up_type=0, dn_type=dn_type, dn_val=dn_val) for _ in flows]
+
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(project_dir / f"{stem}.g01", title, river, reach, sections, culverts={3: crossing})
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        [(sections[0].rm, flows)],
+        boundaries,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    for stale in (project_dir / f"{stem}.g01.hdf", project_dir / f"{stem}.p01.hdf"):
+        if stale.exists():
+            stale.unlink()
+    return project_dir
+
+
+def build_c01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C01: One circular pipe, outlet control (partly full, submerged full, and CMP)."""
+    return [
+        _build_c_culvert_case(
+            "lad_C01_circ_outlet_partly_full",
+            "C01 Circular Pipe Outlet Control - Partly Full (Concrete D=6 ft)",
+            "C01_PF",
+            stem="C01",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=6.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 80.0, 130.0, 190.0, 260.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=14.0,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C01_circ_outlet_full",
+            "C01 Circular Pipe Outlet Control - Submerged Full (Concrete D=5 ft)",
+            "C01_Full",
+            stem="C01",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=80.0,
+                    roughness_n=0.015,
+                    ke=0.2,
+                    kexit=1.0,
+                    chart=1,
+                    scale=2,
+                    z_up=0.08,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[60.0, 120.0, 180.0, 240.0, 320.0],
+            deck_dist=10.0,
+            deck_width=80.0,
+            bridge_span_len=100.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=17.5,
+            open_left=149.5,
+            open_right=174.5,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C01_circ_outlet_cmp",
+            "C01 Circular Pipe Outlet Control - High-Friction CMP (D=6 ft)",
+            "C01_CMP",
+            stem="C01",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=6.0,
+                    span=6.0,
+                    length=70.0,
+                    roughness_n=0.024,
+                    ke=0.9,
+                    kexit=1.0,
+                    chart=2,
+                    scale=3,
+                    z_up=0.14,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 90.0, 150.0, 220.0, 300.0],
+            deck_dist=10.0,
+            deck_width=70.0,
+            bridge_span_len=90.0,
+            s0=0.0005,
+            dn_type=1,
+            dn_val=15.5,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_c02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C02: One circular pipe, inlet control (low unsubmerged and high submerged headwater)."""
+    return [
+        _build_c_culvert_case(
+            "lad_C02_circ_inlet_conc_sq",
+            "C02 Circular Pipe Inlet Control - Concrete Square Edge (Chart 1 Scale 1)",
+            "C02_Sq",
+            stem="C02",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=1.8,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[30.0, 75.0, 130.0, 200.0, 290.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.002,
+            dn_type=3,
+            dn_val=0.002,
+            open_left=149.5,
+            open_right=174.5,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C02_circ_inlet_conc_groove",
+            "C02 Circular Pipe Inlet Control - Concrete Groove End (Chart 1 Scale 2)",
+            "C02_Grv",
+            stem="C02",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.2,
+                    kexit=1.0,
+                    chart=1,
+                    scale=2,
+                    z_up=1.8,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[35.0, 85.0, 145.0, 215.0, 310.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.002,
+            dn_type=3,
+            dn_val=0.002,
+            open_left=149.5,
+            open_right=174.5,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C02_circ_inlet_cmp_proj",
+            "C02 Circular Pipe Inlet Control - CMP Projecting (Chart 2 Scale 3)",
+            "C02_CMP",
+            stem="C02",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=6.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.024,
+                    ke=0.9,
+                    kexit=1.0,
+                    chart=2,
+                    scale=3,
+                    z_up=2.4,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[45.0, 110.0, 200.0, 310.0, 440.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.002,
+            dn_type=3,
+            dn_val=0.002,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_c03(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C03: Box culvert (inlet and outlet control, two entrance types)."""
+    return [
+        _build_c_culvert_case(
+            "lad_C03_box_outlet",
+            "C03 Box Culvert - Outlet Control (8x5 ft Concrete Box, Chart 8 Scale 1)",
+            "C03_Out",
+            stem="C03",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=2,
+                    rise=5.0,
+                    span=8.0,
+                    length=70.0,
+                    roughness_n=0.013,
+                    ke=0.4,
+                    kexit=1.0,
+                    chart=8,
+                    scale=1,
+                    z_up=0.07,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[80.0, 180.0, 300.0, 450.0, 620.0],
+            deck_dist=10.0,
+            deck_width=70.0,
+            bridge_span_len=90.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=16.5,
+            open_left=148.0,
+            open_right=176.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C03_box_inlet_wingwall",
+            "C03 Box Culvert - Inlet Control Flared Wingwalls (6x4 ft, Chart 8 Scale 2)",
+            "C03_Wng",
+            stem="C03",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=2,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=8,
+                    scale=2,
+                    z_up=1.8,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 100.0, 180.0, 280.0, 400.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.002,
+            dn_type=3,
+            dn_val=0.002,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C03_box_inlet_bevel",
+            "C03 Box Culvert - Inlet Control Beveled Top Form 2 (6x4 ft, Chart 9 Scale 1)",
+            "C03_Bev",
+            stem="C03",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=2,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.2,
+                    kexit=1.0,
+                    chart=9,
+                    scale=1,
+                    z_up=1.8,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 100.0, 180.0, 280.0, 400.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.002,
+            dn_type=3,
+            dn_val=0.002,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_c04(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C04: Several barrels and sizes — flow divided between them."""
+    return [
+        _build_c_culvert_case(
+            "lad_C04_twin_circular",
+            "C04 Twin Identical Circular Barrels (2x 5 ft Concrete)",
+            "C04_Twin",
+            stem="C04",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((157.0, 157.0), (167.0, 167.0)),
+                    name="Culv #1",
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[100.0, 200.0, 320.0, 440.0, 560.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=15.0,
+            open_left=144.5,
+            open_right=179.5,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C04_mixed_circ_and_box",
+            "C04 Mixed Culvert Groups - 5 ft Circular + Perched 6x4 ft Box",
+            "C04_Mix",
+            stem="C04",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((155.0, 155.0),),
+                    name="Culv #1",
+                    dist_to_us=10.0,
+                ),
+                CulvertGroupSpec(
+                    hec_shape=2,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.015,
+                    ke=0.4,
+                    kexit=1.0,
+                    chart=8,
+                    scale=1,
+                    z_up=0.56,
+                    z_down=0.50,
+                    barrel_stations=((168.0, 168.0),),
+                    name="Culv #2",
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[60.0, 140.0, 250.0, 380.0, 520.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=14.5,
+            open_left=142.5,
+            open_right=181.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C04_triple_mixed_sizes",
+            "C04 Multi-Barrel Mixed Sizes - 2x 4 ft + 1x 6 ft Circular",
+            "C04_3Mix",
+            stem="C04",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=4.0,
+                    span=4.0,
+                    length=70.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.07,
+                    z_down=0.0,
+                    barrel_stations=((154.0, 154.0), (160.0, 160.0)),
+                    name="Culv #1",
+                    dist_to_us=10.0,
+                ),
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=6.0,
+                    span=6.0,
+                    length=70.0,
+                    roughness_n=0.024,
+                    ke=0.9,
+                    kexit=1.0,
+                    chart=2,
+                    scale=3,
+                    z_up=0.07,
+                    z_down=0.0,
+                    barrel_stations=((169.0, 169.0),),
+                    name="Culv #2",
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[100.0, 220.0, 360.0, 500.0, 640.0],
+            deck_dist=10.0,
+            deck_width=70.0,
+            bridge_span_len=90.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=15.0,
+            open_left=142.0,
+            open_right=182.0,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_c05(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C05: Road overtopping — culvert and weir flow together (level, sagging, submerged)."""
+    return [
+        _build_c_culvert_case(
+            "lad_C05_level_road_free",
+            "C05 Road Overtopping - Level Road Free Weir (5 ft Circular)",
+            "C05_LvlF",
+            stem="C05",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[150.0, 350.0, 700.0, 1200.0, 1800.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            crest_offset=8.0,
+            weir_coeff=2.6,
+            s0=0.0008,
+            dn_type=3,
+            dn_val=0.0008,
+            open_left=149.5,
+            open_right=174.5,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C05_sag_road_free",
+            "C05 Road Overtopping - Sagging Road Profile Free Weir (6x4 ft Box)",
+            "C05_SagF",
+            stem="C05",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=2,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=8,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[120.0, 320.0, 680.0, 1150.0, 1750.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            custom_deck_high=(
+                (0.0, 60.0, 120.0, 150.0, 174.0, 210.0, 300.0, 384.0),
+                (11.0, 9.5, 8.2, 7.0, 7.0, 8.4, 9.8, 11.5),
+            ),
+            weir_coeff=2.6,
+            s0=0.0008,
+            dn_type=3,
+            dn_val=0.0008,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C05_level_road_submerged",
+            "C05 Road Overtopping - Level Road Submerged Weir (5 ft Circular)",
+            "C05_SubW",
+            stem="C05",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=1,
+                    rise=5.0,
+                    span=5.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=1,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[150.0, 400.0, 800.0, 1300.0, 1900.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            crest_offset=7.5,
+            weir_coeff=2.6,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=19.2,
+            open_left=149.5,
+            open_right=174.5,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_c06(work_root: Path = WORK_ROOT) -> list[Path]:
+    """Step C06: Other shapes — ellipse, pipe arch, and arch."""
+    return [
+        _build_c_culvert_case(
+            "lad_C06_ellipse_concrete",
+            "C06 Horizontal Ellipse Concrete (4x6 ft, Chart 29 Scale 1)",
+            "C06_Ell",
+            stem="C06",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=4,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.013,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=29,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[50.0, 110.0, 180.0, 250.0, 330.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=15.0,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C06_pipe_arch_cmp",
+            "C06 Corrugated Metal Pipe Arch (4x5.68 ft, Chart 34 Scale 1)",
+            "C06_PAr",
+            stem="C06",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=3,
+                    rise=4.0,
+                    span=5.68,
+                    length=60.0,
+                    roughness_n=0.024,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=34,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 90.0, 150.0, 210.0, 280.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=15.0,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+        _build_c_culvert_case(
+            "lad_C06_arch_cmp",
+            "C06 Corrugated Metal Arch (4x6 ft, Chart 41 Scale 1)",
+            "C06_Arc",
+            stem="C06",
+            groups=(
+                CulvertGroupSpec(
+                    hec_shape=5,
+                    rise=4.0,
+                    span=6.0,
+                    length=60.0,
+                    roughness_n=0.024,
+                    ke=0.5,
+                    kexit=1.0,
+                    chart=41,
+                    scale=1,
+                    z_up=0.06,
+                    z_down=0.0,
+                    barrel_stations=((162.0, 162.0),),
+                    dist_to_us=10.0,
+                ),
+            ),
+            flows=[40.0, 90.0, 150.0, 210.0, 280.0],
+            deck_dist=10.0,
+            deck_width=60.0,
+            bridge_span_len=80.0,
+            s0=0.0004,
+            dn_type=1,
+            dn_val=15.0,
+            open_left=149.0,
+            open_right=175.0,
+            work_root=work_root,
+        ),
+    ]
+
+
+def _build_d_inline_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    inline_weir: InlineWeirSpec,
+    flows: Sequence[float],
+    dn_type: int,
+    dn_val: float | Sequence[float],
+    s0: float = 0.0005,
+    z_down: float = 10.0,
+    gate_openings: Sequence[tuple[str, str, Sequence[tuple[float, int]]]] | None = None,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage D inline structure model on a clean trapezoidal channel."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "WeirChan"
+    reach = "Main"
+    stations = [2600.0, 2200.0, 1800.0, 1600.0, 1520.0, 1400.0, 1100.0, 800.0, 400.0, 0.0]
+    sections: list[CrossSection] = []
+    for idx, rm_val in enumerate(stations):
+        dx = stations[idx] - stations[idx + 1] if idx + 1 < len(stations) else 0.0
+        z = round(z_down + s0 * rm_val, 4)
+        pts = trapezoid_section(z, bottom_width=40.0, side_slope=2.0, depth=40.0)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(rm_val))}",
+                lengths=(dx, dx, dx),
+                sta_elev=pts,
+                mann=[(0.0, 0.030), (80.0, 0.030), (120.0, 0.030)],
+                banks=(80.0, 120.0),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    profile_names = [f"PF {i}" for i in range(1, len(flows) + 1)]
+    dn_vals = [dn_val] * len(flows) if isinstance(dn_val, (int, float)) else list(dn_val)
+    bcs = [BoundarySpec(dn_type=dn_type, dn_val=v) for v in dn_vals]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(
+        project_dir / f"{stem}.g01",
+        title,
+        river,
+        reach,
+        sections,
+        inline_weirs={3: inline_weir},
+    )
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        flow_changes=[(f"{int(round(stations[0]))}", flows)],
+        boundaries=bcs,
+        gate_openings=gate_openings,
+    )
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    return project_dir
+
+
+def build_d01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D01: Inline weir — broad-crested and ogee, free and submerged."""
+    flows = [150.0, 400.0, 800.0, 1400.0, 2200.0]
+    # At RM 1600, bed z = 10.0 + 0.0005 * 1600 = 10.80 ft; crest at 19.80 ft (P = 9.0 ft)
+    return [
+        _build_d_inline_case(
+            "lad_D01_broad_free",
+            "D01 Broad-Crested Inline Weir, Free Flow",
+            "D01_BrFr",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=2.6,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=False,
+                description="Broad-crested level weir (free)",
+            ),
+            flows=flows,
+            dn_type=3,
+            dn_val=0.0005,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_broad_submerged",
+            "D01 Broad-Crested Notched Inline Weir, Submerged",
+            "D01_BrSb",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=2.6,
+                crest_x=(0.0, 50.0, 54.0, 146.0, 150.0, 200.0),
+                crest_y=(23.80, 23.80, 19.80, 19.80, 23.80, 23.80),
+                is_ogee=False,
+                description="Broad-crested notched weir (submerged)",
+            ),
+            flows=flows,
+            dn_type=1,
+            dn_val=21.50,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_ogee_free",
+            "D01 Ogee Spillway Inline Weir, Free Flow",
+            "D01_OgFr",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=3.90,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=True,
+                spill_height=9.0,
+                design_head=3.5,
+                description="Ogee spillway level weir (free)",
+            ),
+            flows=flows,
+            dn_type=3,
+            dn_val=0.0005,
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D01_ogee_submerged",
+            "D01 Ogee Spillway Inline Weir, Submerged",
+            "D01_OgSb",
+            stem="D01",
+            inline_weir=InlineWeirSpec(
+                rm="1560",
+                distance=20.0,
+                width=40.0,
+                weir_coeff=3.90,
+                crest_x=(0.0, 200.0),
+                crest_y=(19.80, 19.80),
+                is_ogee=True,
+                spill_height=9.0,
+                design_head=3.5,
+                description="Ogee spillway level weir (submerged)",
+            ),
+            flows=flows,
+            dn_type=1,
+            dn_val=21.50,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_d02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D02: Inline gates — sluice and radial, free/partly/fully submerged, single & multiple openings."""
+    g_sluice = InlineGateSpec(
+        name="Sluice1", width=20.0, height=12.0, invert=15.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(100.0,), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    g_radial = InlineGateSpec(
+        name="Radial1", width=20.0, height=12.0, invert=15.0,
+        gate_coeff=0.80, exp_trunnion=0.16, exp_opening=0.72, exp_head=0.62,
+        gate_type=1, weir_coeff=3.76, is_ogee=True, spill_height=10.0, design_head=10.0,
+        stations=(100.0,), trunnion_height=10.0, orifice_coeff=0.80,
+    )
+    g_multi_sl = InlineGateSpec(
+        name="SluiceGrp", width=12.0, height=10.0, invert=15.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(82.0, 96.0), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    g_multi_rd = InlineGateSpec(
+        name="RadialGrp", width=10.0, height=10.0, invert=15.0,
+        gate_coeff=0.80, exp_trunnion=0.16, exp_opening=0.72, exp_head=0.62,
+        gate_type=1, weir_coeff=3.76, is_ogee=True, spill_height=10.0, design_head=10.0,
+        stations=(110.0, 122.0, 134.0), trunnion_height=10.0, orifice_coeff=0.80,
+    )
+    g_combo = InlineGateSpec(
+        name="BayGates", width=12.0, height=8.0, invert=14.0,
+        gate_coeff=0.60, exp_trunnion=0.0, exp_opening=1.0, exp_head=0.5,
+        gate_type=0, weir_coeff=2.60, is_ogee=False, spill_height=0.0, design_head=0.0,
+        stations=(90.0, 110.0), trunnion_height=0.0, orifice_coeff=0.80,
+    )
+    return [
+        _build_d_inline_case(
+            "lad_D02_sluice_single",
+            "D02 Single Sluice Gate, Free / Partial / Full Submergence",
+            "D02_Sl1",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_sluice,),
+                description="Single sluice gate",
+            ),
+            flows=[350.0, 650.0, 950.0, 950.0, 950.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 21.8, 25.0],
+            gate_openings=[("1560", "Sluice1", [(6.0, 1), (3.8, 1), (3.0, 1), (3.0, 1), (4.5, 1)])],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_radial_single",
+            "D02 Single Radial Gate (Ogee Sill), Free / Partial / Full Submergence",
+            "D02_Rd1",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_radial,),
+                description="Single radial gate on ogee sill",
+            ),
+            flows=[400.0, 800.0, 1200.0, 1200.0, 1200.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 20.5, 24.0],
+            gate_openings=[("1560", "Radial1", [(8.0, 1), (4.8, 1), (4.0, 1), (4.0, 1), (6.0, 1)])],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_multi_openings",
+            "D02 Multi-Group Sluice + Radial Gates, Varying Openings",
+            "D02_Mlt",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(38.0, 38.0), gates=(g_multi_sl, g_multi_rd),
+                description="Multi-group sluice + radial gates",
+            ),
+            flows=[600.0, 1100.0, 1700.0, 2200.0, 2200.0],
+            dn_type=1,
+            dn_val=[14.0, 14.0, 14.0, 20.5, 23.0],
+            gate_openings=[
+                ("1560", "SluiceGrp", [(3.0, 1), (3.0, 2), (4.0, 2), (4.0, 2), (5.0, 2)]),
+                ("1560", "RadialGrp", [(3.0, 2), (3.0, 2), (4.0, 3), (4.0, 3), (5.0, 3)]),
+            ],
+            work_root=work_root,
+        ),
+        _build_d_inline_case(
+            "lad_D02_gates_and_weir",
+            "D02 Sluice Gates + Overtopping Broad-Crested Weir",
+            "D02_GW",
+            stem="D02",
+            inline_weir=InlineWeirSpec(
+                rm="1560", distance=20.0, width=40.0, weir_coeff=2.6,
+                crest_x=(0.0, 200.0), crest_y=(21.5, 21.5), gates=(g_combo,),
+                description="Sluice gates with broad-crested weir overtopping",
+            ),
+            flows=[400.0, 800.0, 1400.0, 2200.0, 3000.0],
+            dn_type=3,
+            dn_val=0.0005,
+            gate_openings=[("1560", "BayGates", [(2.5, 2)] * 5)],
+            work_root=work_root,
+        ),
+    ]
+
+
+def _build_d_lateral_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    lateral_weir: LateralWeirSpec,
+    flows: Sequence[float],
+    dn_type: int = 3,
+    dn_val: float = 0.0006,
+    s0: float = 0.0006,
+    z_down: float = 10.0,
+    bottom_width: float = 25.0,
+    side_slope: float = 1.5,
+    mann_n: float = 0.028,
+    length_ratios: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage D lateral weir model with split-flow optimization."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    river = "LatChan"
+    reach = "Main"
+    stations = [2400.0, 2000.0, 1600.0, 1400.0, 1200.0, 1000.0, 600.0, 200.0, 0.0]
+    depth = 35.0
+    lb = side_slope * depth
+    rb = lb + bottom_width
+    sections: list[CrossSection] = []
+    for idx, rm_val in enumerate(stations):
+        dx = stations[idx] - stations[idx + 1] if idx + 1 < len(stations) else 0.0
+        z = round(z_down + s0 * rm_val, 4)
+        pts = trapezoid_section(z, bottom_width=bottom_width, side_slope=side_slope, depth=depth)
+        sections.append(
+            CrossSection(
+                rm=f"{int(round(rm_val))}",
+                lengths=(round(dx * length_ratios[0], 3), round(dx * length_ratios[1], 3), round(dx * length_ratios[2], 3)),
+                sta_elev=pts,
+                mann=[(0.0, mann_n), (lb, mann_n), (rb, mann_n)],
+                banks=(lb, rb),
+                exp_contr=(0.3, 0.1),
+            )
+        )
+    profile_names = [f"PF {i}" for i in range(1, len(flows) + 1)]
+    bcs = [BoundarySpec(dn_type=dn_type, dn_val=dn_val) for _ in flows]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_geometry(
+        project_dir / f"{stem}.g01",
+        title,
+        river,
+        reach,
+        sections,
+        lateral_weirs={2: lateral_weir},
+    )
+    write_flow(
+        project_dir / f"{stem}.f01",
+        title,
+        river,
+        reach,
+        profile_names,
+        flow_changes=[(f"{int(round(stations[0]))}", flows)],
+        boundaries=bcs,
+    )
+    write_plan(
+        project_dir / f"{stem}.p01",
+        title,
+        short_id,
+        split_flow_tol=0.002,
+        split_flow_ratio=0.0005,
+        optimized_weirs=[(river, reach, lateral_weir.rm)],
+    )
+    return project_dir
+
+
+def build_d03(work_root: Path = WORK_ROOT) -> list[Path]:
+    """D03: Lateral weir — water level and energy as the head; flow leaving the river."""
+    return [
+        _build_d_lateral_case(
+            "lad_D03_ws_head",
+            "D03 Lateral Weir, Water Surface Head (Right Bank)",
+            "D03_WS",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=20.0, weir_coeff=2.0,
+                crest_x=(0.0, 150.0), crest_y=(19.2, 19.2),
+                pos=3, use_energy=False, description="Level lateral weir (WS head)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_eg_head",
+            "D03 Lateral Weir, Energy Grade Head (Right Bank)",
+            "D03_EG",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=20.0, weir_coeff=2.0,
+                crest_x=(0.0, 150.0), crest_y=(19.2, 19.2),
+                pos=3, use_energy=True, description="Level lateral weir (EG head)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_multi_xs_sloping",
+            "D03 Multi-Section Sloping/Notched Lateral Weir (WS Head)",
+            "D03_Slp",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=30.0, weir_coeff=2.0,
+                crest_x=(0.0, 120.0, 260.0, 420.0, 500.0),
+                crest_y=(20.8, 19.6, 19.0, 19.4, 20.8),
+                pos=3, use_energy=False, description="Multi-XS sloping lateral weir",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            work_root=work_root,
+        ),
+        _build_d_lateral_case(
+            "lad_D03_left_unequal_lengths",
+            "D03 Left-Bank Lateral Weir with Unequal L/Ch/R Lengths (EG Head)",
+            "D03_Lft",
+            stem="D03",
+            lateral_weir=LateralWeirSpec(
+                rm="1500", distance=40.0, weir_coeff=2.2,
+                crest_x=(0.0, 220.0, 400.0),
+                crest_y=(20.6, 20.0, 19.8),
+                pos=0, use_energy=True, description="Left-bank lateral weir (unequal L/Ch/R)",
+            ),
+            flows=[900.0, 1500.0, 2100.0, 2700.0, 3400.0],
+            length_ratios=(1.3, 1.0, 0.8),
+            work_root=work_root,
+        ),
+    ]
+
+
+def _format_sections_lines(sections: Sequence[CrossSection]) -> list[str]:
+    """Format cross-section lines for a reach."""
+    lines: list[str] = []
+    for xs in sections:
+        l_len, ch_len, r_len = xs.lengths
+        lines.append(
+            f"Type RM Length L Ch R = 1 ,{xs.rm:<8s},{l_len:g},{ch_len:g},{r_len:g}"
+        )
+        if xs.description:
+            lines.extend(["BEGIN DESCRIPTION:", xs.description, "END DESCRIPTION:"])
+        flat_se = [v for pair in xs.sta_elev for v in pair]
+        lines.append(f"#Sta/Elev= {len(xs.sta_elev)} ")
+        lines.extend(format_fixed8_lines(flat_se, per_line=10))
+        flat_mann = [v for sta, n in xs.mann for v in (sta, n, 0.0)]
+        horiz_flag = -1 if xs.horiz_n else 0
+        lines.append(f"#Mann= {len(xs.mann)} ,{horiz_flag:2d} , 0 ")
+        lines.extend(format_fixed8_lines(flat_mann, per_line=9))
+        lines.append(f"Bank Sta={xs.banks[0]:g},{xs.banks[1]:g}")
+        lines.append("XS Rating Curve= 0 ,0")
+        lines.append(f"Exp/Cntr={xs.exp_contr[0]:g},{xs.exp_contr[1]:g}")
+        lines.append("")
+    return lines
+
+
+def _build_e_junction_case(
+    folder_name: str,
+    title: str,
+    short_id: str,
+    *,
+    stem: str,
+    momentum: bool,
+    main_flows: Sequence[float],
+    trib_flows: Sequence[float],
+    main_width: float = 30.0,
+    trib_width: float = 30.0,
+    lower_width: float = 50.0,
+    main_junc_len: float = 100.0,
+    trib_junc_len: float = 100.0,
+    trib_angle: float = 0.0,
+    s0: float = 0.0006,
+    dn_type: int = 3,
+    dn_val: float = 0.0006,
+    work_root: Path = WORK_ROOT,
+) -> Path:
+    """Build a Stage E 2-in-1-out junction model (Energy or Momentum method)."""
+    project_dir = work_root / folder_name
+    project_dir.mkdir(parents=True, exist_ok=True)
+    main_riv, up_rch, dn_rch = "MainRiv", "Upper", "Lower"
+    trib_riv, trib_rch = "TribRiv", "Trib"
+    jname = "Conf1"
+    depth = 35.0
+    ss = 2.0
+
+    def make_reach(rms: Sequence[float], bw: float, z_base: float, last_dx: float = 0.0) -> list[CrossSection]:
+        lb = ss * depth
+        rb = lb + bw
+        out: list[CrossSection] = []
+        for idx, rm_val in enumerate(rms):
+            dx = rms[idx] - rms[idx + 1] if idx + 1 < len(rms) else last_dx
+            z = round(z_base + s0 * rm_val, 4)
+            pts = trapezoid_section(z, bottom_width=bw, side_slope=ss, depth=depth)
+            out.append(
+                CrossSection(
+                    rm=f"{int(round(rm_val))}",
+                    lengths=(dx, dx, dx),
+                    sta_elev=pts,
+                    mann=[(0.0, 0.030), (lb, 0.030), (rb, 0.030)],
+                    banks=(lb, rb),
+                    exp_contr=(0.3, 0.1),
+                )
+            )
+        return out
+
+    dn_rms = [1200.0, 900.0, 600.0, 300.0, 0.0]
+    up_rms = [2500.0, 2200.0, 1900.0, 1600.0, 1300.0]
+    tr_rms = [1200.0, 900.0, 600.0, 300.0, 0.0]
+    z_dn = 10.0
+    z_junc = z_dn + s0 * dn_rms[0]
+    dn_xs = make_reach(dn_rms, lower_width, z_dn)
+    up_xs = make_reach(up_rms, main_width, z_junc + s0 * main_junc_len - s0 * up_rms[-1])
+    tr_xs = make_reach(tr_rms, trib_width, z_junc + s0 * trib_junc_len)
+
+    flags = "-1 ,-1 ,-1 " if momentum else " 0 , 0 , 0 "
+    ang_tok = f"{trib_angle:g}" if momentum else ""
+    safe_desc = title.replace(",", "")
+    g_lines = [
+        f"Geom Title={title}",
+        "Program Version=5.00",
+        "Viewing Rectangle= 0 , 1 , 1 , 0 ",
+        "",
+        f"Junct Name={jname:<16s}",
+        f"Junct Desc={safe_desc},{flags}",
+        "Junct X Y & Text X Y=0.5,0.5,0.4,0.5",
+        f"Up River,Reach={main_riv:<16s},{up_rch:<16s}",
+        f"Up River,Reach={trib_riv:<16s},{trib_rch:<16s}",
+        f"Dn River,Reach={main_riv:<16s},{dn_rch:<16s}",
+        f"Junc L&A={main_junc_len:g},",
+        f"Junc L&A={trib_junc_len:g},{ang_tok}",
+        "",
+        f"River Reach={main_riv:<16s},{up_rch:<16s}",
+        f"Junct Up Dn=                ,{jname:<16s}",
+        "Reach XY= 2 ",
+        "             0.3             0.9             0.5             0.5",
+        "Rch Text X Y=0.35,0.7",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(up_xs),
+        f"River Reach={trib_riv:<16s},{trib_rch:<16s}",
+        f"Junct Up Dn=                ,{jname:<16s}",
+        "Reach XY= 2 ",
+        "             0.7             0.9             0.5             0.5",
+        "Rch Text X Y=0.65,0.7",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(tr_xs),
+        f"River Reach={main_riv:<16s},{dn_rch:<16s}",
+        f"Junct Up Dn={jname:<16s},                ",
+        "Reach XY= 2 ",
+        "             0.5             0.5             0.5             0.1",
+        "Rch Text X Y=0.55,0.3",
+        "Reverse River Text= 0 ",
+        "",
+        *_format_sections_lines(dn_xs),
+        "Chan Stop Cuts=-1 ",
+        "Use User Specified Reach Order=0",
+        "GIS Ratio Cuts To Invert=-1",
+        "GIS Limit At Bridges=0",
+    ]
+    write_prj(project_dir / f"{stem}.prj", title)
+    write_crlf(project_dir / f"{stem}.g01", g_lines)
+
+    n_prof = len(main_flows)
+    lower_flows = [round(a + b, 3) for a, b in zip(main_flows, trib_flows)]
+    f_lines = [
+        f"Flow Title={title}",
+        f"Number of Profiles= {n_prof} ",
+        "Profile Names=" + ",".join(f"PF {i+1}" for i in range(n_prof)),
+        f"River Rch & RM={main_riv:<16s},{up_rch:<16s},{up_xs[0].rm:<8s}",
+        *format_fixed8_lines(main_flows, per_line=10),
+        f"River Rch & RM={trib_riv:<16s},{trib_rch:<16s},{tr_xs[0].rm:<8s}",
+        *format_fixed8_lines(trib_flows, per_line=10),
+        f"River Rch & RM={main_riv:<16s},{dn_rch:<16s},{dn_xs[0].rm:<8s}",
+        *format_fixed8_lines(lower_flows, per_line=10),
+        f"Boundary for River Rch & Prof#={main_riv:<16s},{up_rch:<16s}, 1 ",
+        "Up Type= 0 ",
+        "Dn Type= 0 ",
+        f"Boundary for River Rch & Prof#={trib_riv:<16s},{trib_rch:<16s}, 1 ",
+        "Up Type= 0 ",
+        "Dn Type= 0 ",
+    ]
+    for p_idx in range(n_prof):
+        f_lines.extend([
+            f"Boundary for River Rch & Prof#={main_riv:<16s},{dn_rch:<16s}, {p_idx+1} ",
+            "Up Type= 0 ",
+            f"Dn Type= {dn_type} ",
+            f"Dn Known WS={dn_val:g}" if dn_type == 1 else f"Dn Slope={dn_val:g}",
+        ])
+    f_lines.extend([
+        "DSS Import StartDate=",
+        "DSS Import StartTime=",
+        "DSS Import EndDate=",
+        "DSS Import EndTime=",
+        "DSS Import GetInterval= 0 ",
+        "DSS Import Interval=",
+        "DSS Import GetPeak= 0 ",
+        "DSS Import FillOption= 0 ",
+    ])
+    write_crlf(project_dir / f"{stem}.f01", f_lines)
+    write_plan(project_dir / f"{stem}.p01", title, short_id)
+    return project_dir
+
+
+def build_e01(work_root: Path = WORK_ROOT) -> list[Path]:
+    """E01: Two streams join, energy method — equal and unequal flows."""
+    return [
+        _build_e_junction_case(
+            "lad_E01_energy_equal",
+            "E01 Energy Junction, Equal Flows",
+            "E01_Eq",
+            stem="E01",
+            momentum=False,
+            main_flows=[200.0, 500.0, 1000.0, 1800.0, 2800.0],
+            trib_flows=[200.0, 500.0, 1000.0, 1800.0, 2800.0],
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E01_energy_unequal",
+            "E01 Energy Junction, Unequal Flow Splits",
+            "E01_Un",
+            stem="E01",
+            momentum=False,
+            main_flows=[800.0, 1300.0, 700.0, 400.0, 3000.0],
+            trib_flows=[200.0, 700.0, 1300.0, 1600.0, 1000.0],
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E01_energy_asymmetric_bw",
+            "E01 Energy Junction, Asymmetric Widths and Backwater",
+            "E01_As",
+            stem="E01",
+            momentum=False,
+            main_flows=[300.0, 900.0, 1500.0, 2200.0, 3200.0],
+            trib_flows=[150.0, 450.0, 900.0, 1100.0, 1400.0],
+            main_width=40.0,
+            trib_width=18.0,
+            lower_width=55.0,
+            main_junc_len=120.0,
+            trib_junc_len=90.0,
+            dn_type=1,
+            dn_val=19.5,
+            work_root=work_root,
+        ),
+    ]
+
+
+def build_e02(work_root: Path = WORK_ROOT) -> list[Path]:
+    """E02: Two streams join, momentum method — angles 0, 30, and 60 degrees."""
+    main_q = [400.0, 1000.0, 1800.0, 800.0, 2600.0]
+    trib_q = [400.0, 1000.0, 600.0, 1600.0, 1400.0]
+    return [
+        _build_e_junction_case(
+            "lad_E02_mom_angle_0",
+            "E02 Momentum Junction, 0-Degree Angle",
+            "E02_A0",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=0.0,
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E02_mom_angle_30",
+            "E02 Momentum Junction, 30-Degree Angle",
+            "E02_A30",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=30.0,
+            work_root=work_root,
+        ),
+        _build_e_junction_case(
+            "lad_E02_mom_angle_60",
+            "E02 Momentum Junction, 60-Degree Angle",
+            "E02_A60",
+            stem="E02",
+            momentum=True,
+            main_flows=main_q,
+            trib_flows=trib_q,
+            trib_angle=60.0,
+            work_root=work_root,
+        ),
+    ]
+
+
 STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "A00": build_a00,
     "A01": build_a01,
@@ -5953,6 +7664,17 @@ STEPS: dict[str, Callable[[Path], list[Path]]] = {
     "B11": build_b11,
     "B12": build_b12,
     "B13": build_b13,
+    "C01": build_c01,
+    "C02": build_c02,
+    "C03": build_c03,
+    "C04": build_c04,
+    "C05": build_c05,
+    "C06": build_c06,
+    "D01": build_d01,
+    "D02": build_d02,
+    "D03": build_d03,
+    "E01": build_e01,
+    "E02": build_e02,
 }
 
 

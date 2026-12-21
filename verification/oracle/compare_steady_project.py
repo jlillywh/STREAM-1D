@@ -136,17 +136,27 @@ def read_bridge(g, i):
     return b
 
 
+_HEC_CULVERT_SHAPES = {
+    "1": 0,  # Circular
+    "2": 1,  # Box
+    "3": 4,  # Pipe Arch
+    "4": 5,  # Ellipse
+    "5": 2,  # Arch
+    "9": 3,  # ConSpan Arch
+}
+
+
 def read_culverts(g, i):
-    """Culvert crossing: the road and its circular and box culverts; others are left out."""
+    """Culvert crossing: the road and its supported culvert shapes."""
     road, culverts = read_bridge(g, i), []
     while i + 1 < len(g.lines) and not g.lines[i + 1].startswith(("Type RM", "River Reach", "Junct")):
         i += 1
         key, _, rest = g.lines[i].partition("=")
         f = [v.strip() for v in rest.split(",")]
-        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in ("1", "2"):
+        if key in ("Culvert", "Multiple Barrel Culv") and f[0] in _HEC_CULVERT_SHAPES:
             several = key != "Culvert"
             culverts.append({
-                "shape_types": int(f[0]) - 1, "rises": float(f[1]), "spans": number(f[2], float(f[1])),
+                "shape_types": _HEC_CULVERT_SHAPES[f[0]], "rises": float(f[1]), "spans": number(f[2], float(f[1])),
                 "lengths": float(f[3]), "roughness_ns": float(f[4]), "entrance_loss_coeffs": float(f[5]),
                 "exit_loss_coeffs": float(f[6]), "chart_numbers": int(f[7]), "scale_numbers": int(f[8]),
                 "z_ups": float(f[9]), "z_downs": float(f[10 if several else 11]),
@@ -162,7 +172,13 @@ def culvert_fields(crossings, at):
     flat = [(k, c["road"], v) for k, c in crossings for v in c["culverts"]]
     if not flat:
         return {}
-    out = {"culvert_" + key: [v[key] for _, _, v in flat] for key in flat[0][2]}
+    all_keys = list(dict.fromkeys(k for _, _, v in flat for k in v))
+    out = {}
+    for key in all_keys:
+        if key == "roughness_n_bottoms":
+            out["culvert_" + key] = [v.get(key, v["roughness_ns"]) for _, _, v in flat]
+        else:
+            out["culvert_" + key] = [v[key] for _, _, v in flat]
     roads = [r for _, r, _ in flat]
     out.update({
         "culvert_stations": [0.5 * (at[k] + at[k + 1]) for k, _, _ in flat],
@@ -347,6 +363,45 @@ def inline_fields(structures, station, openings, profile):
     }
 
 
+def read_junctions(path):
+    """Parse `Junct Name=` blocks from a HEC-RAS `.g01` file."""
+    g = Lines(path)
+    juncts = []
+    for i, line in enumerate(g.lines):
+        if not line.startswith("Junct Name="):
+            continue
+        j = {
+            "name": line.split("=", 1)[1].strip(),
+            "momentum": False,
+            "add_friction": False,
+            "add_weight": False,
+            "up": [],
+            "dn": [],
+            "la": [],
+        }
+        k = i + 1
+        while k < len(g.lines) and not g.lines[k].startswith(("River Reach=", "Junct Name=")):
+            ln = g.lines[k]
+            if ln.startswith("Junct Desc="):
+                toks = [v.strip() for v in ln.split("=", 1)[1].split(",")]
+                if len(toks) >= 4:
+                    j["momentum"] = toks[-3] == "-1"
+                    j["add_friction"] = toks[-2] == "-1"
+                    j["add_weight"] = toks[-1] == "-1"
+            elif ln.startswith("Up River,Reach="):
+                f = [v.strip() for v in ln.split("=", 1)[1].split(",")]
+                j["up"].append((f[0], f[1]))
+            elif ln.startswith("Dn River,Reach="):
+                f = [v.strip() for v in ln.split("=", 1)[1].split(",")]
+                j["dn"].append((f[0], f[1]))
+            elif ln.startswith("Junc L&A="):
+                f = [v.strip() for v in ln.split("=", 1)[1].split(",")]
+                j["la"].append((number(f[0], 0.0), number(f[1], 0.0) if len(f) > 1 else 0.0))
+            k += 1
+        juncts.append(j)
+    return juncts
+
+
 def read_geometry(path):
     """Reaches as `{(river, reach): {"sections": [...], "bridges": [(index of section above, bridge)]}}`."""
     g = Lines(path)
@@ -451,7 +506,7 @@ def bridge_fields(bridges, station):
     return out
 
 
-def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
+def payload(reach, flows, level, units="USCustomary", openings=None, profile=0, optimize_lateral=None):
     """Engine inputs for one reach."""
     sections = reach["sections"]
     station, at = 0.0, []
@@ -510,7 +565,22 @@ def payload(reach, flows, level, units="USCustomary", openings=None, profile=0):
         p.update(culvert_fields(reach["culverts"], at))
     if reach["inline"] and openings is not None:
         p.update(inline_fields(reach["inline"], lambda k, w: 0.5 * (at[k] + at[k + 1]), openings, profile))
+    if reach.get("lateral") and optimize_lateral:
+        opt = [s for s in reach["lateral"] if s["rm"] in optimize_lateral]
+        if opt:
+            p.update(lateral_fields(opt, at, openings or {}, profile, tailwater={}))
     return p
+
+
+def optimized_weirs(path):
+    """Set of `(river, reach, rm)` with split-flow lateral weir optimization enabled in `.p01`."""
+    out = set()
+    for line in Lines(path).lines:
+        if line.startswith("Optimized Weir="):
+            parts = [v.strip() for v in line.split("=", 1)[1].split(",")]
+            if len(parts) >= 3:
+                out.add((parts[0], parts[1], parts[2]))
+    return out
 
 
 def friction_method(path):
@@ -596,6 +666,7 @@ def main():
     import stream1d
 
     reaches = read_geometry(args.geometry)
+    junctions = read_junctions(args.geometry) if args.flow else []
     names, ras = hecras_results(args.results)
     openings = read_gate_openings(args.flow) if args.flow else None
     boundaries = read_boundaries(args.flow) if args.flow else {}
@@ -603,16 +674,121 @@ def main():
     friction = friction_method(plan) if os.path.exists(plan) else 0
     regime = flow_regime(plan) if os.path.exists(plan) else 0
     tolerances = plan_tolerances(plan) if os.path.exists(plan) else {}
+    opt_weirs = optimized_weirs(plan) if os.path.exists(plan) else set()
     cases = []
+
+    # Coupled 2-in-1-out junction solve (when --flow is supplied and .g01 defines a single junction)
+    if len(junctions) == 1 and len(junctions[0]["up"]) == 2 and len(junctions[0]["dn"]) == 1:
+        j = junctions[0]
+        dn_key = j["dn"][0]
+        up_keys = j["up"]
+        # Pick the upstream branch sharing the downstream river name as main upper (or first branch)
+        main_idx = 1 if up_keys[1][0] == dn_key[0] and up_keys[0][0] != dn_key[0] else 0
+        trib_idx = 1 - main_idx
+        up_key, trib_key = up_keys[main_idx], up_keys[trib_idx]
+        main_len, main_ang = j["la"][main_idx] if main_idx < len(j["la"]) else (0.0, 0.0)
+        trib_len, trib_ang = j["la"][trib_idx] if trib_idx < len(j["la"]) else (0.0, 0.0)
+        j_method = 2 if j["momentum"] else 1
+
+        def reach_rows(key):
+            rv, rc = key
+            return [next(k for k, n in enumerate(names)
+                         if n[0] == rv and n[1] == rc and number(n[2].split()[0]) == number(xs["rm"]))
+                    for xs in reaches[key]["sections"]]
+
+        up_rows, trib_rows, dn_rows = reach_rows(up_key), reach_rows(trib_key), reach_rows(dn_key)
+        for profile in range(ras["wsel"].shape[0]):
+            up_ws = ras["wsel"][profile][up_rows].astype(float)
+            trib_ws = ras["wsel"][profile][trib_rows].astype(float)
+            dn_ws = ras["wsel"][profile][dn_rows].astype(float)
+            up_qs = [round(float(q), 2) for q in ras["q"][profile][up_rows]]
+            trib_qs = [round(float(q), 2) for q in ras["q"][profile][trib_rows]]
+            dn_qs = [round(float(q), 2) for q in ras["q"][profile][dn_rows]]
+
+            p_dn = payload(reaches[dn_key], dn_qs, float(dn_ws[-1]), openings=openings, profile=profile)
+            p_up = payload(reaches[up_key], up_qs, float(up_ws[-1]), openings=openings, profile=profile)
+            p_tr = payload(reaches[trib_key], trib_qs, float(trib_ws[-1]), openings=openings, profile=profile)
+            j_sta = p_dn["cross_sections"][0]["station"]
+            shift = j_sta + max(main_len, 0.01)
+            for xs in p_up["cross_sections"]:
+                xs["station"] += shift
+            p_up["reach_lengths_left"][-1] = max(main_len, 0.01)
+            p_up["reach_lengths_right"][-1] = max(main_len, 0.01)
+
+            # Main reach carries its own flow (solve_river adds tributary outflow below junction)
+            main_own_flows = list(up_qs) + [up_qs[-1]] * len(dn_qs)
+            p = dict(p_dn)
+            p["cross_sections"] = p_up["cross_sections"] + p_dn["cross_sections"]
+            p["flow_rate"] = up_qs[0]
+            p["flow_rates"] = main_own_flows
+            for k in (
+                "reach_lengths_left", "reach_lengths_right",
+                "levee_left_stations", "levee_left_elevations",
+                "levee_right_stations", "levee_right_elevations",
+            ):
+                p[k] = p_up[k] + p_dn[k]
+            p["friction_slope_method"] = friction
+            p["regime"] = regime
+            p.update(tolerances)
+            p_tr["friction_slope_method"] = friction
+            p_tr["regime"] = regime
+            p_tr.update(tolerances)
+            bc = boundaries.get((dn_key[0], dn_key[1], profile + 1)) or boundaries.get((dn_key[0], dn_key[1], 0))
+            if bc:
+                apply_flow_boundary(p, bc, regime)
+            p["tributaries"] = [{
+                "reach": p_tr,
+                "junction_station": j_sta,
+                "junction_method": j_method,
+                "junction_length": max(trib_len, 0.01),
+                "angle": trib_ang,
+                "main_angle": main_ang,
+            }]
+
+            r = json.loads(stream1d._stream1d.solve_steady_json(json.dumps(p)))
+            n_up = len(up_rows)
+            our_up = np.array(r["wsel"][:n_up])
+            our_dn = np.array(r["wsel"][n_up:])
+            our_tr = np.array(r["tributaries"][0]["wsel"])
+            for (rk, r_rows, hec_l, our_l) in (
+                (up_key, up_rows, up_ws, our_up),
+                (trib_key, trib_rows, trib_ws, our_tr),
+                (dn_key, dn_rows, dn_ws, our_dn),
+            ):
+                d = our_l - hec_l
+                print(f"{rk[0]} / {rk[1]}, profile {profile + 1}: {len(d)} sections, "
+                      f"mean {np.abs(d).mean():.3f}, max {np.abs(d).max():.3f}; bridges None")
+                for k in np.argsort(-np.abs(d))[:args.list]:
+                    print(f"    {reaches[rk]['sections'][k]['rm']:>9}  HEC-RAS {hec_l[k]:9.3f}  difference {d[k]:+.3f}"
+                          f"  critical +0.000")
+            for w in r["warnings"]:
+                print("    !", w[:160])
+            cases.append({"name": f"{dn_key[0]} / {dn_key[1]} {profile + 1}", "payload": p, "hecras_wsel": list(up_ws) + list(dn_ws)})
+        if args.dump:
+            with open(args.dump, "w") as f:
+                json.dump(cases, f)
+        return 0
+
     for (river, name), reach in reaches.items():
         rows = []
         for xs in reach["sections"]:
             rows.append(next(k for k, n in enumerate(names)
                              if n[0] == river and n[1] == name and number(n[2].split()[0]) == number(xs["rm"])))
+        reach_opt_rms = {rm for (rv, rc, rm) in opt_weirs if rv == river and rc == name}
         for profile in range(ras["wsel"].shape[0]):
             get = lambda key: ras[key][profile][rows].astype(float)
             levels = get("wsel")
-            p = payload(reach, [round(float(q), 2) for q in get("q")], float(levels[-1]), openings=openings, profile=profile)
+            qs = [round(float(q), 2) for q in get("q")]
+            if reach_opt_rms and reach.get("lateral"):
+                qs = [qs[0]] * len(qs)
+            p = payload(
+                reach,
+                qs,
+                float(levels[-1]),
+                openings=openings,
+                profile=profile,
+                optimize_lateral=reach_opt_rms or None,
+            )
             p["friction_slope_method"] = friction
             p["regime"] = regime
             p.update(tolerances)
