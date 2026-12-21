@@ -5215,7 +5215,28 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                     let result = solve_four_sections(interval, b_idx, cur_super, None, false);
                     super_bridge_results[b_idx] = Some(result);
                     let w_sup = result.wsel;
-                    if w_sup < sup_critical_wsels[outlet] - 1e-6 && super_controls(outlet, w_sup) {
+                    // In HEC-RAS mixed flow (I_OPEN / B_D_SUP), the downstream bounding section
+                    // only adopts the supercritical bridge exit if its specific force exceeds the
+                    // subcritical pass's specific force at that section (even when the subcritical
+                    // pass defaulted to critical depth, as on compound channels where critical
+                    // depth carries more floodplain hydrostatic force than in-channel supercritical
+                    // flow). When subcritical/critical force is larger and sub_valid is false,
+                    // the section keeps its subcritical critical depth and downstream supercritical
+                    // flow restarts from critical depth there (matching Wailupe Hind Drive .59*).
+                    let bridge_exit_controls = if w_sup < sup_critical_wsels[outlet] - 1e-6 {
+                        let yc_k = (sup_critical_wsels[outlet] - densified_z_mins[outlet]).max(0.0);
+                        let dry_threshold = 0.02_f64.min(0.1 * yc_k);
+                        if !w_sup.is_finite() || (w_sup - densified_z_mins[outlet]) < dry_threshold {
+                            false
+                        } else {
+                            let sf_sub = specific_force(outlet, sub_wsel[outlet]);
+                            let sf_sup = specific_force(outlet, w_sup);
+                            sf_sup.is_finite() && (!sf_sub.is_finite() || sf_sup > sf_sub)
+                        }
+                    } else {
+                        false
+                    };
+                    if bridge_exit_controls {
                         wsel_metric[outlet] = w_sup;
                         chose_subcritical[outlet] = false;
                         in_super = true;
@@ -12014,5 +12035,88 @@ mod tests {
         let mut with_vents = standard.clone();
         with_vents.bridge_deck_vent_widths = Some(vec![vec![2.0]]);
         assert!(!bridge_uses_four_sections(&with_vents, 0));
+    }
+
+    /// Stage F03 (Wailupe Hind Drive .59*): in mixed flow, when a supercritical Class C bridge
+    /// exits into a compound downstream bounding section whose subcritical pass defaulted to
+    /// critical depth (`!sub_valid`), the section only adopts the supercritical bridge exit if its
+    /// specific force exceeds the critical-depth specific force. When the compound floodplain at
+    /// critical depth carries greater total force than the in-channel supercritical jet, HEC-RAS
+    /// keeps the critical depth at the downstream bounding section and restarts supercritical flow
+    /// from critical depth into the reach below.
+    #[test]
+    fn stage_f03_mixed_flow_bridge_exit_respects_compound_critical_force() {
+        // Steep approach (slope 0.04) -> bridge -> steep downstream reach (slope 0.04).
+        // Downstream bounding section (station 40) has a wide low floodplain bench just below
+        // critical depth so critical depth's hydrostatic force exceeds the in-channel supercritical
+        // bridge exit jet's specific force.
+        let steep_rect = |station: f64, z: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 4.0, 4.0],
+            y: vec![z + 6.0, z, z, z + 6.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.025],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![false; 4]),
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let wide_bench = |station: f64, z: f64| CrossSection {
+            // 4 m main channel (bed z, n=0.025) + 200 m rough left floodplain bench at z + 0.60 m
+            // (n=0.25) so critical depth stays above the bench and carries larger hydrostatic +
+            // momentum specific force than the shallow in-channel supercritical bridge exit jet.
+            station,
+            x: vec![0.0, 0.0, 200.0, 200.0, 204.0, 204.0],
+            y: vec![z + 6.0, z + 0.60, z + 0.60, z, z, z + 6.0],
+            n_stations: vec![0.0, 200.0],
+            n_values: vec![0.25, 0.025],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false]),
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let cross_sections = vec![
+            steep_rect(100.0, 4.0),
+            steep_rect(70.0, 2.8),
+            steep_rect(55.0, 2.2), // upstream bounding section
+            wide_bench(40.0, 1.6), // downstream bounding section (wide rough bench)
+            steep_rect(10.0, 0.4),
+            steep_rect(0.0, 0.0),
+        ];
+        let inputs = SteadyInputs {
+            cross_sections,
+            flow_rate: 15.0,
+            regime: 2, // mixed flow
+            upstream_bc_type: Some(1), // critical depth upstream
+            downstream_bc_type: Some(1), // critical depth downstream
+            bridge_stations: Some(vec![47.5]),
+            bridge_low_chords: Some(vec![10.0]),
+            bridge_high_chords: Some(vec![11.0]),
+            bridge_lengths: Some(vec![8.0]),
+            bridge_computation_methods: Some(vec![1]),
+            ..Default::default()
+        };
+
+        let res = solve_steady(&inputs);
+        let crit_ds = res.critical_wsel[3];
+        let wsel_ds = res.wsel[3];
+        assert!(
+            res.wsel[2] < res.critical_wsel[2] - 0.05,
+            "expected supercritical approach at idx 2: ws={:.3}, crit={:.3}",
+            res.wsel[2],
+            res.critical_wsel[2]
+        );
+        assert!(
+            wsel_ds >= crit_ds - 1e-3,
+            "expected downstream bounding section idx 3 to hold critical/subcritical force ({:.3} >= {:.3})",
+            wsel_ds,
+            crit_ds
+        );
     }
 }

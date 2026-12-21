@@ -10,9 +10,9 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 ## Current State
 
 - **Main Branch (`main`):** PR #71 (`https://github.com/jlillywh/STREAM-1D/pull/71`) **merged into `main`** at **`bbfd899`** (`bbfd899edfd33d68e5e8ab735a0dd45f0c452fd2`) after all 4 GitHub CI checks passed — landing Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), Engine Audit HIGH (`H-1`–`H-4`), and Engine Audit MEDIUM (`M-1`–`M-7`).
-- **Active Engine Branch (`night/ladder`):** Local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse, `b140549` Stage C docs, `97e5212` D03 lateral weir, `7835e65` E01/E02 junctions; local only, not pushed). Verified: `506/506` `--lib`, `43/43` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `1/1` `baldeagle_regression_verification`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py`, and `.agy/limits.py da65671 HEAD` `lowered 97, raised 0`.
+- **Active Engine Branch (`night/ladder`):** Local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse, `b140549` Stage C docs, `97e5212` D03 lateral weir, `7835e65` E01/E02 junctions, `613eabc` Stage E docs, plus Stage F Wailupe mixed-flow Class C bridge exit fix; local only, not pushed). Verified: `507/507` `--lib`, `43/43` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `1/1` `baldeagle_regression_verification`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py`, and `.agy/limits.py da65671 HEAD` `raised 0`.
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (6 local commits `c7a512e3`..`5c7615d8`, not pushed; WASM rebuilt to `API_VERSION=43`; 8/8 Node + 44/44 Django + 5/5 live Puppeteer UI tests PASS). Left `/home/jason/Lillywhite_Consulting`, stale `/home/jason/Lillywhite_Consulting-stream1d`, and `fix/site-security` files (`views.py`, `views_agent.py`, `geotiff_reader.py`, share-page/CSP) untouched; next web release should use version **`1.16`** (`fix/site-security` uses `1.15`).
+- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (8 local commits `c7a512e3`..`a1ab2a9c`, not pushed; WASM rebuilt to `API_VERSION=43`; `axe-core` dark+light 0 serious/critical violations; `run_release_audit.mjs` npm+pip audit; Node + 44/44 Django + live Puppeteer UI tests PASS). Left `/home/jason/Lillywhite_Consulting`, stale `/home/jason/Lillywhite_Consulting-stream1d`, and `fix/site-security` files (`views.py`, `views_agent.py`, `geotiff_reader.py`, `package.json`, share-page/CSP) untouched; next web release should use version **`1.16`** (`fix/site-security` uses `1.15`).
 
 ## Done
 
@@ -75,6 +75,11 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - `7835e65` — **E01** (`EXIT 0`): Two streams join, energy method (equal, unequal, and asymmetric-width backwater; `45/45` base reach-profiles `0.000 ft` + `135/135` unseen + `691/691` earlier).
 - `7835e65` — **E02** (`EXIT 0`): Two streams join, momentum method (`0°`, `30°`, `60°`; `45/45` base reach-profiles `<= 0.006 ft` + `135/135` unseen + `691/691` earlier). Matched HEC-RAS 7.0.2 `J_M_3` overbank weight force (`mean_bed = WS - A_ch / T_tot` and `vol_weight` using `A_ch`, while friction `F_f` keeps `A_tot`; verified to `±0.1–1.5 ft³` across 30 sensitivity cases and `0.000–0.006 ft` across all 9 junction probes).
 
+### Stage F — HEC-RAS Example Projects (`F01`–`F03`, audited & improved locally on `night/ladder`)
+- **F01 (Bridge sweep, 85 profiles):** `70/85 <= 0.01 ft`. Isolated Bogue Chitto (`10` profiles, `0.014–0.060 ft`) to two coupled WSPRO items (approach Section 4 panel overbank conveyance persisting into `52.46 -> 52.67` + `L_av` using `L_Ch` when `L_Ch < L_opt`, tracked in `hecras_parity.md`); Napa `0.3x` (`-0.256 ft`) & Beaver `p03 1.5x` P2 (`-0.0110 ft`) are HEC-RAS iteration-stopping artifacts.
+- **F02 (Critical Creek & Mixed, 23 profiles):** `12/23 <= 0.01 ft`; remaining profiles have `0.000–0.008 ft` mean (`0.011–0.034 ft` max, plus `hold_0_9` `0.317 ft` from `0.005 ft` critical-depth crossing of `0.30 ft` `WSCHECK` at RS `7.8`).
+- **F03 (Wailupe, 90 profiles):** Fixed mixed-flow Class C bridge exit specific-force comparison on compound critical-depth sections (`steady.rs` + unit test + tightened `tests/hecras_examples.rs` bounds with `limits.py` `raised 0`), cutting all four Hind Drive `.59*` errors by **72–85%**: `new_w0_75` P3 (`1.416 -> 0.367 ft`), `new_w0_82` P3 (`1.503 -> 0.225 ft`), `new_w0_9` P3 (`1.340 -> 0.376 ft`), `new_w1_2` P2 (`1.538 -> 0.316 ft`).
+
 ### STREAM-1D Web (`feat/stream1d-web-next` in `/home/jason/Lillywhite_Consulting-stream1d-web`, local only)
 - `c7a512e3` — `agentChat.js`: human-readable HTTP/network errors + safe DOM APIs (no `innerHTML`/`onclick=`) + `test_agent_chat_safety.mjs`
 - `e5a4cbcc` — `workspace_hecras.js`: eliminated all 4 dynamic `innerHTML` XSS sinks + `test_workspace_hecras_dom_safety.mjs`
@@ -82,6 +87,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - `43448b2c` — `workspace_app.js`: safe DOM APIs for DEM/search/error messages + automated safety assertions
 - `6604ca29` — Rebuilt WASM bundle (`pkg/stream1d.js` + `pkg/stream1d_bg.wasm`, `API_VERSION=43`; 8/8 Node + 44/44 Django PASS)
 - `5c7615d8` — Added live Puppeteer `test_workspace_a11y_console_ui.js` (37 labeled buttons, 3 viewports, light/dark toggle, 0 console/page/HTTP errors; all 5 live Puppeteer UI tests PASS)
+- `f88bc888` — **Gap 7 CLOSED:** Fixed dark/light color contrast and 16 form/select accessibility labels in `workspace.html` & `geometry_spreadsheet.js`; wired vendored `axe-core` into `test_workspace_a11y_console_ui.js` asserting **0 serious and 0 critical violations** on dark & light themes (`43` rules passed each).
+- `a1ab2a9c` — **Gap 8 CLOSED:** Added repeatable `stream1d/tests/run_release_audit.mjs` (`npm audit` + `pip-audit`). Baseline: `npm audit` `22` findings (`1` critical, `16` high, `4` moderate, `1` low in shared `lillywhite_web/package.json`); `pip-audit` `69` pinned deps scanned, `7` packages with advisories (all 7 already have open `origin/dependabot/pip/*` PRs; shared deps left untouched per rules).
 
 ## Active
 
@@ -89,13 +96,13 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
    - `C02` & `C03`: proven `EXIT 0` (`15/15` base `<= 0.0001 ft` + `45/45` unseen) with HEC-RAS steep-barrel `C_OUTLET`; held pending **CEO Q1**.
    - `C06`: Ellipse `P1–P4 <= 0.0006 ft`; `Arch` & `PipeArch` geometry held pending **CEO Q3**.
    - `D01` & `D02`: proven `EXIT 0` (`20/20` base `<= 0.009 ft` + `60/60` unseen + Example 12 7.0.2 `0.000–0.011 ft`); held pending **CEO Q4**.
-2. **Stage F — HEC-RAS Example Projects (`F01`–`F03`)**: Ready to start next (bridge sweep, Critical Creek / mixed flow, Wailupe).
+2. **Stage F follow-up (`F01` Bogue Chitto WSPRO `L_av < L_opt` + `F03` Wailupe remaining bridge/levee edge cases)**: Continue closing remaining Stage F example deltas cleanly without loosening tolerances.
 
 ## Next (Priority Order)
 
 1. **Land Stage C (`C02`/`C03`/`C06`) & Stage D (`D01`/`D02`)** immediately upon CEO sign-off on Q1–Q4.
-2. **Stage F — HEC-RAS Example Projects (`F01`–`F03`)**: Bridge sweep (Beaver Creek, Bogue Chitto, Napa, Pine Creek), Critical Creek / mixed flow, Wailupe.
-3. **Web companion (`feat/stream1d-web-next` -> release `1.16`)**: Rebase/merge after `fix/site-security` (`1.15`) lands, then close next web quality gap (`.g01` culvert shape code mapping & axe-core).
+2. **Web companion (`feat/stream1d-web-next` -> release `1.16`)**: Rebase/merge after `fix/site-security` (`1.15`) lands, fix `.g01` culvert shape code mapping (`workspace_io.js:779-781`), and clear shared `npm`/`pip` Dependabot PRs.
+3. **Stage F follow-up**: Exact WSPRO `L_av < L_opt` + approach panel conveyance together on Bogue Chitto (`F01`) and remaining Wailupe `0.22–0.48 ft` jump/levee edges (`F03`).
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
@@ -107,8 +114,8 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 4. **Security — Strict CSP & inline scripts/handlers:** Removed inline `onclick=` from `agentChat.js` (`c7a512e3`); remaining inline `<script>` / `on*` handlers in templates tracked for follow-up.
 5. **Security — XSS / `innerHTML` hygiene:** Share-page `|safe` XSS handled on `fix/site-security` (`e395efcc`). Closed dynamic `innerHTML` sinks in `agentChat.js` (`c7a512e3`), `workspace_hecras.js` (`e5a4cbcc`), `workspace_ui.js` (`ce2077a8`), and `workspace_app.js` (`43448b2c`) with automated Node tests; remaining JS files tracked.
 6. **Reliability — Bare HTTP error messages & live console-error gate:** Closed bare `HTTP ${status}` errors in `agentChat.js` (`c7a512e3`, `test_agent_chat_safety.mjs`) and added live 3-viewport Puppeteer console/page/HTTP error + theme + button-label check (`5c7615d8`); cache-busting & `.g01` culvert shape code mapping bug (`workspace_io.js:779-781` rotates HEC codes `3=Pipe Arch, 4=Ellipse, 5=Arch`) tracked for next shift.
-7. **Accessibility & Responsive:** Added live 3-viewport button/label/canvas/theme Puppeteer test (`5c7615d8`); wire full axe-core (zero serious/critical violations) + Lighthouse performance tracking next.
-8. **Dependency & Release hygiene:** Add `pip-audit` / `npm audit` release check; bump web version to **`1.16`** on next release (`fix/site-security` uses `1.15`).
+7. **Accessibility & Responsive (CLOSED `f88bc888`):** Fixed all dark/light color contrast and 16 form/select label issues; wired vendored `axe-core` into `test_workspace_a11y_console_ui.js` asserting **0 serious and 0 critical violations** across dark and light themes (`43` rules passed each) plus 3-viewport responsive + 0 console/page/HTTP errors.
+8. **Dependency & Release hygiene (CLOSED `a1ab2a9c`):** Added repeatable `stream1d/tests/run_release_audit.mjs` running `npm audit` (`22` findings in shared `lillywhite_web/package.json`) and `pip-audit` (`69` deps scanned, `7` packages with advisories — all 7 tracked on `origin/dependabot/pip/*`); web version **`1.16`** reserved (`fix/site-security` uses `1.15`).
 
 ## Open CEO Questions
 
