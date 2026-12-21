@@ -9,10 +9,10 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 ## Current State
 
-- **Branch:** `night/ladder` (PR into `main` approved by CEO batch `0194b344`).
-- **Status:** Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), **Engine Audit HIGH (`H-1`–`H-4`)**, and **Engine Audit MEDIUM (`M-1`–`M-7`)** are **100% complete** against HEC-RAS 7.0.2 (`626/626` base ladder profiles + 100% unseen scaled profiles + `170/170` HEC-RAS default-tolerance profiles; `504/504` `--lib`, `36/36` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `1/1` `baldeagle_regression_verification`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py`; `limits.py` `raised 0`).
+- **Main Branch (`main`):** PR #71 (`https://github.com/jlillywh/STREAM-1D/pull/71`) **merged into `main`** at **`bbfd899`** (`bbfd899edfd33d68e5e8ab735a0dd45f0c452fd2`) after all 4 GitHub CI checks passed — landing Stage A (`A00`–`A14`, `A16`), Stage B (`B01`–`B13`), Engine Audit HIGH (`H-1`–`H-4`), and Engine Audit MEDIUM (`M-1`–`M-7`).
+- **Active Engine Branch (`night/ladder`):** 2 local commits ahead of `main` (`9f79947` C01, `feaf2ff` C04/C05/C06-ellipse; local only, not pushed). Verified: `505/505` `--lib`, `40/40` `tests/hecras_ladder.rs`, `11/11` `tests/hecras_examples.rs`, `1/1` `baldeagle_regression_verification`, `12/12` `tests/unsteady.rs`, `25/25` `tests/wasm_json_contract.rs`, `26/26` `python/test_stream1d.py`, and `.agy/limits.py` `raised 0`.
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` (`feat/stream1d-web-next` from `origin/main`, CEO batch `95cc0d52`) active for WASM rebuild + Web Quality Gaps (local commits only, leaving `/home/jason/Lillywhite_Consulting` and stale `/home/jason/Lillywhite_Consulting-stream1d` untouched, and avoiding `fix/site-security` overlap).
+- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web` on branch `feat/stream1d-web-next` (6 local commits `c7a512e3`..`5c7615d8`, not pushed; WASM rebuilt to `API_VERSION=43`; 8/8 Node + 44/44 Django + 5/5 live Puppeteer UI tests PASS). Left `/home/jason/Lillywhite_Consulting`, stale `/home/jason/Lillywhite_Consulting-stream1d`, and `fix/site-security` files (`views.py`, `views_agent.py`, `geotiff_reader.py`, share-page/CSP) untouched; next web release should use version **`1.16`** (`fix/site-security` uses `1.15`).
 
 ## Done
 
@@ -56,18 +56,31 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - `34b0999` — **H-3**: Residual-validated bridge root finder (`|r| <= 1e-4 m`), geometry-sized + auto-expanding backwater window, unified `StructureMemory::SEARCH_STEPS = 400`, and critical-depth fallback warnings
 - `c94aae2` — **H-4**: HEC-RAS default-tolerance (`0.01 ft`, 20 trials) verification across 30 representative Stage A & B models (`170/170` profiles, including `y_n = 25.5..34.8 ft` deep normal depth at `0.0000 ft` max diff). **Decision (Option A, 2026-12-20):** keep STREAM-1D's secant stopping rule (no forced 20-iteration minimum); gate `lad_deftol_A13_slope_and_ce` P3 RS 720 against the tight-tolerance (`0.0001 ft`) exact root (`30.4396 ft`, STREAM-1D `30.4408 ft`) while keeping the other 169 default-tolerance profiles at `<= 0.01 ft` and documenting HEC-RAS's default-tol early stop at iter 9 (`30.4304 ft`, `-0.0092 ft` vs exact) in `docs/reference/hecras_parity.md`.
 
-### Engine Audit MEDIUM Findings (`7/7` complete)
+### Engine Audit MEDIUM Findings (`7/7` complete — merged in PR #71 `bbfd899`)
 - `1394c6d` — **M-1, M-2, M-5**: Verified `B_D_M` weight-off (`< 0.0 ft`) and `B_D_END` momentum fallback (`<= -0.030 ft`) thresholds against level-6 logs; fixed ineffective-area `subcritical_floor >= ws_crit` on bed rises; verified Yarnell Eq. 5-8 overbank `alpha_2` placement and blank BU/BD reporting (`Option<(f64, f64)>`)
 - `cefdbbf` — **M-3 & M-4**: Centralized and boundary-tested all log-derived `CRIT_PAR`/`CRIT_SEC`/`WSCHECK` constants; added `StructureMemory` discontinuity breaks, exact critical refinement (`0.04585 ft -> 0.000002 ft` B06 agreement), and bounded cache caps
 - `a79bcc9` — **M-6 & M-7**: Restored A12 high-elevation (`z_down = 100 ft`) REAL\*4 jitter band regression test and tightened 50+ open-channel/bridge/Bald Eagle/Wailupe limits toward `0.01 ft` (`limits.py` `lowered 41, raised 0`)
+- `6ce555c` — **H-4 Option A**: Finalized default-tolerance gate on `lad_deftol_A13_slope_and_ce` P3 RS 720 against tight-tol exact root (`30.4396 ft`)
+- `bbfd899` — **PR #71 merged into `main`** (`4/4` CI checks green)
+
+### Stage C — Culverts (Partial, local on `night/ladder`)
+- `9f79947` — **C01** (`EXIT 0`): One circular pipe, outlet control (full & partly full, `15/15` base + `45/45` unseen + `626/626` earlier `<= 0.01 ft`). Implemented HEC-RAS `C_OUTLET`/`C_BCKWTR` `dy = 0.02 ft` direct step, `C_I_SUP` full-barrel burp check, and Chart 1 Scale 2 `K = 0.0078` fix.
+- `feaf2ff` — **C04, C05 & C06-Ellipse** (`C04` & `C05` `EXIT 0`): Multi-barrel flow split (`15/15` base `<= 0.0009 ft` + `45/45` unseen), road overtopping (`15/15` base `<= 0.0050 ft` + `45/45` unseen via `crest_above_ground` collinear clipping, `B_WEIR` midpoint head + `effective_weir_submergence`, and two-pass `C_I_SUP`), and exact analytical `CulvertShape::Elliptical` (`P1–P4 <= 0.0006 ft`).
+
+### STREAM-1D Web (`feat/stream1d-web-next` in `/home/jason/Lillywhite_Consulting-stream1d-web`, local only)
+- `c7a512e3` — `agentChat.js`: human-readable HTTP/network errors + safe DOM APIs (no `innerHTML`/`onclick=`) + `test_agent_chat_safety.mjs`
+- `e5a4cbcc` — `workspace_hecras.js`: eliminated all 4 dynamic `innerHTML` XSS sinks + `test_workspace_hecras_dom_safety.mjs`
+- `ce2077a8` — `workspace_ui.js`: safe DOM APIs for project/recent lists + automated safety assertions
+- `43448b2c` — `workspace_app.js`: safe DOM APIs for DEM/search/error messages + automated safety assertions
+- `6604ca29` — Rebuilt WASM bundle (`pkg/stream1d.js` + `pkg/stream1d_bg.wasm`, `API_VERSION=43`; 8/8 Node + 44/44 Django PASS)
+- `5c7615d8` — Added live Puppeteer `test_workspace_a11y_console_ui.js` (37 labeled buttons, 3 viewports, light/dark toggle, 0 console/page/HTTP errors; all 5 live Puppeteer UI tests PASS)
 
 ## Active
 
-1. **Stage C — Culverts (`C01`–`C06`)**:
-   - `C01`: One circular pipe, outlet control (full & partly full) — base 15/15 <= 0.01 ft, fixing 2 unseen scaled-flow edge cases.
-   - `C02`–`C06`: Circular inlet control, box culvert, multi-barrel, road overtopping, arch/pipe-arch/ellipse.
-2. **STREAM-1D Web Integration (`feat/stream1d-web-next` in `/home/jason/Lillywhite_Consulting-stream1d-web`)**:
-   - Rebuild WASM bundle from current engine (`H-1`–`H-4`, `M-1`–`M-7` included) and close Web Quality Gaps one by one with automated tests (zero overlap with `fix/site-security`).
+1. **Stage C — Culverts (`C02`, `C03`, `C06`)**:
+   - `C02` (circular inlet control) & `C03` (box culvert): both already proven `EXIT 0` (`15/15` base at `0.0000–0.0001 ft` + `45/45` unseen) with HEC-RAS steep-barrel `C_OUTLET`, held pending **CEO Q1** (HEC-RAS vs HY-8 steep-barrel `C_OUTLET`).
+   - `C06` (other shapes): Ellipse `P1–P4 <= 0.0006 ft` (`P5` `C_I_SUP` burp open); Arch (parabolic vs HEC-RAS semi-ellipse) & Pipe Arch (flat-bottom vs AISI 3-arc) held pending **CEO Q3**.
+2. **Stage D — Inline and Lateral Structures (`D01`–`D03`)**: ready to start next while CEO reviews Stage C Q1–Q3.
 
 ## Next (Priority Order)
 
@@ -83,11 +96,14 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 2. **Security — Error info leaks:** 12 `JsonResponse` handlers in `views.py` return raw `str(e)`; wait for `fix/site-security` merge before touching `views.py` to avoid conflicts.
 3. **Security — Rate limiting:** Handled by Security Engineer on `fix/site-security` (`f8a1a107` AI rate limit, `8f6bf8af` upload limits); do not duplicate.
 4. **Security — Strict CSP & inline scripts/handlers:** Removed inline `onclick=` from `agentChat.js` (`c7a512e3`); remaining inline `<script>` / `on*` handlers in templates tracked for follow-up.
-5. **Security — XSS / `innerHTML` hygiene:** Share-page `|safe` XSS handled on `fix/site-security` (`e395efcc`). Closed dynamic `innerHTML` sinks in `agentChat.js` (`c7a512e3`), `workspace_hecras.js` (`e5a4cbcc`), and `workspace_ui.js` project/recent lists (`ce2077a8`) with automated Node tests; remaining JS files tracked.
-6. **Reliability — Bare HTTP error messages & stale-asset detection:** Closed bare `HTTP ${status}` errors in `agentChat.js` (`c7a512e3`, `test_agent_chat_safety.mjs`); cache-busting & live console-error gate next.
-7. **Accessibility & Responsive:** Only 1 axe-core reference across 63 tests; wire an automated Playwright axe-core (zero serious/critical violations) + light/dark desktop/tablet/phone viewport check and Lighthouse performance tracking.
-8. **Dependency & Release hygiene:** Add `pip-audit` / `npm audit` release check and ensure one-command local run instructions stay current.
+5. **Security — XSS / `innerHTML` hygiene:** Share-page `|safe` XSS handled on `fix/site-security` (`e395efcc`). Closed dynamic `innerHTML` sinks in `agentChat.js` (`c7a512e3`), `workspace_hecras.js` (`e5a4cbcc`), `workspace_ui.js` (`ce2077a8`), and `workspace_app.js` (`43448b2c`) with automated Node tests; remaining JS files tracked.
+6. **Reliability — Bare HTTP error messages & live console-error gate:** Closed bare `HTTP ${status}` errors in `agentChat.js` (`c7a512e3`, `test_agent_chat_safety.mjs`) and added live 3-viewport Puppeteer console/page/HTTP error + theme + button-label check (`5c7615d8`); cache-busting & `.g01` culvert shape code mapping bug (`workspace_io.js:779-781` rotates HEC codes `3=Pipe Arch, 4=Ellipse, 5=Arch`) tracked for next shift.
+7. **Accessibility & Responsive:** Added live 3-viewport button/label/canvas/theme Puppeteer test (`5c7615d8`); wire full axe-core (zero serious/critical violations) + Lighthouse performance tracking next.
+8. **Dependency & Release hygiene:** Add `pip-audit` / `npm audit` release check; bump web version to **`1.16`** on next release (`fix/site-security` uses `1.15`).
 
 ## Open CEO Questions
 
-_None currently open._ (Merge of `night/ladder` to `main` approved in batch `0194b344`; dedicated web worktree approved in batch `95cc0d52`; H-4 Option A approved 2026-12-20.)
+1. **Q1 (Stage C02/C03 — HEC-RAS vs HY-8 steep-barrel `C_OUTLET`):** On steep barrels (`S0 > Sc`), HEC-RAS `C_OUTLET` sets `DEPTH I = yc` and computes `EG_outlet = z_up + yc + (1 + Ke)*hv(yc)`, then takes `max(EG_inlet, EG_outlet)`, which exceeds FHWA HDS-5 Eq. 26 at low unsubmerged flows by `+0.12..0.70 ft`. Enabling it passes `C02` (`15/15` + `45/45`) and `C03` (`15/15` + `45/45`) at `0.0000 ft`, but flips 13 pre-existing STREAM-1D HY-8 unit tests + `box_inlet_flared_wingwalls`. **Choose Option A** (match HEC-RAS 7.0.2 & update those 13 HY-8 unit tests) or **Option B** (keep HY-8/HDS-5 & document the divergence)?
+2. **Q2 (Stage C01 — Stale 10-step culvert benchmark fixture):** `circular_multi_barrel_2x36in` in `tests/fixtures/culvert_point_benchmarks.json` (self-generated in `bb7c58f0` by the old coarse 10-step solver) expects `33.623 ± 0.05 ft`, while exact direct-step & HEC-RAS 7.0.2 give `33.679 ft` (`diff = 0.056 ft`). Approve updating that fixture expected value `33.623 -> 33.679 ft`?
+3. **Q3 (Stage C06 — `Arch` & `PipeArch` geometry):** STREAM-1D `CulvertShape::Arch` is currently a parabolic arch (`A = 2/3*W*D`, asserted in `test_shape_areas`), whereas HEC-RAS `Arch` (`code 5`) is a semi-ellipse (`A = pi/4*W*D`); STREAM-1D `PipeArch` uses flat-bottom vertical legs + circular crown, whereas HEC-RAS `Pipe Arch` (`code 3`) uses AISI 3-arc tables. Approve switching `Arch` & `PipeArch` to HEC-RAS geometry (updating `test_shape_areas`), or keep current shapes and document the difference?
+4. **Housekeeping FYI:** Stale worktree `/home/jason/Lillywhite_Consulting-stream1d` (older branch) was left untouched; confirm if it can be removed once `feat/stream1d-web-next` merges. Next web release version should be `1.16` (`fix/site-security` uses `1.15`).
