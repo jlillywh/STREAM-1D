@@ -6016,3 +6016,107 @@ fn audit_m5_yarnell_overbank_alpha_matches_hecras() {
         );
     }
 }
+
+/// Audit M-6: Restore the high-elevation (`z_down = 100.0 ft`) A12 two-energy-minima coverage
+/// across all 8 profiles (`600..10000 cfs`) for both Secant (`critical_depth_method = 2`) and
+/// Parabolic (`critical_depth_method = 0`) critical depth, including the single-profile `Q=3000`
+/// RS 0 check (`111.3163 ± 0.001 ft`) and an explicit bound capturing HEC-RAS 7.0.2's REAL*4 ULP
+/// and multi-profile `DCH` carry jitter band on RS 0.
+#[test]
+fn audit_m6_a12_high_elevation_real4_jitter_band() {
+    let solve_a12 = |sections: &[CrossSection], q: f64, dn_slope: f64, crit_method: u8| {
+        let mut inputs = SteadyInputs::default();
+        inputs.cross_sections = sections.to_vec();
+        inputs.flow_rate = q;
+        inputs.downstream_bc_type = Some(2);
+        inputs.downstream_bc_slope = Some(dn_slope);
+        inputs.critical_depth_method = Some(crit_method);
+        inputs.std_step_tol = Some(0.0001);
+        inputs.critical_tol = Some(0.0001);
+        inputs.max_std_step_trials = Some(40);
+        solve_steady(&inputs)
+    };
+    let twomin_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let dist = (10 - k) as f64 * 250.0;
+            let z0 = 100.0 + 0.025 * dist;
+            CrossSection {
+                station: dist,
+                x: vec![0.0, 20.0, 520.0, 525.0, 539.0, 544.0, 1044.0, 1064.0],
+                y: vec![z0 + 60.0, z0 + 10.1, z0 + 10.0, z0, z0, z0 + 10.0, z0 + 10.1, z0 + 60.0],
+                n_stations: vec![0.0, 520.0, 544.0],
+                n_values: vec![0.080, 0.022, 0.080],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![true, true, false, false, false, false, true, true]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    // 1. All 8 Secant profiles (88 sections) at high elevation z_down = 100 ft match within 0.01 ft.
+    let twomin_sec_profiles: &[(f64, [f64; 11])] = &[
+        (600.0, [166.1808, 159.9308, 153.6808, 147.4308, 141.1808, 134.9308, 128.6850, 122.4290, 116.1790, 109.9290, 103.6790]),
+        (1800.0, [169.8103, 163.5603, 157.3103, 151.0603, 144.8103, 138.5603, 132.3103, 126.0511, 119.8086, 113.5586, 107.3086]),
+        (2100.0, [170.5204, 164.2704, 158.0204, 151.7704, 145.5204, 139.2704, 133.0204, 126.7704, 120.5296, 114.2796, 108.0296]),
+        (2400.0, [171.2006, 164.9506, 158.7006, 152.4506, 146.2006, 139.9506, 133.7006, 127.4454, 121.1987, 114.9487, 108.6987]),
+        (2700.0, [173.7410, 167.4910, 161.2410, 154.9910, 148.7410, 142.4910, 136.2410, 129.9910, 123.7400, 117.4900, 111.2400]),
+        (3000.0, [173.8682, 167.6182, 161.3682, 155.1182, 148.8682, 142.6182, 136.3682, 130.1182, 123.8700, 117.6200, 111.3700]),
+        (5000.0, [174.5334, 168.2834, 162.0334, 155.7834, 149.5334, 143.2834, 137.0334, 130.7834, 124.5336, 118.2836, 112.0336]),
+        (10000.0, [175.5862, 169.3362, 163.0862, 156.8362, 150.5862, 144.3362, 138.0862, 131.8362, 125.5900, 119.3400, 113.0900]),
+    ];
+    for &(q, expected) in twomin_sec_profiles {
+        let res = solve_a12(&twomin_secs, q, 0.025, 2);
+        for (i, (&got, &exp)) in res.wsel.iter().zip(expected.iter()).enumerate() {
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= 0.01,
+                "M-6 high-elev Secant Q={q} sec {i}: got {got:.4}, exp {exp:.4} (diff {diff:.4})"
+            );
+        }
+    }
+
+    // 2. All 8 Parabolic profiles at high elevation z_down = 100 ft:
+    //    - All 10 interior sections (0..10) on every profile and RS 0 on clean profiles
+    //      (600, 1800, 2400, 10000 cfs) match HEC-RAS 7.0.2 within 0.01 ft.
+    //    - On multi-profile runs at Q=2100, 2700, 3000, 5000 cfs, HEC-RAS carries the previous
+    //      profile's upstream DCH into RS 0 STRWSE and hits REAL*4 energy ULP jitter (up to
+    //      0.046 ft at Q=3000: 111.3615 multi-profile vs 111.3163 1-profile vs STREAM-1D 111.3162).
+    let twomin_par_profiles: &[(f64, bool, f64, [f64; 11])] = &[
+        (600.0, true, 0.01, [166.1768, 159.9267, 153.6758, 147.4267, 141.1758, 134.9267, 128.6758, 122.4247, 116.1788, 109.9251, 103.6684]),
+        (1800.0, true, 0.01, [169.7986, 163.5503, 157.2994, 151.0486, 144.8003, 138.5494, 132.2986, 126.0491, 119.8003, 113.5524, 107.3028]),
+        (2100.0, false, 0.025, [170.5148, 164.2693, 158.0141, 151.7699, 145.5141, 139.2699, 133.0141, 126.7699, 120.5215, 114.2633, 108.0034]),
+        (2400.0, true, 0.01, [171.1913, 164.9432, 158.6876, 152.4415, 146.1913, 139.9432, 133.6909, 127.4356, 121.1909, 114.9447, 108.6915]),
+        (2700.0, false, 0.025, [171.8287, 165.5787, 159.3287, 153.0787, 146.8287, 140.5787, 134.3287, 128.0787, 121.8264, 115.5764, 109.3262]),
+        (3000.0, false, 0.050, [173.8618, 167.6118, 161.3618, 155.1118, 148.8618, 142.6118, 136.3618, 130.1118, 123.8623, 117.6123, 111.3615]),
+        (5000.0, false, 0.020, [174.4832, 168.2332, 161.9832, 155.7332, 149.4832, 143.2332, 136.9832, 130.7331, 124.4831, 118.2331, 111.9832]),
+        (10000.0, true, 0.01, [175.5505, 169.3005, 163.0505, 156.8005, 150.5505, 144.3005, 138.0505, 131.8003, 125.5505, 119.3005, 113.0505]),
+    ];
+    for &(q, clean_rs0, rs0_band, expected) in twomin_par_profiles {
+        let res = solve_a12(&twomin_secs, q, 0.025, 0);
+        for i in 0..10 {
+            let diff = (res.wsel[i] - expected[i]).abs();
+            assert!(
+                diff <= 0.01,
+                "M-6 high-elev Parabolic Q={q} sec {i}: got {:.4}, exp {:.4} (diff {diff:.4})",
+                res.wsel[i], expected[i]
+            );
+        }
+        let rs0_diff = (res.wsel[10] - expected[10]).abs();
+        let limit = if clean_rs0 { 0.01 } else { rs0_band };
+        assert!(
+            rs0_diff <= limit,
+            "M-6 high-elev Parabolic Q={q} RS 0: got {:.4}, multi-profile HEC-RAS {:.4} (diff {rs0_diff:.4} > band {limit:.3})",
+            res.wsel[10], expected[10]
+        );
+        if (q - 3000.0).abs() < 1e-6 {
+            // Exact 1-profile HEC-RAS 7.0.2 Q=3000 RS 0 = 111.3163 ft (without cross-profile DCH carry).
+            assert!(
+                (res.wsel[10] - 111.3163).abs() <= 0.001,
+                "M-6 single-profile Q=3000 RS 0: got {:.4} vs HEC-RAS 1-profile 111.3163",
+                res.wsel[10]
+            );
+        }
+    }
+}

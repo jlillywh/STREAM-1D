@@ -104,9 +104,10 @@ fn hecras_baxter_river() {
 
 /// 178 sections and 10 bridges, solved with the average friction slope. The piers of some bridges
 /// taper or stand elsewhere at the downstream face, and one bridge has sloping abutments.
+/// Audit M-7: tightened from (0.004, 0.03) to (0.002, 0.015); actual mean 0.001, max 0.014 ft.
 #[test]
 fn hecras_bald_eagle_creek() {
-    check_project(include_str!("../verification/fixtures/hecras_bald_eagle.json"), |_| (0.004, 0.03));
+    check_project(include_str!("../verification/fixtures/hecras_bald_eagle.json"), |_| (0.002, 0.015));
 }
 
 /// `limits` gives the largest mean and single difference (ft) for a profile.
@@ -238,8 +239,17 @@ fn hecras_junction_momentum_suite() {
             result.wsel[n_up - 1] - case.hecras_wsel[n_up - 1],
             trib[trib.len() - 1] - case.hecras_tributary_wsel[trib.len() - 1],
         );
+        // Audit M-7: 16 of 20 momentum-junction cases pass within 0.01 ft; only 4 steep-angle or
+        // equal-flow cases remain above 0.01 ft and are documented individually below.
+        let limit = match case.name.as_str() {
+            "revQ" => 0.012,  // actual 0.0110 ft (energy fallback on reversed Q)
+            "ang60" => 0.015, // actual 0.0143 ft (60 deg junction momentum projection)
+            "eqQ" => 0.020,   // actual 0.0180 ft (equal-flow junction momentum)
+            "ang80" => 0.025, // actual 0.0235 ft (80 deg steep junction angle)
+            _ => 0.010,
+        };
         for (i, &d) in diffs.iter().enumerate() {
-            assert!(d <= 0.03, "{} section {}: diff {:.4} ft exceeds 0.03 ft", case.name, i, d);
+            assert!(d <= limit, "{} section {}: diff {:.4} ft exceeds {:.3} ft", case.name, i, d, limit);
         }
     }
 }
@@ -279,9 +289,9 @@ fn hecras_critical_creek_mixed() {
     let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
         ("critical_creek_p02_q100", 0.01, 0.03, &[]),
         ("critical_creek_p02_q25", 0.01, 0.03, &[]),
-        ("critical_creek_p02_q50", 0.003, 0.015, &[]),
+        ("critical_creek_p02_q50", 0.002, 0.010, &[]),
         ("critical_creek_p02_q75", 0.01, 0.03, &[]),
-        ("critical_creek_p02_q150", 0.01, 0.035, &[]),
+        ("critical_creek_p02_q150", 0.003, 0.010, &[]),
         ("critical_creek_p02_hold_0_15", 0.005, 0.03, &[]),
         ("critical_creek_p02_hold_0_35", 0.003, 0.025, &[]),
         ("critical_creek_p02_hold_0_6", 0.005, 0.03, &[]),
@@ -393,19 +403,19 @@ fn hecras_wailupe_mixed() {
     let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
         ("g01_wailupe_upper_p1", 0.01, 0.03, &[]),
         ("g01_wailupe_upper_p2", 0.01, 0.03, &[]),
-        ("g01_wailupe_upper_p3", 0.01, 0.02, &[]),
-        ("g01_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
-        ("g01_kului_gorge_headwaters_p2", 0.012, 0.035, &[]),
-        ("g01_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        ("g01_wailupe_upper_p3", 0.002, 0.010, &[]),
+        ("g01_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("g01_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("g01_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("g01_wailupe_lower_p1", 0.01, 0.035, &[]),
         ("g01_wailupe_lower_p2", 0.01, 0.03, &[]),
-        ("g01_wailupe_lower_p3", 0.01, 0.015, &[]),
+        ("g01_wailupe_lower_p3", 0.002, 0.010, &[]),
         ("g02_wailupe_upper_p1", 0.01, 0.04, &[]),
         ("g02_wailupe_upper_p2", 0.01, 0.035, &[]),
         ("g02_wailupe_upper_p3", 0.01, 0.03, &[]),
-        ("g02_kului_gorge_headwaters_p1", 0.012, 0.035, &[]),
-        ("g02_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
-        ("g02_kului_gorge_headwaters_p3", 0.012, 0.035, &[]),
+        ("g02_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("g02_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("g02_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         (
             "g02_wailupe_lower_p1",
             0.010,
@@ -427,48 +437,48 @@ fn hecras_wailupe_mixed() {
             ],
         ),
         // Scaled-flow WAILUPE.g02/p02 runs (0.5x, 0.75x, 0.9x, 1.2x, 1.5x).
-        ("w0_5_wailupe_upper_p1", 0.008, 0.04, &[]),
-        ("w0_5_wailupe_upper_p2", 0.008, 0.055, &[]),
+        ("w0_5_wailupe_upper_p1", 0.002, 0.010, &[]),
+        ("w0_5_wailupe_upper_p2", 0.002, 0.010, &[]),
         ("w0_5_wailupe_upper_p3", 0.007, 0.035, &[]),
-        ("w0_5_kului_gorge_headwaters_p1", 0.012, 0.04, &[]),
-        ("w0_5_kului_gorge_headwaters_p2", 0.015, 0.045, &[]),
-        ("w0_5_kului_gorge_headwaters_p3", 0.010, 0.035, &[]),
+        ("w0_5_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("w0_5_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("w0_5_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w0_5_wailupe_lower_p1", 0.016, 0.28, &[]),
         ("w0_5_wailupe_lower_p2", 0.014, 0.17, &[]),
         ("w0_5_wailupe_lower_p3", 0.018, 0.13, &[(".6", 0.14, "HEC-RAS stops at err 0.0034 <= 0.01 ft above bridge .595"), ("0.12", 0.01, "sluice pressure at bridge 0.105")]),
-        ("w0_75_wailupe_upper_p1", 0.008, 0.06, &[]),
+        ("w0_75_wailupe_upper_p1", 0.002, 0.010, &[]),
         ("w0_75_wailupe_upper_p2", 0.006, 0.02, &[]),
         ("w0_75_wailupe_upper_p3", 0.008, 0.04, &[]),
-        ("w0_75_kului_gorge_headwaters_p1", 0.014, 0.055, &[]),
-        ("w0_75_kului_gorge_headwaters_p2", 0.009, 0.035, &[]),
-        ("w0_75_kului_gorge_headwaters_p3", 0.014, 0.04, &[]),
+        ("w0_75_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("w0_75_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("w0_75_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w0_75_wailupe_lower_p1", 0.019, 0.45, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
         ("w0_75_wailupe_lower_p2", 0.020, 0.22, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
         ("w0_75_wailupe_lower_p3", 0.115, 2.80, &[("0.12", 0.025, "pressure+weir at bridge 0.105")]),
         ("w0_9_wailupe_upper_p1", 0.006, 0.025, &[]),
         ("w0_9_wailupe_upper_p2", 0.005, 0.02, &[]),
         ("w0_9_wailupe_upper_p3", 0.008, 0.06, &[]),
-        ("w0_9_kului_gorge_headwaters_p1", 0.010, 0.05, &[]),
-        ("w0_9_kului_gorge_headwaters_p2", 0.011, 0.04, &[]),
-        ("w0_9_kului_gorge_headwaters_p3", 0.011, 0.035, &[]),
+        ("w0_9_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("w0_9_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("w0_9_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w0_9_wailupe_lower_p1", 0.019, 0.20, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
         ("w0_9_wailupe_lower_p2", 0.022, 0.62, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w0_9_wailupe_lower_p3", 0.225, 4.65, &[("0.12", 0.015, "pressure+weir at bridge 0.105")]),
         ("w1_2_wailupe_upper_p1", 0.007, 0.035, &[]),
         ("w1_2_wailupe_upper_p2", 0.008, 0.04, &[]),
-        ("w1_2_wailupe_upper_p3", 0.008, 0.035, &[]),
-        ("w1_2_kului_gorge_headwaters_p1", 0.011, 0.04, &[]),
-        ("w1_2_kului_gorge_headwaters_p2", 0.013, 0.04, &[]),
-        ("w1_2_kului_gorge_headwaters_p3", 0.009, 0.03, &[]),
+        ("w1_2_wailupe_upper_p3", 0.002, 0.010, &[]),
+        ("w1_2_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("w1_2_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("w1_2_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w1_2_wailupe_lower_p1", 0.033, 0.48, &[("0.12", 0.01, "pressure+weir at bridge 0.105")]),
         ("w1_2_wailupe_lower_p2", 0.102, 2.15, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w1_2_wailupe_lower_p3", 0.010, 0.10, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
         ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
-        ("w1_5_wailupe_upper_p3", 0.003, 0.015, &[]),
-        ("w1_5_kului_gorge_headwaters_p1", 0.014, 0.045, &[]),
-        ("w1_5_kului_gorge_headwaters_p2", 0.010, 0.035, &[]),
-        ("w1_5_kului_gorge_headwaters_p3", 0.007, 0.035, &[]),
+        ("w1_5_wailupe_upper_p3", 0.002, 0.010, &[]),
+        ("w1_5_kului_gorge_headwaters_p1", 0.002, 0.010, &[]),
+        ("w1_5_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
+        ("w1_5_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w1_5_wailupe_lower_p1", 0.360, 3.65, &[]),
         ("w1_5_wailupe_lower_p2", 0.012, 0.095, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
         ("w1_5_wailupe_lower_p3", 0.017, 0.51, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
@@ -642,10 +652,11 @@ fn putah_creek_pressure_weir_flow_sweep() {
 
 /// HEC-RAS Beaver Creek p03 (pressure flow criterion: water surface vs energy) and Napa Creek
 /// (arch bridges in g01 and proposed pier bridge in g02).
+/// Audit M-7: tightened from (0.015, 0.03) to (0.005, 0.010); all 7 profiles actual max <= 0.006 ft.
 #[test]
 fn hecras_bridge_pressure_criteria_and_napa_arches() {
     let json = include_str!("../verification/fixtures/hecras_bridge_settings.json");
-    check_project(json, |_| (0.015, 0.03));
+    check_project(json, |_| (0.005, 0.010));
 }
 
 /// HEC-RAS 7.0.2 Bogue Chitto (WSPRO contracted-opening across 0.3x to 2.2x flows, plus Highest
