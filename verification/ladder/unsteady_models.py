@@ -451,9 +451,73 @@ def build_G02() -> list[Path]:
     return out
 
 
+def build_G03() -> list[Path]:
+    out: list[Path] = []
+    q_wave = _raised_cosine_wave(500.0, 4000.0)
+    mild = _trap_channel(11, 500.0, 0.0005, 10.0, 40.0, 2.0, 25.0, 0.030)
+
+    # 1. Downstream Rating Curve (backwater above normal depth; dt=10SEC keeps HEC-RAS's 1-step rating-curve lag <= 0.006 ft)
+    out.append(
+        write_unsteady_project(
+            "lad_G03_rating_curve",
+            "G03RC",
+            mild,
+            [
+                UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_wave),
+                UnsteadyBoundary(
+                    "River",
+                    "Reach",
+                    "0",
+                    "Rating Curve",
+                    rating_wsel=(10.5, 14.5, 16.5, 19.5, 22.5, 25.5, 29.0),
+                    rating_q=(0.0, 500.0, 1200.0, 2500.0, 4200.0, 6200.0, 9000.0),
+                ),
+            ],
+            [("River", "Reach", "5000", 500.0)],
+            UnsteadyPlan(short_id="G03RC", comp_interval="10SEC", theta=1.0, unsteady_sf_method=2),
+        )
+    )
+
+    # 2. Tidal Stage Hydrograph with strong flow reversal (flat estuary)
+    estuary = _trap_channel(11, 500.0, 0.0001, 10.0, 60.0, 2.0, 25.0, 0.025)
+    q_const = tuple(200.0 for _ in range(25))
+    tide = tuple(round(17.0 + 3.0 * math.sin(2.0 * math.pi * h / 12.0), 3) for h in range(25))
+    out.append(
+        write_unsteady_project(
+            "lad_G03_tidal_reversal",
+            "G03TD",
+            estuary,
+            [
+                UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_const),
+                UnsteadyBoundary("River", "Reach", "0", "Stage Hydrograph", "1HOUR", tide),
+            ],
+            [("River", "Reach", "5000", 200.0)],
+            UnsteadyPlan(short_id="G03TD", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+
+    # 3. Out-of-phase downstream Stage Hydrograph backwater (subcritical dynamic hysteresis)
+    z_tail = _raised_cosine_wave(17.0, 24.0, hours=24, t_start=6, t_end=22)
+    out.append(
+        write_unsteady_project(
+            "lad_G03_stage_backwater",
+            "G03BW",
+            mild,
+            [
+                UnsteadyBoundary("River", "Reach", "5000", "Flow Hydrograph", "1HOUR", q_wave),
+                UnsteadyBoundary("River", "Reach", "0", "Stage Hydrograph", "1HOUR", z_tail),
+            ],
+            [("River", "Reach", "5000", 500.0)],
+            UnsteadyPlan(short_id="G03BW", comp_interval="30SEC", theta=0.6, unsteady_sf_method=2),
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
     "G02": build_G02,
+    "G03": build_G03,
 }
 
 
