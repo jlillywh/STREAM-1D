@@ -110,13 +110,14 @@ def test_solve_steady_integrated_bridge():
         bridge_pier_widths=[0.5],
         bridge_num_piers=[2],
         bridge_pier_shapes=[0],
+        bridge_low_flow_methods=[1],
         bridge_weir_coeffs=[1.44],
         bridge_orifice_coeffs=[0.5]
     )
 
     result = st.solve_steady(inputs)
     assert abs(result['wsel'][2] - 3.0) < 1e-4
-    assert abs(result['wsel'][1] - 3.00247) < 0.001
+    assert abs(result['wsel'][1] - 3.002240) < 0.0005
 
 def test_steady_inputs_culvert_tier1_serialization():
     xs = st.CrossSection(100.0, [0.0, 10.0], [1.0, 1.0], [0.0], [0.035], "USCustomary")

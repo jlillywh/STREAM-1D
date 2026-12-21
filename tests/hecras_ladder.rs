@@ -5574,3 +5574,237 @@ fn audit_h2_yarnell_engines_agree_on_b04_trapezoid() {
         "H-2 Yarnell engines must match to 1e-6 ft on trapezoid: four_sec={w_four:.8}, legacy={w_legacy:.8}"
     );
 }
+
+/// Audit H-4 regression: verify HEC-RAS 7.0.2 parity within 0.01 ft under HEC-RAS factory default
+/// tolerances (`Std Step Tol = 0.01 ft`, `Critical Tol = 0.01 ft`, `Max Trials = 20`, i.e., all
+/// tolerance fields omitted / `None`), including:
+/// 1. A02 deep normal-depth boundary (`y_n = 25.5..34.8 ft >= 25 ft`),
+/// 2. A13 supercritical flow with slope breaks and C&E (supercritical secant switch at iter 10),
+/// 3. A14 mixed-flow hydraulic jump,
+/// 4. Stage B bridges (B01, B04, B06, B13) using default four-section engine (`None`).
+#[test]
+fn audit_h4_default_tolerances_a02_deep_a13_a14_and_stage_b() {
+    // 1. A02 deep normal-depth boundary (>= 25 ft depth) at default tolerances
+    let deep_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let dist = (10 - k) as f64 * 500.0;
+            let z0 = ((10.0 + 0.0002 * dist) * 10000.0).round() / 10000.0;
+            CrossSection {
+                station: dist,
+                x: vec![0.0, 100.0, 160.0, 260.0],
+                y: vec![z0 + 50.0, z0, z0, z0 + 50.0],
+                n_stations: vec![0.0],
+                n_values: vec![0.030],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let deep_cases: &[(f64, [f64; 11])] = &[
+        (18000.0, [41.2721, 41.1720, 41.0719, 40.9719, 40.8718, 40.7717, 40.6716, 40.5715, 40.4715, 40.3714, 40.2713]),
+        (24000.0, [45.8068, 45.7067, 45.6067, 45.5066, 45.4065, 45.3065, 45.2064, 45.1063, 45.0062, 44.9062, 44.8061]),
+        (30000.0, [49.7203, 49.6203, 49.5203, 49.4202, 49.3202, 49.2201, 49.1201, 49.0201, 48.9200, 48.8200, 48.7199]),
+        (36000.0, [53.1866, 53.0865, 52.9864, 52.8862, 52.7861, 52.6860, 52.5859, 52.4858, 52.3857, 52.2856, 52.1854]),
+    ];
+    for (p_idx, &(q, exp)) in deep_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = deep_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 11]);
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0002);
+        // Factory defaults: std_step_tol = None (0.01 ft), critical_tol = None (0.01 ft), max_std_step_trials = None (20)
+        let res = solve_steady(&inp);
+        assert!(res.wsel[10] - 10.0 >= 25.0, "deep A02 depth must be >= 25 ft");
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A02 deep P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+
+    // 2. A13 supercritical slope & C&E at default tolerances
+    let reach_slopes = [0.015, 0.015, 0.015, 0.030, 0.030, 0.030, 0.030, 0.012, 0.012, 0.012];
+    let reach_lens = [100.0, 100.0, 80.0, 80.0, 100.0, 120.0, 120.0, 100.0, 100.0, 100.0];
+    let widths = [24.0, 24.0, 20.0, 16.0, 14.0, 16.0, 20.0, 24.0, 26.0, 24.0, 22.0];
+    let ns = [0.015, 0.015, 0.016, 0.016, 0.015, 0.015, 0.017, 0.018, 0.018, 0.017, 0.016];
+    let ec = [
+        (0.3, 0.1), (0.3, 0.1), (0.5, 0.3), (0.5, 0.3), (0.5, 0.3),
+        (0.5, 0.3), (0.5, 0.3), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1), (0.3, 0.1),
+    ];
+    let mut dists = [0.0_f64; 11];
+    let mut inverts = [10.0_f64; 11];
+    for k in (0..10).rev() {
+        dists[k] = dists[k + 1] + reach_lens[k];
+        inverts[k] = inverts[k + 1] + reach_slopes[k] * reach_lens[k];
+    }
+    let a13_secs: Vec<CrossSection> = (0..11)
+        .map(|k| {
+            let z0 = (inverts[k] * 10000.0).round() / 10000.0;
+            let bw = widths[k];
+            let ws = 1.5 * 25.0;
+            let (exp, contr) = ec[k];
+            CrossSection {
+                station: dists[k],
+                x: vec![0.0, ws, ws + bw, 2.0 * ws + bw],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![ns[k]],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(contr),
+                coeff_expansion: Some(exp),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let a13_cases: &[(f64, [f64; 11])] = &[
+        (300.0, [31.4131, 29.9131, 28.6371, 27.6718, 25.1320, 21.8704, 18.1166, 14.4939, 13.5449, 12.4253, 11.2592]),
+        (800.0, [32.2134, 30.7136, 29.6143, 28.8752, 26.3719, 22.8940, 18.8880, 15.1432, 14.2054, 13.3412, 12.2740]),
+        (3500.0, [34.6764, 33.1780, 32.4250, 32.1609, 29.8539, 26.1186, 21.6489, 17.4573, 16.3369, 15.6596, 14.8959]),
+        (6500.0, [36.4558, 34.9574, 34.3491, 34.2357, 32.0357, 28.2657, 23.6439, 19.2678, 18.0347, 17.4013, 16.7098]),
+        (10000.0, [38.0651, 36.5651, 36.0578, 36.0297, 33.8977, 30.1175, 25.4107, 20.9208, 19.6107, 19.0076, 18.3581]),
+    ];
+    for (p_idx, &(q, exp)) in a13_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a13_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 11]);
+        inp.regime = 1;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.015);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A13 default-tol P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+    // Documented Audit H-4 stopping-band case: on A13 P3 (Q=1800) RS 720, HEC-RAS default-tol
+    // stops at iter 9 (30.4304, ERROR=0.0078 ft <= 0.01 ft), 0.0092 ft below the exact root 30.4396,
+    // while STREAM-1D converges to 30.4408 (within 0.002 ft of the exact root; logged in ROADMAP.md).
+    {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a13_secs.clone();
+        inp.flow_rate = 1800.0;
+        inp.flow_rates = Some(vec![1800.0; 11]);
+        inp.regime = 1;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.015);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        let p3_exp = [33.3169, 31.8169, 30.9036, 30.4304, 28.0145, 24.3672, 20.1021, 16.1187, 15.1084, 14.3739, 13.5011];
+        for (i, (&got, &e)) in res.wsel.iter().zip(p3_exp.iter()).enumerate() {
+            if i == 3 {
+                assert!((got - 30.4396).abs() <= 0.002, "H-4 A13 P3 RS 720 vs exact root: got {got:.4}");
+            } else {
+                assert!((got - e).abs() <= 0.01, "H-4 A13 P3 sec {i}: got {got:.4}, exp {e:.4}");
+            }
+        }
+    }
+
+    // 3. A14 mixed-flow hydraulic jump at default tolerances
+    let mut trap_slopes = vec![0.0005; 4];
+    trap_slopes.extend(std::iter::repeat_n(0.030, 6));
+    trap_slopes.extend(std::iter::repeat_n(0.0010, 10));
+    let mut trap_lens = vec![150.0; 4];
+    trap_lens.extend(std::iter::repeat_n(80.0, 6));
+    trap_lens.extend(std::iter::repeat_n(60.0, 10));
+    let mut trap_dists = vec![0.0; 21];
+    let mut trap_invs = vec![0.0_f64; 21];
+    for k in (0..20).rev() {
+        trap_dists[k] = trap_dists[k + 1] + trap_lens[k];
+        trap_invs[k] = trap_invs[k + 1] + trap_slopes[k] * trap_lens[k];
+    }
+    let a14_secs: Vec<CrossSection> = (0..21)
+        .map(|k| {
+            let z0 = (trap_invs[k] * 10000.0).round() / 10000.0;
+            let n_val = if (4..=10).contains(&k) { 0.015 } else { 0.018 };
+            let ws = 50.0;
+            CrossSection {
+                station: trap_dists[k],
+                x: vec![0.0, ws, ws + 20.0, 2.0 * ws + 20.0],
+                y: vec![z0 + 25.0, z0, z0, z0 + 25.0],
+                n_stations: vec![0.0],
+                n_values: vec![n_val],
+                unit_system: UnitSystem::USCustomary,
+                is_overbank: Some(vec![false; 4]),
+                coeff_contraction: Some(0.1),
+                coeff_expansion: Some(0.3),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let a14_cases: &[(f64, [f64; 21])] = &[
+        (600.0, [19.3366, 19.1512, 18.9300, 18.6330, 17.7564, 14.2172, 11.6803, 9.2231, 6.7960, 4.3829, 1.9763, 2.2952, 4.4721, 4.4121, 4.3521, 4.2921, 4.2321, 4.1721, 4.1122, 4.0522, 3.9915]),
+        (5000.0, [26.7139, 26.4231, 26.0725, 25.5992, 24.2049, 19.4996, 16.4586, 13.6723, 11.0052, 8.4072, 5.8548, 6.0677, 6.3494, 6.6484, 6.9689, 12.1644, 12.1045, 12.0446, 11.9847, 11.9248, 11.8594]),
+        (8000.0, [29.4972, 29.1818, 28.8017, 28.2881, 26.7411, 21.7255, 18.5445, 15.6585, 12.9117, 10.2487, 7.6413, 7.8408, 8.1046, 8.3796, 8.6719, 8.9901, 15.0514, 14.9915, 14.9316, 14.8717, 14.8063]),
+    ];
+    for (p_idx, &(q, exp)) in a14_cases.iter().enumerate() {
+        let mut inp = SteadyInputs::default();
+        inp.cross_sections = a14_secs.clone();
+        inp.flow_rate = q;
+        inp.flow_rates = Some(vec![q; 21]);
+        inp.regime = 2;
+        inp.upstream_bc_type = Some(2);
+        inp.upstream_bc_slope = Some(0.0005);
+        inp.downstream_bc_type = Some(2);
+        inp.downstream_bc_slope = Some(0.0010);
+        inp.critical_depth_method = Some(2);
+        inp.calc_critical_always = Some(true);
+        let res = solve_steady(&inp);
+        for (i, (&got, &e)) in res.wsel.iter().zip(exp.iter()).enumerate() {
+            assert!((got - e).abs() <= 0.01, "H-4 A14 default-tol P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
+        }
+    }
+
+    // 4. Stage B bridges (B01, B04, B06, B13) at default tolerances & default four-section engine
+    let strip_tols = |mut inp: SteadyInputs| -> SteadyInputs {
+        inp.std_step_tol = None;
+        inp.critical_tol = None;
+        inp.max_std_step_trials = None;
+        inp.bridge_computation_methods = None;
+        inp
+    };
+    let b01 = strip_tols(stage_b_a05_bridge_inputs(6500.0, 140.0, 184.0, 3));
+    let b01_exp = [26.9882, 26.9085, 26.8309, 23.4251, 21.9944, 23.2574, 23.0676, 22.8733, 22.6872, 22.4962];
+    for (i, (&got, &e)) in solve_steady(&b01).wsel.iter().zip(b01_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B01 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+
+    let mut b04 = strip_tols(stage_b_a05_bridge_inputs(4000.0, 140.0, 184.0, 1));
+    b04.bridge_pier_stations = Some(vec![vec![162.0]]);
+    b04.bridge_pier_stations_downstream = Some(vec![vec![162.0]]);
+    b04.bridge_pier_width_elevations = Some(vec![vec![vec![8.0, 45.0]]]);
+    b04.bridge_pier_width_values = Some(vec![vec![vec![4.0, 4.0]]]);
+    b04.bridge_yarnell_coeffs = Some(vec![0.90]);
+    let b04_exp = [23.5584, 23.4538, 23.3534, 21.4636, 20.7431, 21.2045, 21.0141, 20.8200, 20.6336, 20.4422];
+    for (i, (&got, &e)) in solve_steady(&b04).wsel.iter().zip(b04_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B04 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+
+    let cos20 = 20.0_f64.to_radians().cos();
+    let mut b13 = strip_tols(stage_b_a05_bridge_inputs_ex(
+        8500.0, 134.0, 190.0, 7, 0.0006, 10.0, 1.0, 0.032, 80.0, 28.0, 24.0, 30.0, 33.0, 0,
+    ));
+    for k in [3, 4] {
+        if let Some(ref mut ineff) = b13.cross_sections[k].ineffective_flow_areas {
+            ineff.left_blocks[0].station = 162.0 - 28.0 * cos20;
+            ineff.left_blocks[1].start = Some(162.0 + 28.0 * cos20);
+        }
+    }
+    b13.bridge_pier_drag_coeffs = Some(vec![2.0]);
+    b13.bridge_pier_shapes = Some(vec![2]);
+    b13.bridge_pier_stations = Some(vec![vec![152.0, 172.0]]);
+    b13.bridge_pier_stations_downstream = Some(vec![vec![152.0, 172.0]]);
+    b13.bridge_pier_width_elevations = Some(vec![vec![vec![0.0, 45.0], vec![0.0, 45.0]]]);
+    b13.bridge_pier_width_values = Some(vec![vec![vec![2.5, 2.5], vec![2.5, 2.5]]]);
+    b13.bridge_skew_angles = Some(vec![20.0]);
+    b13.bridge_pier_skew_angles = Some(vec![vec![10.0, 10.0]]);
+    let b13_exp = [32.1757, 32.1382, 32.1014, 30.2138, 23.0225, 24.6650, 24.4753, 24.2809, 24.0948, 23.9038];
+    for (i, (&got, &e)) in solve_steady(&b13).wsel.iter().zip(b13_exp.iter()).enumerate() {
+        assert!((got - e).abs() <= 0.01, "H-4 B13 default-tol sec {i}: got {got:.4}, exp {e:.4}");
+    }
+}
