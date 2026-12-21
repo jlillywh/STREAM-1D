@@ -1105,10 +1105,12 @@ fn smooth_minimum_energy_depth(
                 push_uniform(&mut grid, lo, z_survey_max, 40);
             }
         } else {
-            let bank_top = bank_min_elev.filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
-            if let Some(bt) = bank_top {
+            let zone_split = chan_zone_top
+                .or(bank_min_elev)
+                .filter(|&b| b > lo + 0.5 && b < z_survey_max - 0.5);
+            if let Some(bt) = zone_split {
                 push_uniform(&mut grid, lo, bt, 20);
-                push_uniform(&mut grid, bt, z_survey_max, 25);
+                push_uniform(&mut grid, bt, z_survey_max, 15);
             } else {
                 push_uniform(&mut grid, lo, z_survey_max, 25);
             }
@@ -1165,7 +1167,27 @@ fn smooth_minimum_energy_depth(
                     && e_curr <= e_prev
                     && e_curr < e_next
                 {
-                    let w_min = refine_interval(samples[k - 1].0, samples[k + 1].0);
+                    // Follow HEC-RAS CRIT_SEC's local downhill basin from `samples[k]` so a
+                    // secondary micro-dip across a local inflection inside `[k-1, k+1]` (such as
+                    // Wailupe .54* where slice 27 at 31.063 slopes downhill to 31.0929) does not
+                    // jump backward to an unrelated sub-slice dip.
+                    let w_k = samples[k].0;
+                    let half_step = (0.5 * crit_tol_m)
+                        .min(0.25 * (samples[k + 1].0 - w_k).min(w_k - samples[k - 1].0));
+                    let (ref_lo, ref_hi) = if half_step > 1e-7 {
+                        let e_r = energy(w_k + half_step);
+                        let e_l = energy(w_k - half_step);
+                        if e_r.is_finite() && e_r < e_curr {
+                            (w_k, samples[k + 1].0)
+                        } else if e_l.is_finite() && e_l < e_curr {
+                            (samples[k - 1].0, w_k)
+                        } else {
+                            (samples[k - 1].0, samples[k + 1].0)
+                        }
+                    } else {
+                        (samples[k - 1].0, samples[k + 1].0)
+                    };
+                    let w_min = refine_interval(ref_lo, ref_hi);
                     let e_min = energy(w_min);
                     if e_min.is_finite() {
                         valid_minima.push((w_min, e_min, None));
@@ -1178,7 +1200,34 @@ fn smooth_minimum_energy_depth(
             let e_plus = energy(zl + 1e-7);
             let e1 = energy(zl + cliff_h);
             let e2 = energy(zl + 2.0 * cliff_h);
-            if e0.is_finite()
+            let has_levee = table.levee_left.is_some() || table.levee_right.is_some();
+            if has_levee
+                && e_plus.is_finite()
+                && e1.is_finite()
+                && e2.is_finite()
+                && e1 < e_plus
+                && e1 < e2
+                && (e2 - e1) > 0.05 * FT_TO_M
+            {
+                // Smooth local minimum within 2*cliff_h above a levee crest followed by a sharp
+                // floodplain-bench energy jump (e.g. Wailupe 0.51 at 1.5x P3 where EG dips to
+                // 29.905 at 28.000 before jumping +0.46 ft to 30.367 at 28.010).
+                let mut low = zl + 1e-7;
+                let mut high = zl + 2.0 * cliff_h;
+                for _ in 0..40 {
+                    let third = (high - low) / 3.0;
+                    if energy(low + third) < energy(high - third) {
+                        high -= third;
+                    } else {
+                        low += third;
+                    }
+                }
+                let w_cand = 0.5 * (low + high);
+                let e_cand = energy(w_cand);
+                if e_cand.is_finite() {
+                    valid_minima.push((w_cand, e_cand, None));
+                }
+            } else if e0.is_finite()
                 && e_plus.is_finite()
                 && e1.is_finite()
                 && e2.is_finite()
@@ -2520,32 +2569,44 @@ fn solve_step_varying_flow_outcome_with_options(
 
             // Supercritical divergence escape (iter < 10, unbracketed, |de| >= 0.01 ft):
             // when |err| grows to >= 4x the best trial so far with the same sign, HEC-RAS
-            // rejects the diverging secant step and jumps from `best_w` toward the root:
-            // -30% depth when err > 0 (verified in WAILUPE .203333, .195, 1.09) or halfway
-            // toward ws_crit when err < 0 (verified in WAILUPE 0.17, .61 and CRITCREK).
+            // rejects the diverging secant step: -30% depth from `best_w` when err > 0 (verified
+            // in WAILUPE .203333, .195, 1.09), or halfway between the clamped secant target and
+            // `ws_crit` (preserving secant history) when err < 0 (verified to 0.001 ft in WAILUPE
+            // w0_75/w1_2 .821667* and w1_5 0.89).
             if !is_subcritical
                 && iter < 10
                 && (neg_bracket.is_none() || pos_bracket.is_none())
-                && prev_trial.is_some_and(|(_, err_p)| (err - err_p).abs() >= SECANT_DE_GUARD)
             {
-                if let Some((best_w, best_err, _)) = best {
-                    if err * best_err > 0.0 && err.abs() >= 4.0 * best_err.abs() {
-                        prev_trial = None;
-                        w = if err > 0.0 {
-                            (z2_min + 0.70 * (best_w - z2_min)).max(z2_min + 1e-5)
-                        } else {
-                            0.5 * (best_w + ws_crit_b)
-                        };
-                        continue;
+                if let Some((w_p, err_p)) = prev_trial {
+                    if (err - err_p).abs() >= SECANT_DE_GUARD {
+                        if let Some((best_w, best_err, _)) = best {
+                            if err * best_err > 0.0 && err.abs() >= 4.0 * best_err.abs() {
+                                if err > 0.0 {
+                                    prev_trial = None;
+                                    w = (z2_min + 0.70 * (best_w - z2_min)).max(z2_min + 1e-5);
+                                } else {
+                                    let w_sec = w - err * (w - w_p) / (err - err_p);
+                                    if iter == 9 || w_sec >= ws_crit_b {
+                                        let w_clamped = w_sec.clamp(z2_min + 1e-5, ws_crit_b);
+                                        prev_trial = Some((w, err));
+                                        w = 0.5 * (w_clamped + ws_crit_b);
+                                    } else {
+                                        prev_trial = None;
+                                        w = 0.5 * (best_w + ws_crit_b);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
             }
 
             // Supercritical iter >= 10 escape when unbracketed with err <= 0:
             // At iter == 10 jump halfway between the minimum-error trial so far (`best_w`) and
-            // `ws_crit`, and keep bisecting toward `ws_crit` until a positive-error upper bound
-            // is found or `ws_crit` is reached (verified across cc_p02, hold_1_15, hold_1_3,
-            // ex_chan1, ex_wail1/2 logs).
+            // `ws_crit`. At iter > 10, keep bisecting toward `ws_crit` when the step stalled
+            // (|de| < 0.01 ft or error worsened, e.g. w0_75 0.45), but let normal secant run when
+            // error moved meaningfully toward 0 (verified in WAILUPE w0_9 P3 RS 1.04 iter 10->11).
             if !is_subcritical
                 && err <= 0.0
                 && (neg_bracket.is_none() || pos_bracket.is_none())
@@ -2554,14 +2615,20 @@ fn solve_step_varying_flow_outcome_with_options(
                 if iter > 10 && (w - ws_crit_b).abs() <= 1e-5 {
                     break;
                 }
-                let base_w = if iter == 10 {
-                    best.map_or(w, |b| b.0).max(w).min(ws_crit_b)
-                } else {
-                    w
-                };
-                prev_trial = Some((w, err));
-                w = 0.5 * (base_w + ws_crit_b);
-                continue;
+                let secant_improving = iter > 10
+                    && prev_trial.is_some_and(|(_, err_p)| {
+                        (err - err_p).abs() >= SECANT_DE_GUARD && err > err_p
+                    });
+                if !secant_improving {
+                    let base_w = if iter == 10 {
+                        best.map_or(w, |b| b.0).max(w).min(ws_crit_b)
+                    } else {
+                        w
+                    };
+                    prev_trial = Some((w, err));
+                    w = 0.5 * (base_w + ws_crit_b);
+                    continue;
+                }
             }
 
             // Compute next trial step: 70% on Trial 0 (or after reset), secant thereafter.

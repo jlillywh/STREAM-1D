@@ -706,6 +706,40 @@ impl FourSectionBridge<'_> {
                         (w, energy(w))
                     })
                     .collect();
+                // Check for a smooth interior minimum inside the first or last sub-interval
+                // (e.g. just above `low_chord` where water contacts the bridge deck ceiling and
+                // specific energy dips before rising within one coarse grid step, as on Wailupe
+                // Bridge .595 BU at 35.06 ft vs low_chord 35.00 ft).
+                if samples.len() >= 2
+                    && samples[0].1.is_finite()
+                    && samples[1].1.is_finite()
+                    && samples[0].1 < samples[1].1
+                {
+                    let (rw, re) = refine_min(samples[0].0, samples[1].0);
+                    if rw > samples[0].0 + 1e-4
+                        && re.is_finite()
+                        && re < samples[0].1
+                        && best_smooth.is_none_or(|b| re < b.1)
+                    {
+                        best_smooth = Some((rw, re));
+                    }
+                }
+                if samples.len() >= 2 {
+                    let last = samples.len() - 1;
+                    if samples[last].1.is_finite()
+                        && samples[last - 1].1.is_finite()
+                        && samples[last].1 < samples[last - 1].1
+                    {
+                        let (rw, re) = refine_min(samples[last - 1].0, samples[last].0);
+                        if rw < samples[last].0 - 1e-4
+                            && re.is_finite()
+                            && re < samples[last].1
+                            && best_smooth.is_none_or(|b| re < b.1)
+                        {
+                            best_smooth = Some((rw, re));
+                        }
+                    }
+                }
                 for (k, &(w, e)) in samples.iter().enumerate() {
                     if e.is_finite()
                         && best_global.is_none_or(|g| e < g.1)
@@ -2736,6 +2770,16 @@ impl FourSectionBridge<'_> {
         let full_down = self.full_downstream(tailwater);
         if q_weir <= 0.0 && energy < low_energy && !full_down {
             return low_result;
+        }
+        // In HEC-RAS B_D_PR + B_D_END, if the pressure/weir upstream energy falls below the
+        // controlling critical-depth energy at Section 3 (e.g. a compound approach section whose
+        // main-channel critical depth has higher energy than the combined pressure/weir EGL, as
+        // on Wailupe 0.105 at 1.5x P1 where EG_pr = 9.86 < EG(yc = 6.57) = 9.88), B_D_PR clamps
+        // Section 3 to critical depth and B_D_END falls back to the High-Flow Energy solution.
+        let crit_two = self.critical(Section::Two, q);
+        let eg_crit_two = self.energy_grade(Section::Two, crit_two, q);
+        if energy < eg_crit_two - 1e-6 {
+            return energy_result();
         }
         // In HEC-RAS B_DRIVER, sluice-gate pressure flow (no weir flow, downstream face open)
         // only computes Section 3 upstream; when the preceding Energy pass (B_D_SS) went through

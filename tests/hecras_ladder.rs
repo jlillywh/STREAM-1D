@@ -6962,3 +6962,73 @@ fn stage_f01_wspro_lav_short_approach_and_panel_upstream() {
         }
     }
 }
+
+/// Stage F03 follow-up gate: verifies the four general HEC-RAS 7.0.2 mixed-flow / levee / bridge
+/// rules isolated from the Wailupe River scaled-flow suite:
+/// 1. High-flow bridge Pressure/Weir falls back to High-Flow Energy (`B_D_END`) when pressure/weir
+///    upstream EGL drops below Section 3's controlling critical-depth EGL (`w1_5 P1` Bridge 0.105
+///    at RS `0.12`, restoring the downstream jump at `.228571` within `0.01 ft`).
+/// 2. Supercritical `4x` divergence escape preserves secant history and averages the clamped secant
+///    target with `ws_crit` at `iter == 9` (`w0_75 P3` & `w1_2 P2` `.821667`) and when secant
+///    already reaches `ws_crit` (`w1_5 P1` `0.89`).
+/// 3. Supercritical `iter > 10` unbracketed escape lets normal secant run when error improved by
+///    `>= 0.01 ft` (`w0_9 P3` `1.04`).
+/// 4. Post-levee `CRIT_SEC` slicing uses `chan_zone_top` (20/15 slices), local downhill basin
+///    refinement (`w1_5 P3` `.54` -> `31.0929`), and the near-crest `[zl, zl + 2*cliff_h]` minimum
+///    check (`w1_5 P3` `0.51` -> `28.0000`).
+#[test]
+fn stage_f03_wailupe_bridge_pressure_energy_fallback_and_jump_edges() {
+    #[derive(serde::Deserialize)]
+    struct WCase {
+        name: String,
+        geometry: String,
+        flow_rate: f64,
+        flow_rates: Vec<f64>,
+        downstream_wsel: f64,
+        upstream_wsel: f64,
+        friction_slope_method: u8,
+        regime: u8,
+        hecras_wsel: Vec<f64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct WFix {
+        base_payloads: std::collections::HashMap<String, SteadyInputs>,
+        river_stations: std::collections::HashMap<String, Vec<String>>,
+        cases: Vec<WCase>,
+    }
+
+    let fix: WFix = serde_json::from_str(include_str!("../verification/fixtures/hecras_wailupe.json"))
+        .expect("wailupe fixture");
+
+    let checks: &[(&str, &[(&str, f64)])] = &[
+        ("w1_5_wailupe_lower_p1", &[("0.12", 0.01), (".228571", 0.01), ("0.89", 0.01)]),
+        ("w0_75_wailupe_lower_p3", &[(".821667", 0.01)]),
+        ("w1_2_wailupe_lower_p2", &[(".821667", 0.01)]),
+        ("w0_9_wailupe_lower_p3", &[("1.04", 0.01)]),
+        ("w1_5_wailupe_lower_p3", &[(".54", 0.01), (".53", 0.08), ("0.51", 0.01)]),
+    ];
+
+    for &(case_name, sec_checks) in checks {
+        let case = fix.cases.iter().find(|c| c.name == case_name).expect("case");
+        let mut payload = fix.base_payloads.get(&case.geometry).expect("geom").clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let rs = fix.river_stations.get(&case.geometry).expect("rs");
+
+        let res = solve_steady(&payload);
+        for &(station, tol) in sec_checks {
+            let idx = rs.iter().position(|s| s == station).expect("station");
+            let got = res.wsel[idx];
+            let exp = case.hecras_wsel[idx];
+            let diff = (got - exp).abs();
+            assert!(
+                diff <= tol,
+                "{case_name} RS {station} (idx {idx}): got {got:.4}, exp {exp:.4} (diff {diff:.4} > {tol:.4})"
+            );
+        }
+    }
+}
