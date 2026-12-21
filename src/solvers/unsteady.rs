@@ -212,8 +212,11 @@ impl Row {
             .sum()
     }
 
+    /// 1D cross-section Froude number `|V| / sqrt(g * D)` (`D = A / T`), as used by HEC-RAS UNET
+    /// local partial inertia (LPI) Froude reduction.
     fn froude(&self, q: f64) -> f64 {
-        (q * q * self.momentum_factor() * self.top_width / (G_METRIC * self.area().powi(2))).sqrt()
+        let a = self.area();
+        (q * q * self.top_width / (G_METRIC * a * a * a)).sqrt()
     }
 
     /// Velocity head per Q².
@@ -616,7 +619,7 @@ impl Model {
         };
         let outside = side.storage.map_or(side.outside, |s| x[2 * self.nodes() + s] / FT_TO_M);
         let feet = |v: [f64; 2]| v.map(|z| z / FT_TO_M);
-        let (weir, gates) = side.segment.flow(feet(level), feet(driving), outside);
+        let (weir, gates) = side.segment.unsteady_flow(feet(level), feet(driving), outside);
         (weir + gates) * CFS_TO_CMS
     }
 
@@ -767,7 +770,12 @@ impl Model {
         let (flux_old, push_old) = if theta < 1.0 { forces(&old, q_old, z_old) } else { (0.0, 0.0) };
         let storage = weighted(&new, momentum_lengths, |r| r.conveyance) * 0.5 * (q[0] + q[1] - q_old[0] - q_old[1]) / step.dt;
         let inertia = if step.damped { self.inertia(&new, q) } else { 1.0 };
-        out.push(inertia * (storage + theta * flux + (1.0 - theta) * flux_old) + theta * push + (1.0 - theta) * push_old);
+        let inertia_old = if step.damped && theta < 1.0 { self.inertia(&old, q_old) } else { inertia };
+        out.push(
+            inertia * storage
+                + theta * (inertia * flux + push)
+                + (1.0 - theta) * (inertia_old * flux_old + push_old),
+        );
     }
 
     /// Share of the inertia terms that counts, which falls to nothing at critical flow.

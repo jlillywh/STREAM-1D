@@ -103,16 +103,37 @@ pub(crate) fn distances(inputs: &SteadyInputs, side: i32) -> Vec<(usize, f64)> {
 
 /// Flow (cfs) over a straight piece of crest of `length`, with the crest, the river level and the
 /// other side's level at both ends, in feet. Positive out of the river.
-///
-/// Matches HEC-RAS UNET: flow direction is governed by the segment-average water levels
-/// (`0.5*(river[0] + river[1])` vs `outside`) and submergence reduction is evaluated from the
-/// wetted-midpoint headwater/tailwater ratio rather than splitting across a zero-head crossing.
 fn piece_flow(coeff: f64, crest: Crest, length: f64, z: [f64; 2], river: [f64; 2], outside: f64) -> f64 {
+    // Where the levels cross, the flow turns.
+    let (a, b) = (river[0] - outside, river[1] - outside);
+    if a * b < 0.0 {
+        let t = a / (a - b);
+        let zm = z[0] + t * (z[1] - z[0]);
+        return piece_flow(coeff, crest, t * length, [z[0], zm], [river[0], outside], outside)
+            + piece_flow(coeff, crest, (1.0 - t) * length, [zm, z[1]], [outside, river[1]], outside);
+    }
+    if a + b < 0.0 {
+        return -one_way(coeff, crest, length, z, [outside; 2], river);
+    }
+    one_way(coeff, crest, length, z, river, [outside; 2])
+}
+
+/// Flow (cfs) over a straight piece of crest under HEC-RAS UNET's segment-averaged submergence
+/// convention: flow direction follows `0.5 * (river[0] + river[1]) - outside` and submergence is
+/// evaluated from the wetted-midpoint headwater/tailwater ratio across the segment.
+fn piece_flow_unsteady(
+    coeff: f64,
+    crest: Crest,
+    length: f64,
+    z: [f64; 2],
+    river: [f64; 2],
+    outside: f64,
+) -> f64 {
     let river_avg = 0.5 * (river[0] + river[1]);
     if river_avg < outside {
-        -one_way(coeff, crest, length, z, [outside; 2], river)
+        -one_way_segment_submergence(coeff, crest, length, z, [outside; 2], river)
     } else {
-        one_way(coeff, crest, length, z, river, [outside; 2])
+        one_way_segment_submergence(coeff, crest, length, z, river, [outside; 2])
     }
 }
 
@@ -125,6 +146,44 @@ fn one_way(coeff: f64, crest: Crest, length: f64, z: [f64; 2], high: [f64; 2], l
         return 0.0;
     }
     // Dry ends are cut off.
+    let cut = |dry: f64, wet: f64| if dry < 0.0 { dry / (dry - wet) } else { 0.0 };
+    let (start, end) = (cut(h0, h1), 1.0 - cut(h1, h0));
+    let drowned = low[0].max(low[1]) > z[0].min(z[1]);
+    let parts = if drowned || crest.shape == 1 { 8 } else { 1 };
+    let mut q = 0.0;
+    for k in 0..parts {
+        let at = |k: usize| start + (end - start) * k as f64 / parts as f64;
+        let (t0, t1) = (at(k), at(k + 1));
+        let (h0, h1) = (head(t0).max(0.0), head(t1).max(0.0));
+        let power = if (h1 - h0).abs() > 1e-6 {
+            0.4 * (h1.powf(2.5) - h0.powf(2.5)) / (h1 - h0)
+        } else {
+            (0.5 * (h0 + h1)).powf(1.5)
+        };
+        let t = 0.5 * (t0 + t1);
+        let mean = 0.5 * (h0 + h1);
+        let submergence = if mean > 1e-9 { (mix(low, t) - mix(z, t)) / mean } else { 0.0 };
+        q += coeff * (t1 - t0) * length * power * crest.factor(mean, submergence);
+    }
+    q
+}
+
+/// Flow from `high` to `low` over a straight piece of crest with a single wetted-midpoint
+/// submergence ratio (matching HEC-RAS UNET lateral-weir submergence).
+fn one_way_segment_submergence(
+    coeff: f64,
+    crest: Crest,
+    length: f64,
+    z: [f64; 2],
+    high: [f64; 2],
+    low: [f64; 2],
+) -> f64 {
+    let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
+    let head = |t: f64| mix(high, t) - mix(z, t);
+    let (h0, h1) = (head(0.0), head(1.0));
+    if h0.max(h1) <= 0.0 {
+        return 0.0;
+    }
     let cut = |dry: f64, wet: f64| if dry < 0.0 { dry / (dry - wet) } else { 0.0 };
     let (start, end) = (cut(h0, h1), 1.0 - cut(h1, h0));
     let parts = if crest.shape == 1 { 8 } else { 1 };
@@ -166,13 +225,29 @@ impl Segment {
     /// Weir and gate flow (cfs) out of the river. `level` and `driving` are the water level and
     /// the level that drives the flow at both sections, `outside` is the level beyond (ft).
     pub(crate) fn flow(&self, level: [f64; 2], driving: [f64; 2], outside: f64) -> (f64, f64) {
+        self.flow_with(level, driving, outside, piece_flow)
+    }
+
+    /// Same as `flow`, using HEC-RAS UNET's segment-averaged submergence convention for unsteady
+    /// lateral exchange with storage areas.
+    pub(crate) fn unsteady_flow(&self, level: [f64; 2], driving: [f64; 2], outside: f64) -> (f64, f64) {
+        self.flow_with(level, driving, outside, piece_flow_unsteady)
+    }
+
+    fn flow_with(
+        &self,
+        level: [f64; 2],
+        driving: [f64; 2],
+        outside: f64,
+        weir_fn: fn(f64, Crest, f64, [f64; 2], [f64; 2], f64) -> f64,
+    ) -> (f64, f64) {
         let mix = |v: [f64; 2], t: f64| v[0] + t * (v[1] - v[0]);
         let weir = self
             .pieces
             .iter()
             .map(|(t, length, z)| {
                 let river = [mix(driving, t[0]), mix(driving, t[1])];
-                piece_flow(self.coeff, self.crest, *length, *z, river, outside)
+                weir_fn(self.coeff, self.crest, *length, *z, river, outside)
             })
             .sum();
         let gates = self

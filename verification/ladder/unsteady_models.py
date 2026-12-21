@@ -1239,6 +1239,98 @@ def build_G06() -> list[Path]:
     return out
 
 
+def build_G07() -> list[Path]:
+    """G07: Mixed-flow unsteady (LPI / Froude reduction) with moving hydraulic jumps."""
+    out: list[Path] = []
+    lb, rb, w, height, n_val = 40.0, 80.0, 120.0, 20.0, 0.025
+
+    def make_profile_xs(stations: Sequence[int], beds: Sequence[float]) -> list[CrossSection]:
+        secs: list[CrossSection] = []
+        for i, (rm, bed) in enumerate(zip(stations, beds)):
+            dx = float(stations[i] - stations[i + 1]) if i + 1 < len(stations) else 0.0
+            secs.append(
+                CrossSection(
+                    rm=f"{rm}",
+                    lengths=(dx, dx, dx),
+                    sta_elev=[(0.0, bed + height), (lb, bed), (rb, bed), (w, bed + height)],
+                    mann=[(0.0, n_val), (lb, n_val), (rb, n_val)],
+                    banks=(lb, rb),
+                    exp_contr=(0.0, 0.0),
+                )
+            )
+        return secs
+
+    # 1. Mild (0.0008) -> Steep (0.012, Fr > 1.3) -> Mild (0.0008), 31 sections @ 100 ft, theta=1.0
+    sta1 = [3000 - 100 * i for i in range(31)]
+    beds1 = [0.0] * 31
+    beds1[-1] = 10.0
+    for i in range(29, -1, -1):
+        s = 0.0008 if sta1[i] <= 1100 else (0.012 if sta1[i] <= 2100 else 0.0008)
+        beds1[i] = round(beds1[i + 1] + 100.0 * s, 4)
+    q1 = _raised_cosine_wave(200.0, 1500.0, hours=24, t_start=2, t_end=14)
+    out.append(
+        write_unsteady_project(
+            "lad_G07_mild_steep_mild",
+            "G07M",
+            make_profile_xs(sta1, beds1),
+            [
+                UnsteadyBoundary("River", "Reach", "3000", "Flow Hydrograph", "1HOUR", q1),
+                UnsteadyBoundary("River", "Reach", "0", "Friction Slope", slope=0.0008),
+            ],
+            [("River", "Reach", "3000", 200.0)],
+            UnsteadyPlan(
+                short_id="G07M",
+                comp_interval="30SEC",
+                theta=1.0,
+                unsteady_sf_method=2,
+                steady_sf_method=2,
+                ztol=0.001,
+                warmup_steps=60,
+                dt_ic=0.05,
+                mixed_flow=True,
+                froude_limit=1.0,
+                froude_power=10,
+            ),
+        )
+    )
+
+    # 2. Steep (0.012, Fr > 1.3) -> Mild (0.0005) with rising/falling tailwater pushing jump up & down, theta=0.6
+    sta2 = [3000 - 200 * i for i in range(16)]
+    beds2 = [0.0] * 16
+    beds2[-1] = 10.0
+    for i in range(14, -1, -1):
+        s = 0.0005 if sta2[i] <= 1600 else 0.012
+        beds2[i] = round(beds2[i + 1] + 200.0 * s, 4)
+    q2 = _raised_cosine_wave(300.0, 1200.0, hours=24, t_start=2, t_end=14)
+    z2 = _raised_cosine_wave(13.0, 18.5, hours=24, t_start=6, t_end=18)
+    out.append(
+        write_unsteady_project(
+            "lad_G07_steep_jump_tailwater",
+            "G07T",
+            make_profile_xs(sta2, beds2),
+            [
+                UnsteadyBoundary("River", "Reach", "3000", "Flow Hydrograph", "1HOUR", q2),
+                UnsteadyBoundary("River", "Reach", "0", "Stage Hydrograph", "1HOUR", z2),
+            ],
+            [("River", "Reach", "3000", 300.0)],
+            UnsteadyPlan(
+                short_id="G07T",
+                comp_interval="30SEC",
+                theta=0.6,
+                unsteady_sf_method=2,
+                steady_sf_method=2,
+                ztol=0.001,
+                warmup_steps=60,
+                dt_ic=0.05,
+                mixed_flow=True,
+                froude_limit=1.0,
+                froude_power=10,
+            ),
+        )
+    )
+    return out
+
+
 BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G01": build_G01,
     "G02": build_G02,
@@ -1246,6 +1338,7 @@ BUILDERS: dict[str, Callable[[], list[Path]]] = {
     "G04": build_G04,
     "G05": build_G05,
     "G06": build_G06,
+    "G07": build_G07,
 }
 
 
