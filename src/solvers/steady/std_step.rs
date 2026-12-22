@@ -1,0 +1,515 @@
+//! HEC-RAS `STD_REAL` trial sequence (standard step), moved out of
+//! `solve_step_varying_flow_outcome_with_options` unchanged so that other solvers (the four-section
+//! bridge) can reuse it. Behavior is bit-identical to the former inline closure; see
+//! docs/development/BRIDGE_STDSTEP_LATTICE_PLAN.md, step 1.
+
+use super::*;
+
+/// Everything the trial loop reads from the surrounding step besides the trial evaluator.
+pub(super) struct StdRealEnv<'a> {
+    pub z2_min: f64,
+    pub tols: StepTolerances,
+    pub is_subcritical: bool,
+    pub d_prev: f64,
+    pub has_ineff_override: bool,
+    pub y1: f64,
+    pub ws_crit: f64,
+    /// HEC-RAS `WSCHECK` fallback for a minimum-error trial.
+    pub minimum_error_fallback:
+        &'a dyn Fn(f64, f64, Option<(f64, f64)>, Option<(f64, f64)>, Option<f64>, f64, f64) -> StepOutcome,
+}
+
+/// Runs the `STD_REAL` trials. `eval_branch(y2)` returns `(WS_computed - WS_assumed, friction slope)`
+/// for the assumed level `y2`, or `None` when the section has no flow area there.
+pub(super) fn std_real_trials(
+    env: &StdRealEnv<'_>,
+    eval_branch: &dyn Fn(f64) -> Option<(f64, f64)>,
+    w_start: f64,
+    lower_bound: f64,
+    upper_bound: Option<f64>,
+    ws_crit_b: f64,
+) -> Option<StepOutcome> {
+    let StdRealEnv {
+        z2_min,
+        tols,
+        is_subcritical,
+        d_prev,
+        has_ineff_override,
+        y1: _y1,
+        ws_crit: _ws_crit,
+        minimum_error_fallback,
+    } = *env;
+    let yc_b = (ws_crit_b - z2_min).max(0.0);
+    // Hardcoded 0.01 ft secant denominator guard verified in both default (0.01 ft) and tight
+    // (0.0001 ft) HEC-RAS 7.0.2 level-6 logs.
+    const SECANT_DE_GUARD: f64 = HEC_SECANT_DE_GUARD_M;
+
+    let mut w = w_start;
+    let mut prev_trial: Option<(f64, f64)> = None;
+    let mut best: Option<(f64, f64, f64)> = None;
+    let mut last_sf: Option<f64> = None;
+    let mut neg_bracket: Option<(f64, f64)> = None;
+    let mut pos_bracket: Option<(f64, f64)> = None;
+    let mut crit_hits: usize = 0;
+    let mut sup_crit_hits: usize = 0;
+    let mut probe_stage: u8 = 0;
+
+    for iter in 0..=tols.max_trials {
+        // Ensure the trial elevation has wet area (e.g. V-bed, or ineffective/blocked zone
+        // covering the entire width below a trigger elevation).
+        let eval = match eval_branch(w) {
+            Some(v) => Some(v),
+            None => {
+                let mut w_wet = w;
+                let mut found = None;
+                let max_bumps = if is_subcritical { 400 } else { 12 };
+                for _ in 0..max_bumps {
+                    if is_subcritical {
+                        w_wet += 0.05;
+                    } else {
+                        let d = (w_wet - z2_min).max(1e-5);
+                        w_wet = (z2_min + d * 10.0).min(ws_crit_b - 1e-5);
+                    }
+                    if let Some(v) = eval_branch(w_wet) {
+                        w = w_wet;
+                        found = Some(v);
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        let Some((err, sf)) = eval else {
+            break;
+        };
+        last_sf = Some(sf);
+
+        let ws_comp = w + err;
+        if ws_comp > z2_min + 1e-5 || best.is_none() {
+            if best.is_none_or(|b| err.abs() < b.1.abs()) {
+                best = Some((w, err, sf));
+            }
+        }
+        if is_subcritical {
+            // Subcritical residual decreases with WSEL: err > 0 is lower bound, err < 0 is upper bound.
+            if err > 0.0 && pos_bracket.is_none_or(|b| w > b.0) {
+                pos_bracket = Some((w, err));
+            } else if err < 0.0 && neg_bracket.is_none_or(|b| w < b.0) {
+                neg_bracket = Some((w, err));
+            }
+        } else {
+            // Supercritical residual increases with WSEL: err < 0 is lower bound, err > 0 is upper bound.
+            if err < 0.0 && neg_bracket.is_none_or(|b| w > b.0) {
+                neg_bracket = Some((w, err));
+            } else if err > 0.0 && pos_bracket.is_none_or(|b| w < b.0) {
+                pos_bracket = Some((w, err));
+            }
+        }
+
+        // Stopping check: |WS_calc - WS_assumed| <= std_step_tol.
+        if err.abs() <= tols.std_step_tol {
+            if !is_subcritical {
+                // Supercritical stops immediately and reports WS_assumed, provided the
+                // trial is strictly below critical depth (or computed WSEL <= ws_crit_b).
+                if (w < ws_crit_b - 1e-5 || ws_comp <= ws_crit_b + 1e-6)
+                    && w <= ws_crit_b + 1e-6
+                    && w > z2_min + 1e-5
+                {
+                    return Some(StepOutcome {
+                        wsel: w,
+                        case: StandardStepCase::Balanced,
+                        sf: Some(sf),
+                        err: err.abs(),
+                    });
+                }
+            } else if ws_comp >= lower_bound - 1e-6
+                && upper_bound.is_none_or(|u| ws_comp <= u + 1e-6)
+            {
+                // Subcritical performs one final evaluation at WS_calc and reports WS_calc.
+                match eval_branch(ws_comp) {
+                    Some((err_f, sf_f)) if err_f.abs() <= tols.std_step_tol => {
+                        return Some(StepOutcome {
+                            wsel: ws_comp,
+                            case: StandardStepCase::Balanced,
+                            sf: Some(sf_f),
+                            err: err_f.abs(),
+                        });
+                    }
+                    Some((err_f, sf_f)) => {
+                        // Discontinuity jump between w and ws_comp: do not accept yet.
+                        if ws_comp + err_f > z2_min + 1e-5
+                            && best.is_none_or(|b| err_f.abs() < b.1.abs())
+                        {
+                            best = Some((ws_comp, err_f, sf_f));
+                        }
+                        prev_trial = Some((w, err));
+                        w = ws_comp;
+                        continue;
+                    }
+                    None => {
+                        return Some(StepOutcome {
+                            wsel: ws_comp,
+                            case: StandardStepCase::Balanced,
+                            sf: Some(sf),
+                            err: err.abs(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if iter == tols.max_trials {
+            break;
+        }
+
+        // Subcritical critical-depth probes (+0.20*yc and +0.40*yc) after hitting the floor
+        // twice with negative error, matching STD_REAL logs before defaulting to critical.
+        if is_subcritical && !has_ineff_override {
+            if probe_stage == 0 && (w - lower_bound).abs() <= 1e-5 && err < 0.0 {
+                crit_hits += 1;
+                if crit_hits >= 2 {
+                    // HEC-RAS checks ws_crit + std_step_tol when |err| <= std_step_tol at
+                    // ws_crit (verified in hold_1_3 RS 11.4 and mx_q50 RS 6.5 logs).
+                    if err.abs() <= tols.std_step_tol {
+                        let w_bump = lower_bound + tols.std_step_tol;
+                        if upper_bound.is_none_or(|u| w_bump <= u + 1e-6) {
+                            if let Some((err_b, sf_b)) = eval_branch(w_bump) {
+                                if err_b.abs() <= tols.std_step_tol {
+                                    return Some(StepOutcome {
+                                        wsel: w_bump,
+                                        case: StandardStepCase::Balanced,
+                                        sf: Some(sf_b),
+                                        err: err_b.abs(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    probe_stage = 1;
+                    prev_trial = None;
+                    let delta = (0.20 * yc_b).max(0.2 * FT_TO_M);
+                    w = lower_bound + delta;
+                    if let Some(cap) = upper_bound {
+                        w = w.min(cap);
+                    }
+                    continue;
+                }
+            } else if probe_stage == 1 {
+                if err >= 0.0 {
+                    probe_stage = 3;
+                } else {
+                    probe_stage = 2;
+                    prev_trial = None;
+                    let delta = (0.40 * yc_b).max(0.4 * FT_TO_M);
+                    w = lower_bound + delta;
+                    if let Some(cap) = upper_bound {
+                        w = w.min(cap);
+                    }
+                    continue;
+                }
+            } else if probe_stage == 2 {
+                if err >= 0.0 {
+                    probe_stage = 3;
+                } else {
+                    return Some(StepOutcome {
+                        wsel: ws_crit_b,
+                        case: StandardStepCase::CriticalDepth,
+                        sf: eval_branch(ws_crit_b).map(|(_, sf)| sf),
+                        err: err.abs(),
+                    });
+                }
+            }
+        } else if is_subcritical && has_ineff_override && (w - lower_bound).abs() <= 1e-5 && err < 0.0 {
+            // Legacy bridge ineffective-override floor at y1: accept y1 when nearly balanced.
+            if err.abs() < 0.05 {
+                return Some(StepOutcome {
+                    wsel: w,
+                    case: StandardStepCase::Balanced,
+                    sf: Some(sf),
+                    err: err.abs(),
+                });
+            }
+        }
+
+        let valid_bracket = match (neg_bracket, pos_bracket) {
+            (Some((wn, _)), Some((wp, _))) if is_subcritical && wp < wn => Some((wp, wn)),
+            (Some((wn, _)), Some((wp, _))) if !is_subcritical && wn < wp => Some((wn, wp)),
+            _ => None,
+        };
+
+        // Supercritical below-bed computed WSEL (`ws_comp < z2_min`, physically impossible
+        // negative depth): HEC-RAS discards the blow-up secant slope and resets secant
+        // history. On the first downward excursions (iter <= 3) it backs up 70% toward the
+        // previous trial (verified in CRITCREK.LOG and WAILUPE.LOG RS .475714* Pass 2 I=3);
+        // for iter > 3 it bisects the bracket when bracketed (WAILUPE.LOG Pass 3 I=4) or
+        // climbs upward by 10% of current depth when unbracketed.
+        if !is_subcritical && iter < 10 && ws_comp < z2_min {
+            let w_next = if iter <= 3 && prev_trial.is_some_and(|(w_p, _)| w < w_p) {
+                let (w_p, _) = prev_trial.unwrap();
+                w + 0.7 * (w_p - w)
+            } else if let Some((b_lo, b_hi)) = valid_bracket {
+                0.5 * (b_lo + b_hi)
+            } else {
+                (w + 0.10 * (w - z2_min)).min(ws_crit_b)
+            };
+            prev_trial = None;
+            w = w_next.clamp(z2_min + 1e-5, ws_crit_b);
+            continue;
+        }
+
+        // Supercritical divergence escape (iter < 10, unbracketed):
+        // when |err| grows to >= 4x the best trial so far with the same sign, HEC-RAS
+        // rejects the diverging step:
+        // - err > 0: jump downward to 70% of the damped depth above bed (even when |de| < 0.01
+        //   ft, verified to 0.0006 ft in WAILUPE w0_75 P3 RS 1.09* iter 8->9: 103.0806 vs
+        //   103.08, plus .203333, .195).
+        // - err < 0 (requires |de| >= 0.01 ft): halfway between the clamped secant target and
+        //   `ws_crit` (preserving secant history) when iter == 9 or w_sec >= ws_crit, else
+        //   halfway between `best_w` and `ws_crit` (verified to 0.001 ft in WAILUPE w0_75/w1_2
+        //   .821667* and w1_5 0.89).
+        if !is_subcritical
+            && iter < 10
+            && (neg_bracket.is_none() || pos_bracket.is_none())
+        {
+            if let Some((best_w, best_err, _)) = best {
+                if err * best_err > 0.0 && err.abs() >= 4.0 * best_err.abs() {
+                    if err > 0.0 {
+                        prev_trial = None;
+                        let w_damped = w + 0.7 * err;
+                        w = (z2_min + 0.70 * (w_damped - z2_min)).max(z2_min + 1e-5);
+                        continue;
+                    } else if let Some((w_p, err_p)) = prev_trial {
+                        if (err - err_p).abs() >= SECANT_DE_GUARD {
+                            let w_sec = w - err * (w - w_p) / (err - err_p);
+                            if iter == 9 || w_sec >= ws_crit_b {
+                                let w_clamped = w_sec.clamp(z2_min + 1e-5, ws_crit_b);
+                                prev_trial = Some((w, err));
+                                w = 0.5 * (w_clamped + ws_crit_b);
+                            } else {
+                                prev_trial = None;
+                                w = 0.5 * (best_w + ws_crit_b);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Supercritical iter >= 10 escape when unbracketed with err <= 0:
+        // At iter == 10 jump halfway between the minimum-error trial so far (`best_w`) and
+        // `ws_crit`. At iter > 10, keep bisecting toward `ws_crit` when the step stalled
+        // (|de| < 0.01 ft or error worsened, e.g. w0_75 0.45), but let normal secant run when
+        // error moved meaningfully toward 0 (verified in WAILUPE w0_9 P3 RS 1.04 iter 10->11).
+        if !is_subcritical
+            && err <= 0.0
+            && (neg_bracket.is_none() || pos_bracket.is_none())
+            && iter >= 10
+        {
+            if iter > 10 && (w - ws_crit_b).abs() <= 1e-5 {
+                break;
+            }
+            let secant_improving = iter > 10
+                && prev_trial.is_some_and(|(_, err_p)| {
+                    (err - err_p).abs() >= SECANT_DE_GUARD && err > err_p
+                });
+            if !secant_improving {
+                let base_w = if iter == 10 {
+                    best.map_or(w, |b| b.0).max(w).min(ws_crit_b)
+                } else {
+                    w
+                };
+                prev_trial = Some((w, err));
+                w = 0.5 * (base_w + ws_crit_b);
+                continue;
+            }
+        }
+
+        // Compute next trial step: 70% on Trial 0 (or after reset), secant thereafter.
+        // In supercritical, after the iter == 10 jump brackets the root, HEC-RAS alternates
+        // bisection on even trials (iter = 12, 14, ...) and secant on odd trials (13, 15, ...).
+        let dw = if !is_subcritical
+            && iter >= 12
+            && iter % 2 == 0
+            && valid_bracket.is_some()
+        {
+            let (b_lo, b_hi) = valid_bracket.unwrap();
+            0.5 * (b_lo + b_hi) - w
+        } else if let Some((w_p, err_p)) = prev_trial {
+            let dw_prev = w - w_p;
+            let de = err - err_p;
+            let de_min = if iter < 10
+                || (valid_bracket.is_none() && (iter == 10 || is_subcritical))
+            {
+                SECANT_DE_GUARD
+            } else {
+                1e-7
+            };
+            let mut step = if is_subcritical
+                && iter >= 11
+                && valid_bracket.is_none()
+                && ws_comp < lower_bound
+                && dw_prev * de > 0.0
+            {
+                // Computed WSEL dropped below critical depth across a levee/hump with
+                // wrong-sign secant slope (verified in WAILUPE.LOG RS .433333* I=11 -> 20.55):
+                // step downward toward critical depth instead of bouncing back upward.
+                0.5 * (lower_bound - w)
+            } else {
+                let base = if de.abs() >= de_min && dw_prev.abs() >= 1e-9 {
+                    -err * dw_prev / de
+                } else {
+                    0.7 * err
+                };
+                if is_subcritical && iter >= 10 && valid_bracket.is_none() {
+                    // HEC-RAS Phase 2 subcritical probe (iter >= 10, unbracketed):
+                    // add err.signum() * 0.10 ft to the normal step (0.7*err when
+                    // |de| < 0.01 ft, secant when |de| >= 0.01 ft), verified to <=0.005 ft
+                    // across WAILUPE.LOG RS .595/.6*, .322857*, .433333*, 0.09, and 1.175.
+                    base + err.signum() * (0.10 * FT_TO_M)
+                } else {
+                    base
+                }
+            };
+            // If a sign-change bracket is known and the step jumps outside it, bisect.
+            // At the Phase 1 -> Phase 2 handoff (iter == 10 in supercritical), HEC-RAS takes
+            // the secant step before starting bracketed alternation at iter >= 11 (verified in
+            // WAILUPE.LOG RS .475714* I=10 -> 23.88).
+            if is_subcritical || iter != 10 {
+                if let Some((b_lo, b_hi)) = valid_bracket {
+                    let cand = w + step;
+                    if (b_hi - b_lo) > 1e-9 && (cand <= b_lo || cand >= b_hi) {
+                        step = 0.5 * (b_lo + b_hi) - w;
+                    }
+                }
+            }
+            let max_jump = (2.0 * d_prev).max(5.0);
+            if step.abs() > max_jump {
+                step = step.signum() * max_jump;
+            }
+            step
+        } else {
+            let mut step = 0.7 * err;
+            if iter == 0 && d_prev > 1e-6 {
+                let max_step = 0.14 * d_prev;
+                step = step.clamp(-max_step, max_step);
+            }
+            step
+        };
+
+        let mut w_next = w + dw;
+        if is_subcritical {
+            if w_next < lower_bound {
+                w_next = lower_bound;
+            }
+            if let Some(cap) = upper_bound {
+                if w_next > cap {
+                    w_next = cap;
+                }
+            }
+        } else {
+            if w_next >= ws_crit_b {
+                if iter <= 10 && (w - ws_crit_b).abs() <= 1e-5 {
+                    sup_crit_hits += 1;
+                    if sup_crit_hits <= 4 {
+                        // Probe progressively below ws_crit (ws_crit + std_step_tol - 0.05*k*yc,
+                        // k=1..4), verified across WAILUPE and CRITCREK level-6 logs to 0.0001 ft.
+                        let probe_d = if yc_b > 1e-6 { yc_b } else { d_prev };
+                        w_next = (ws_crit_b + tols.std_step_tol
+                            - 0.05 * (sup_crit_hits as f64) * probe_d)
+                            .max(z2_min + 1e-5);
+                    } else {
+                        w_next = ws_crit_b;
+                    }
+                } else {
+                    w_next = ws_crit_b;
+                }
+            }
+            // Supercritical iter == 10 escape when err > 0 and unbracketed: reduce trial
+            // depth by 30% (verified across 13 WAILUPE P1/P2 sections, including 0.70*0.95*yc
+            // when iter == 10 probed from ws_crit).
+            if iter == 10
+                && err > 0.0
+                && (neg_bracket.is_none() || pos_bracket.is_none())
+            {
+                w_next = (z2_min + 0.70 * (w_next - z2_min)).max(z2_min + 1e-5);
+            }
+            if w_next <= z2_min + 1e-5 {
+                // HEC-RAS clamps below-bed supercritical trials to halfway between bed and
+                // critical depth (verified in WAILUPE.LOG RS .58 I=3 and RS .475714* I=3/4).
+                w_next = (0.5 * (ws_crit_b + z2_min)).max(z2_min + 1e-5);
+            }
+        }
+
+        prev_trial = Some((w, err));
+        w = w_next;
+    }
+
+    let (best_w, best_err, best_sf) = best?;
+    let ws_comp = best_w + best_err;
+    Some(minimum_error_fallback(
+        best_w,
+        best_err,
+        eval_branch(ws_comp),
+        eval_branch(ws_crit_b),
+        last_sf.or(Some(best_sf)),
+        ws_crit_b,
+        lower_bound,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with<'a>(
+        fallback: &'a dyn Fn(f64, f64, Option<(f64, f64)>, Option<(f64, f64)>, Option<f64>, f64, f64) -> StepOutcome,
+    ) -> StdRealEnv<'a> {
+        StdRealEnv {
+            z2_min: 0.0,
+            tols: StepTolerances::default(),
+            is_subcritical: true,
+            d_prev: 2.0,
+            has_ineff_override: false,
+            y1: 2.0,
+            ws_crit: 1.0,
+            minimum_error_fallback: fallback,
+        }
+    }
+
+    fn never_used(_: f64, _: f64, _: Option<(f64, f64)>, _: Option<(f64, f64)>, _: Option<f64>, _: f64, _: f64) -> StepOutcome {
+        panic!("the minimum-error fallback must not run when the trials balance")
+    }
+
+    /// A flat energy balance with the computed level 5.0 m above the bed: the trials must stop
+    /// within the standard-step tolerance of the root.
+    #[test]
+    fn linear_error_balances_at_the_root() {
+        let env = env_with(&never_used);
+        let eval = |w: f64| Some((5.0 - w, 0.001));
+        let out = std_real_trials(&env, &eval, 2.0, 1.0, None, 1.0).expect("outcome");
+        assert!(matches!(out.case, StandardStepCase::Balanced), "{:?}", out.case);
+        assert!((out.wsel - 5.0).abs() <= env.tols.std_step_tol, "wsel {}", out.wsel);
+    }
+
+    /// A curved error function with a second, far root: the trials stay on the near root.
+    #[test]
+    fn curved_error_stays_on_the_near_root() {
+        let env = env_with(&never_used);
+        let eval = |w: f64| Some((4.0 - w + 0.05 * (w - 4.0) * (w - 4.0), 0.001));
+        let out = std_real_trials(&env, &eval, 2.0, 1.0, None, 1.0).expect("outcome");
+        assert!(matches!(out.case, StandardStepCase::Balanced), "{:?}", out.case);
+        assert!((out.wsel - 4.0).abs() <= env.tols.std_step_tol, "wsel {}", out.wsel);
+    }
+
+    /// The same inputs always give the same trial result (no hidden state between calls).
+    #[test]
+    fn trials_are_deterministic() {
+        let env = env_with(&never_used);
+        let eval = |w: f64| Some((3.7 - w, 0.002));
+        let a = std_real_trials(&env, &eval, 2.0, 1.0, None, 1.0).expect("a");
+        let b = std_real_trials(&env, &eval, 2.0, 1.0, None, 1.0).expect("b");
+        assert_eq!(a.wsel.to_bits(), b.wsel.to_bits());
+        assert_eq!(a.err.to_bits(), b.err.to_bits());
+    }
+}
