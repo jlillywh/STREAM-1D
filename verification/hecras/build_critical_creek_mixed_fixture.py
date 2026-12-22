@@ -94,6 +94,9 @@ def build_fixture(base_dir, out_path):
         p["friction_slope_method"] = fric
         p["regime"] = regime
         p["upstream_wsel"] = float(levels[0])
+        plan_tols = csp.plan_tolerances(plan_path)
+        if plan_tols.get("calc_critical_always"):
+            p["calc_critical_always"] = True
 
         if geom_key not in base_payloads:
             base_payloads[geom_key] = round_floats(p, 6)

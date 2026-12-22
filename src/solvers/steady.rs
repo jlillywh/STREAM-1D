@@ -2394,7 +2394,7 @@ fn solve_step_varying_flow_outcome_with_options(
     });
     let w0 = if is_subcritical {
         let mut w = sf_proj.map_or(depth_proj, |sp| depth_proj.max(sp));
-        if !has_ineff_override && yc2 > 0.0 && (tols.calc_critical_always || depth_proj <= ws_crit) {
+        if !has_ineff_override && yc2 > 0.0 && (tols.calc_critical_always || w <= ws_crit) {
             w = w.max(ws_crit + 0.05 * yc2);
         }
         w = w.max(subcritical_floor);
@@ -2510,7 +2510,7 @@ fn solve_step_varying_flow_outcome_with_options(
                     let mut ws0 = sf_p.map_or(depth_proj, |sp| depth_proj.max(sp));
                     if !has_ineff_override
                         && yc2 > 0.0
-                        && (tols.calc_critical_always || depth_proj <= ws_crit)
+                        && (tols.calc_critical_always || ws0 <= ws_crit)
                     {
                         ws0 = ws0.max(ws_crit + 0.05 * yc2);
                     }
@@ -11965,5 +11965,99 @@ mod tests {
                 tight_res.wsel[i]
             );
         }
+    }
+
+    /// Regression test for HEC-RAS Trial 0 projection (`w = max(depth_proj, sf_proj)`): when
+    /// `calc_critical_always` is false and `depth_proj <= ws_crit < sf_proj` (verified in
+    /// WAILUPE.LOG `new_w0_5` P2 RS `.425*`), Trial 0 starts at `sf_proj` rather than bumping up
+    /// to `ws_crit + 0.05 * yc`, whereas `calc_critical_always = true` (`CRITCREK.p02`) bumps to
+    /// `max(sf_proj, ws_crit + 0.05 * yc)`.
+    #[test]
+    fn trial0_checks_projected_w_not_depth_proj_against_critical() {
+        let make_rect = |station: f64, z0: f64, width: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, width, width],
+            y: vec![z0 + 8.0, z0, z0, z0 + 8.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.035],
+            unit_system: UnitSystem::Metric,
+            is_overbank: None,
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let xs1 = make_rect(0.0, 0.0, 12.0);
+        let xs2 = make_rect(100.0, 0.50, 10.0);
+        let t1 = xs1.generate_lookup_table(40);
+        let t2 = xs2.generate_lookup_table(40);
+        let reach = StepReach {
+            length_channel: 100.0,
+            length_left: 100.0,
+            length_right: 100.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let q = 35.0; // B2=10 m -> yc2 = (35^2 / (9.80665 * 100))^(1/3) = 1.077 m -> ws_crit(xs2) = 1.577 m
+        let yc2 = (q * q / (G_METRIC * 100.0)).cbrt();
+        // Downstream y1 = 1.05 m (subcritical in B1=12 m where yc1 = 0.954 m).
+        // depth_proj = 0.50 + 1.05 = 1.550 m < ws_crit (1.577 m), while
+        // sf_proj = 1.05 + 0.0055 * 100 = 1.600 m sits strictly between ws_crit (1.577 m)
+        // and ws_crit + 0.05 * yc2 (1.631 m).
+        let y1 = 1.05;
+        let prev_sf = Some(0.0055);
+        let mut tols_off = StepTolerances::default();
+        tols_off.max_trials = 0; // inspect Trial 0 directly via err(w0)
+        tols_off.calc_critical_always = false;
+        let mut tols_on = tols_off;
+        tols_on.calc_critical_always = true;
+        let out_off = solve_step_varying_flow_outcome_with_options(
+            &t1,
+            Some(&xs1),
+            None,
+            y1,
+            &t2,
+            Some(&xs2),
+            None,
+            0.50,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+            prev_sf,
+            tols_off,
+        )
+        .expect("off outcome");
+        let out_on = solve_step_varying_flow_outcome_with_options(
+            &t1,
+            Some(&xs1),
+            None,
+            y1,
+            &t2,
+            Some(&xs2),
+            None,
+            0.50,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+            prev_sf,
+            tols_on,
+        )
+        .expect("on outcome");
+        // With calc_critical_always = false, Trial 0 starts at sf_proj = 1.600 m (below
+        // ws_crit + 0.05*yc2 = 1.631 m), giving a distinct Trial-0 residual from calc_critical_always = true.
+        assert!(
+            (out_off.wsel - out_on.wsel).abs() > 1e-4 || (out_off.err - out_on.err).abs() > 1e-4,
+            "expected distinct Trial 0 when depth_proj <= ws_crit < sf_proj < ws_crit + 0.05*yc: off={out_off:?}, on={out_on:?}"
+        );
     }
 }

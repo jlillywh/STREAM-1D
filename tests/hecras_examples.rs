@@ -285,14 +285,14 @@ fn hecras_critical_creek_mixed() {
 
     // Per-case (name, max_mean_ft, max_non_exempt_ft, exempted_sections).
     let bounds: &[(&str, f64, f64, &[(&str, f64, &str)])] = &[
-        ("critical_creek_p02_q100", 0.01, 0.03, &[]),
-        ("critical_creek_p02_q25", 0.001, 0.022, &[]),
-        ("critical_creek_p02_q50", 0.001, 0.009, &[]),
-        ("critical_creek_p02_q75", 0.002, 0.019, &[]),
-        ("critical_creek_p02_q150", 0.0015, 0.009, &[]),
+        ("critical_creek_p02_q100", 0.0025, 0.025, &[]),
+        ("critical_creek_p02_q25", 0.0003, 0.003, &[]),
+        ("critical_creek_p02_q50", 0.0004, 0.003, &[]),
+        ("critical_creek_p02_q75", 0.0016, 0.019, &[]),
+        ("critical_creek_p02_q150", 0.0009, 0.009, &[]),
         ("critical_creek_p02_hold_0_15", 0.0015, 0.023, &[]),
         ("critical_creek_p02_hold_0_35", 0.0015, 0.016, &[]),
-        ("critical_creek_p02_hold_0_6", 0.002, 0.019, &[]),
+        ("critical_creek_p02_hold_0_6", 0.0008, 0.013, &[]),
         (
             "critical_creek_p02_hold_0_9",
             0.01,
@@ -303,10 +303,10 @@ fn hecras_critical_creek_mixed() {
                 "0.0052 ft CRIT_PAR difference at RS 7.6 (within 0.01 ft tol) flips the peak-jump minimum-error side at RS 7.8 across the 0.30 ft WSCHECK threshold (+0.286 vs +0.317 ft)",
             )],
         ),
-        ("critical_creek_p02_hold_1_15", 0.002, 0.024, &[]),
-        ("critical_creek_p02_hold_1_3", 0.002, 0.02, &[]),
-        ("critical_creek_p02_hold_1_75", 0.003, 0.037, &[]),
-        ("critical_creek_p02_hold_2_2", 0.003, 0.033, &[]),
+        ("critical_creek_p02_hold_1_15", 0.0008, 0.011, &[]),
+        ("critical_creek_p02_hold_1_3", 0.0009, 0.014, &[]),
+        ("critical_creek_p02_hold_1_75", 0.0009, 0.013, &[]),
+        ("critical_creek_p02_hold_2_2", 0.0009, 0.015, &[]),
         ("critical_creek_p01_coarse", 0.0105, 0.037, &[]),
     ];
 
@@ -327,6 +327,8 @@ fn hecras_critical_creek_mixed() {
         payload.upstream_wsel = Some(case.upstream_wsel);
         payload.friction_slope_method = Some(case.friction_slope_method);
         payload.regime = case.regime;
+        // Both CRITCREK.p01 and CRITCREK.p02 enable "Calc Critical at every XS".
+        payload.calc_critical_always = Some(true);
         let river_stations = fixture
             .river_stations
             .get(&case.geometry)
@@ -431,8 +433,8 @@ fn hecras_wailupe_mixed() {
         ("w0_5_kului_gorge_headwaters_p1", 0.001, 0.003, &[]),
         ("w0_5_kului_gorge_headwaters_p2", 0.001, 0.003, &[]),
         ("w0_5_kului_gorge_headwaters_p3", 0.001, 0.005, &[]),
-        ("w0_5_wailupe_lower_p1", 0.0035, 0.045, &[]),
-        ("w0_5_wailupe_lower_p2", 0.004, 0.05, &[]),
+        ("w0_5_wailupe_lower_p1", 0.0028, 0.045, &[]),
+        ("w0_5_wailupe_lower_p2", 0.003, 0.026, &[]),
         ("w0_5_wailupe_lower_p3", 0.005, 0.100, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
         ("w0_75_wailupe_upper_p1", 0.001, 0.01, &[]),
         ("w0_75_wailupe_upper_p2", 0.001, 0.012, &[]),
