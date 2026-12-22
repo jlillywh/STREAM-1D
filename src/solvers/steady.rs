@@ -5,7 +5,7 @@ use crate::geometry::{
 };
 use crate::utils::{UnitSystem, CFS_TO_CMS, FT_TO_M, G_METRIC};
 
-mod std_step;
+pub(crate) mod std_step;
 
 /// Input parameters for the steady-state solver.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -2354,6 +2354,7 @@ fn solve_step_varying_flow_outcome_with_options(
         has_ineff_override,
         y1,
         ws_crit,
+        bisect_even_subcritical: false,
         minimum_error_fallback: &minimum_error_fallback,
     };
     let run_std_real_with = |tbl_opt: &GeometryTable,

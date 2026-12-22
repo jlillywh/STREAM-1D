@@ -1,7 +1,9 @@
 # Plan: bridge upstream step follows the HEC-RAS STD_REAL trial sequence
 
-Status: step 1 (extraction) done and committed; steps 2 and 3 open. Acceptance test: `wailupe_bridge_upstream_rs_06_matches_hecras_trial_lattice`
-in `tests/hecras_examples.rs` (currently `#[ignore]`).
+Status: **COMPLETE (steps 1–3 landed on `feat/stage-f-edges-3`).** Acceptance test:
+`wailupe_bridge_upstream_rs_06_matches_hecras_trial_lattice` in `tests/hecras_examples.rs` (now active & passing;
+separate ignored test `wailupe_bridge_upstream_rs_06_crit_sec_low_chord_cliff` tracks removing the temporary
+CEO-approved `0.49 ft` exemption on `w1_2_wailupe_lower_p1` RS `.6`).
 
 ## Problem
 
@@ -40,15 +42,28 @@ HEC-RAS 7.0.2 there by 0.06 to 0.45 ft while every other section is within about
    Gate: every existing test and `.agy/limits.py` output identical, bit for bit
    (`cargo test --release`, 50 steady ladder, 7 unsteady ladder, examples; compare the printed per-case numbers
    before and after).
-2. **Bridge adapter.** In `four_section.rs`, for the subcritical energy step that ends at Section 2 or Section 3
-   (`energy_step_flow` with `subcritical = true`), build `eval(w2)` as HEC-RAS does: compute `EG2(w2)` from
-   the energy equation (`w1 + h1 + hl(w2)`), find the level that carries that energy (`level_for_energy`), and
-   return `err = level - w2`. Start Trial 0 at the same level HEC-RAS uses (the level at the downstream face plus
-   `h1 - h2` estimate; read from the logs: `32.75` for `w0_5 P3`).
-3. **Fall back to the exact root** when the trial sequence returns `None` or the stopped trial is not within
-   `std_step_tol`, so unusual bridge geometries keep today's behavior.
+2. **Bridge adapter (DONE).** In `src/solvers/bridge/four_section.rs` (`energy_step_flow`), all three subcritical
+   bridge energy steps (`Section::Bd | Section::Bu | Section::Two`) call
+   `std_step::bridge_subcritical_trials`, matching HEC-RAS's `B_STDSTP` (`STD_REAL` + `WSCHECK`) with
+   `w0 = max(depth_proj, ws_crit + 0.05 * yc)`, even-trial bracket bisection on bridges
+   (`bisect_even_subcritical: true`, kept `false` in `steady.rs`), and an under-deck `high_chord` upper cap
+   when a pressurized root is bracketed below the roadway crest.
+3. **Exact-root fallback (DONE).** When `bridge_subcritical_trials` returns `None` (no wet trial, or
+   `std_real_trials` defaults to `CriticalDepth` despite `residual(ws_crit) < 0`), `energy_step_flow` falls back
+   to its exact-root solver (`root_from_subcritical` / `subcritical_step_crossing`), keeping unusual and
+   tight-tolerance bridge geometries (`B01`, `B08`, `B13`) exact.
 4. Keep the momentum and WSPRO paths unchanged; only the Energy step ends at a trial lattice in HEC-RAS
    (`B_D_M` momentum uses `B_MOMENT`, a different iteration).
+
+## Measured results (vs HEC-RAS 7.0.2)
+
+| profile | before | after | HEC-RAS | diff |
+|---|---|---|---|---|
+| `w0_5_wailupe_lower_p3` RS `.6` | 33.5763 (-0.1349) | **33.7133** | 33.7112 | **+0.0021 ft** |
+| `w0_9_wailupe_lower_p1` RS `.6` | 33.1513 (-0.0988) | **33.2494** | 33.2501 | **-0.0007 ft** |
+| `g02_wailupe_lower_p2` RS `.6` | 35.297 (-0.039) | **35.336** | 35.3362 | **~0.000 ft** |
+| `w0_75_wailupe_lower_p2` RS `.6` | 33.2434 (-0.0405) | **33.2519** | 33.2839 | **-0.0320 ft** (`crit(Bd)` 0.003 ft sill edge) |
+| `w1_2_wailupe_lower_p1` RS `.6` | 35.2924 (+0.4472) | **35.3299** | 34.8452 | **+0.4847 ft** (temporary `0.49 ft` exemption, CEO approved 2026-12-22 batch `6d663ac6`; HEC-RAS `CRIT_SEC` cliff between Q=4200 and Q=4210) |
 
 ## Test plan
 

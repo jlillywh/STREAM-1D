@@ -1075,6 +1075,39 @@ impl FourSectionBridge<'_> {
                     }
                 }
             }
+            // Run HEC-RAS's `B_STDSTP` subcritical trial sequence (`STD_REAL` + `WSCHECK`) on
+            // bridge energy steps (`Bd`, `Bu`, `Two`), capping below `high_chord` when a
+            // pressurized under-deck root is bracketed (matching `STDSTPBR` and preventing secant
+            // leaps over submerged decks). Falls back to the exact-root solver below whenever
+            // `bridge_subcritical_trials` returns `None` (no wet trial, or `CriticalDepth` when
+            // `residual(critical) < 0`).
+            if matches!(to, Section::Bd | Section::Bu | Section::Two) {
+                let high_chord_cap = if matches!(to, Section::Bd | Section::Bu) {
+                    let hc = self.min_weir_elevation();
+                    if hc.is_finite()
+                        && hc > critical + 2e-4
+                        && residual(critical).is_some_and(|r| r <= 0.0)
+                        && residual(hc - 1e-4).is_some_and(|r| r >= 0.0)
+                    {
+                        Some(hc - 1e-4)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(w) = crate::solvers::steady::std_step::bridge_subcritical_trials(
+                    self.bed(to),
+                    self.bed(from),
+                    w1,
+                    critical,
+                    high_chord_cap,
+                    self.std_step_tol,
+                    &residual,
+                ) {
+                    return w;
+                }
+            }
             match residual(critical) {
                 // More energy is needed than there is: the flow passes through critical depth.
                 Some(r) if r >= 0.0 => critical,

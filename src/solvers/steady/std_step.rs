@@ -14,6 +14,9 @@ pub(super) struct StdRealEnv<'a> {
     pub has_ineff_override: bool,
     pub y1: f64,
     pub ws_crit: f64,
+    /// Alternate bisection on even bracketed trials (`iter >= 12`) in subcritical flow too
+    /// (verified in HEC-RAS `B_STDSTP` logs for Wailupe `w0_75` and `w0_9`).
+    pub bisect_even_subcritical: bool,
     /// HEC-RAS `WSCHECK` fallback for a minimum-error trial.
     pub minimum_error_fallback:
         &'a dyn Fn(f64, f64, Option<(f64, f64)>, Option<(f64, f64)>, Option<f64>, f64, f64) -> StepOutcome,
@@ -37,6 +40,7 @@ pub(super) fn std_real_trials(
         has_ineff_override,
         y1: _y1,
         ws_crit: _ws_crit,
+        bisect_even_subcritical,
         minimum_error_fallback,
     } = *env;
     let yc_b = (ws_crit_b - z2_min).max(0.0);
@@ -328,7 +332,7 @@ pub(super) fn std_real_trials(
         // Compute next trial step: 70% on Trial 0 (or after reset), secant thereafter.
         // In supercritical, after the iter == 10 jump brackets the root, HEC-RAS alternates
         // bisection on even trials (iter = 12, 14, ...) and secant on odd trials (13, 15, ...).
-        let dw = if !is_subcritical
+        let dw = if (!is_subcritical || bisect_even_subcritical)
             && iter >= 12
             && iter % 2 == 0
             && valid_bracket.is_some()
@@ -458,6 +462,93 @@ pub(super) fn std_real_trials(
     ))
 }
 
+/// Adapter for the four-section bridge (plan step 2): runs the same `STD_REAL` trial sequence
+/// (`B_STDSTP`) for a subcritical bridge energy step. `eval(y2)` is the energy residual
+/// `EG(y2) - (EG1 + losses(y2))` (zero at the exact root). Returns the `WSCHECK`-validated level
+/// (`Balanced`, `MinimumError`, or `CriticalDepth`), or `None` if no valid wet trial was found so
+/// the caller falls back to its exact-root solver.
+pub(crate) fn bridge_subcritical_trials(
+    z2_min: f64,
+    bed_from: f64,
+    w1: f64,
+    ws_crit: f64,
+    upper_bound: Option<f64>,
+    std_step_tol: f64,
+    eval: &dyn Fn(f64) -> Option<f64>,
+) -> Option<f64> {
+    let mut tols = StepTolerances::default();
+    tols.std_step_tol = std_step_tol;
+    let fallback = |y_trial: f64,
+                    err_trial: f64,
+                    comp_eval: Option<(f64, f64)>,
+                    _crit: Option<(f64, f64)>,
+                    sf: Option<f64>,
+                    ws_crit_local: f64,
+                    lower_bound_local: f64|
+     -> StepOutcome {
+        let ws_comp = y_trial + err_trial;
+        let abs_err = err_trial.abs();
+        if abs_err <= tols.std_step_tol
+            && comp_eval.is_some_and(|(ec, _)| ec.abs() <= tols.std_step_tol)
+            && ws_comp >= lower_bound_local - 1e-6
+        {
+            return StepOutcome {
+                wsel: ws_comp,
+                case: StandardStepCase::Balanced,
+                sf,
+                err: abs_err,
+            };
+        }
+        if abs_err <= tols.max_error_tol && ws_comp > ws_crit_local + tols.max_error_tol {
+            StepOutcome {
+                wsel: ws_comp,
+                case: StandardStepCase::MinimumError,
+                sf,
+                err: abs_err,
+            }
+        } else {
+            StepOutcome {
+                wsel: ws_crit_local,
+                case: StandardStepCase::CriticalDepth,
+                sf,
+                err: abs_err,
+            }
+        }
+    };
+    let d_prev = (w1 - bed_from).max(0.0);
+    let env = StdRealEnv {
+        z2_min,
+        tols,
+        is_subcritical: true,
+        d_prev,
+        has_ineff_override: false,
+        y1: w1,
+        ws_crit,
+        bisect_even_subcritical: true,
+        minimum_error_fallback: &fallback,
+    };
+    let yc = (ws_crit - z2_min).max(0.0);
+    let mut w0 = z2_min + d_prev;
+    if yc > 0.0 {
+        w0 = w0.max(ws_crit + 0.05 * yc);
+    }
+    let floor = ws_crit;
+    w0 = w0.max(floor);
+    if let Some(cap) = upper_bound {
+        w0 = w0.min(cap);
+    }
+    // HEC-RAS error is WS_computed - WS_assumed = -(energy residual).
+    let eval_err = |y2: f64| eval(y2).map(|r| (-r, 0.0));
+    let out = std_real_trials(&env, &eval_err, w0, floor, upper_bound, ws_crit)?;
+    // Plan step 3: fall back to the exact-root solver when `std_real_trials` defaults to critical
+    // depth despite `residual(ws_crit) < 0` (meaning enough energy exists for a subcritical root,
+    // e.g. secant trapped in a wrong-sign loop above critical on tight-tolerance bridge steps).
+    if out.case == StandardStepCase::CriticalDepth && eval(ws_crit).is_some_and(|r| r < 0.0) {
+        return None;
+    }
+    Some(out.wsel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,6 +564,7 @@ mod tests {
             has_ineff_override: false,
             y1: 2.0,
             ws_crit: 1.0,
+            bisect_even_subcritical: false,
             minimum_error_fallback: fallback,
         }
     }
@@ -511,5 +603,67 @@ mod tests {
         let b = std_real_trials(&env, &eval, 2.0, 1.0, None, 1.0).expect("b");
         assert_eq!(a.wsel.to_bits(), b.wsel.to_bits());
         assert_eq!(a.err.to_bits(), b.err.to_bits());
+    }
+
+    /// Flat-slope bridge residual: `bridge_subcritical_trials` runs 0.7*err damping through
+    /// Trial 10 and then enters the HEC-RAS Phase 2 `+0.10 ft` probe, stopping on the first
+    /// trial lattice point with `|err| <= std_step_tol` (0.01 ft).
+    #[test]
+    fn bridge_trials_follow_phase2_lattice_on_flat_residual() {
+        let tol = 0.01 * FT_TO_M;
+        let target = 10.5;
+        // Flat residual: d(res)/dw = 0.04 so |de| < 0.01 ft keeps 0.7*err until Phase 2.
+        let eval = |w: f64| Some(0.04 * (w - target));
+        let got = bridge_subcritical_trials(8.0, 8.0, 10.0, 9.8, None, tol, &eval)
+            .expect("balanced on trial lattice");
+        let err = eval(got).unwrap().abs();
+        assert!(err <= tol, "expected |err| <= {tol}, got {err} at w={got}");
+        assert!(got > 10.0 && got < target, "stopped on Phase 2 lattice below exact root: {got}");
+    }
+
+    /// Plan step 3 exact-root fallback: when `std_real_trials` gets trapped in a wrong-sign
+    /// secant loop and defaults to `CriticalDepth` even though `residual(ws_crit) < 0`,
+    /// `bridge_subcritical_trials` returns `None` so the caller falls back to the exact root.
+    #[test]
+    fn bridge_trials_returns_none_when_critical_fallback_contradicts_negative_residual() {
+        let tol = 0.0001 * FT_TO_M;
+        // Non-monotonic residual: negative at critical (10.0) and even more negative slightly
+        // above critical (creating a wrong-sign secant slope back to floor), then crossing 0
+        // high above.
+        let eval = |w: f64| {
+            let d = w - 10.0;
+            if d < 1.0 {
+                Some(-0.05 - 0.15 * d)
+            } else {
+                Some(-0.20 + 0.5 * (d - 1.0))
+            }
+        };
+        let got = bridge_subcritical_trials(7.0, 7.0, 10.0, 10.0, None, tol, &eval);
+        assert!(
+            got.is_none(),
+            "expected None exact-root fallback when residual(ws_crit) < 0, got {got:?}"
+        );
+    }
+
+    /// Under-deck `upper_bound` cap prevents secant steps from leaping over a bridge high chord
+    /// onto an over-roadway branch when a pressurized under-deck root is bracketed below the cap.
+    #[test]
+    fn bridge_trials_respects_high_chord_upper_bound() {
+        let tol = 0.01 * FT_TO_M;
+        let high_chord = 12.0;
+        // Under-deck root at 11.75 (below high_chord = 12.0); over-deck root at 14.5.
+        let eval = |w: f64| {
+            if w <= high_chord {
+                Some(if w < 11.5 { -0.4 + 0.1 * (w - 10.0) } else { 1.0 * (w - 11.75) })
+            } else {
+                Some(0.5 * (w - 14.5))
+            }
+        };
+        let got = bridge_subcritical_trials(8.0, 8.0, 10.2, 10.0, Some(high_chord - 1e-4), tol, &eval)
+            .expect("under-deck root");
+        assert!(
+            (got - 11.75).abs() <= tol,
+            "expected under-deck root ~11.75 below high_chord {high_chord}, got {got}"
+        );
     }
 }
