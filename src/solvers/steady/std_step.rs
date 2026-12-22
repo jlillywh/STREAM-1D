@@ -96,10 +96,14 @@ pub(super) fn std_real_trials(
         }
         if is_subcritical {
             // Subcritical residual decreases with WSEL: err > 0 is lower bound, err < 0 is upper bound.
-            if err > 0.0 && pos_bracket.is_none_or(|b| w > b.0) {
-                pos_bracket = Some((w, err));
-            } else if err < 0.0 && neg_bracket.is_none_or(|b| w < b.0) {
-                neg_bracket = Some((w, err));
+            // Ignore Trial 0 evaluations strictly below `lower_bound` (when `calc_critical_always`
+            // is false) because they lie on the supercritical branch with opposite residual slope.
+            if w >= lower_bound - 1e-5 {
+                if err > 0.0 && pos_bracket.is_none_or(|b| w > b.0) {
+                    pos_bracket = Some((w, err));
+                } else if err < 0.0 && neg_bracket.is_none_or(|b| w < b.0) {
+                    neg_bracket = Some((w, err));
+                }
             }
         } else {
             // Supercritical residual increases with WSEL: err < 0 is lower bound, err > 0 is upper bound.

@@ -2012,6 +2012,7 @@ struct StepTolerances {
     super_min_error_tol: f64,
     calc_critical_always: bool,
     panel_overbanks1: bool,
+    prev_was_critical: bool,
 }
 
 impl Default for StepTolerances {
@@ -2024,6 +2025,7 @@ impl Default for StepTolerances {
             super_min_error_tol: HEC_SUPER_MIN_ERROR_TOL,
             calc_critical_always: false,
             panel_overbanks1: false,
+            prev_was_critical: false,
         }
     }
 }
@@ -2031,6 +2033,11 @@ impl Default for StepTolerances {
 impl StepTolerances {
     fn with_panel_overbanks1(mut self, panel_overbanks1: bool) -> Self {
         self.panel_overbanks1 = panel_overbanks1;
+        self
+    }
+
+    fn with_prev_was_critical(mut self, prev_was_critical: bool) -> Self {
+        self.prev_was_critical = prev_was_critical;
         self
     }
 
@@ -2059,6 +2066,7 @@ impl StepTolerances {
             super_min_error_tol: HEC_SUPER_MIN_ERROR_TOL.min(max_error_tol),
             calc_critical_always: inputs.calc_critical_always.unwrap_or(false),
             panel_overbanks1: false,
+            prev_was_critical: false,
         }
     }
 }
@@ -2392,12 +2400,20 @@ fn solve_step_varying_flow_outcome_with_options(
         let sign = if is_subcritical { 1.0 } else { -1.0 };
         y1 + sign * sf * reach.length_channel
     });
+    let crit_before_t0 = tols.calc_critical_always || tols.prev_was_critical;
     let w0 = if is_subcritical {
         let mut w = sf_proj.map_or(depth_proj, |sp| depth_proj.max(sp));
-        if !has_ineff_override && yc2 > 0.0 && (tols.calc_critical_always || w <= ws_crit) {
+        if !has_ineff_override
+            && yc2 > 0.0
+            && (tols.calc_critical_always || (tols.prev_was_critical && w <= ws_crit))
+        {
             w = w.max(ws_crit + 0.05 * yc2);
         }
-        w = w.max(subcritical_floor);
+        if has_ineff_override || crit_before_t0 {
+            w = w.max(subcritical_floor);
+        } else if w <= z2_min + 1e-5 {
+            w = (ws_crit + 0.05 * yc2).max(subcritical_floor);
+        }
         if let Some(cap) = sub_levee_cap {
             w = w.min(cap);
         }
@@ -2510,11 +2526,18 @@ fn solve_step_varying_flow_outcome_with_options(
                     let mut ws0 = sf_p.map_or(depth_proj, |sp| depth_proj.max(sp));
                     if !has_ineff_override
                         && yc2 > 0.0
-                        && (tols.calc_critical_always || ws0 <= ws_crit)
+                        && (tols.calc_critical_always
+                            || ((b > 0 || tols.prev_was_critical) && ws0 <= ws_crit))
                     {
                         ws0 = ws0.max(ws_crit + 0.05 * yc2);
                     }
-                    ws0.max(subcritical_floor)
+                    if has_ineff_override || crit_before_t0 || b > 0 {
+                        ws0.max(subcritical_floor)
+                    } else if ws0 <= z2_min + 1e-5 {
+                        (ws_crit + 0.05 * yc2).max(subcritical_floor)
+                    } else {
+                        ws0
+                    }
                 } else {
                     w0.clamp(lo_b, hi_b.unwrap_or(f64::INFINITY))
                 };
@@ -4342,7 +4365,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&i),
                         sub_prev_sf,
                         step_tols
-                            .with_panel_overbanks1(wspro_approach_indices.contains(&(i + 1))),
+                            .with_panel_overbanks1(wspro_approach_indices.contains(&(i + 1)))
+                            .with_prev_was_critical(!sub_valid[i + 1]),
                     )
                     .map(|outcome| {
                         if outcome.case == StandardStepCase::MinimumError {
@@ -4587,7 +4611,8 @@ pub fn solve_steady_single_reach(inputs: &SteadyInputs) -> SteadyResult {
                         structure_adjacent_indices.contains(&(i + 1)),
                         sub_prev_sf,
                         step_tols
-                            .with_panel_overbanks1(wspro_approach_indices.contains(&i)),
+                            .with_panel_overbanks1(wspro_approach_indices.contains(&i))
+                            .with_prev_was_critical(!sub_valid[i]),
                     )
                     .map(|outcome| {
                         if outcome.case == StandardStepCase::MinimumError {
@@ -12058,6 +12083,94 @@ mod tests {
         assert!(
             (out_off.wsel - out_on.wsel).abs() > 1e-4 || (out_off.err - out_on.err).abs() > 1e-4,
             "expected distinct Trial 0 when depth_proj <= ws_crit < sf_proj < ws_crit + 0.05*yc: off={out_off:?}, on={out_on:?}"
+        );
+    }
+
+    /// Regression test for HEC-RAS `STD_REAL` Trial 0 when `calc_critical_always` is false and
+    /// `max(depth_proj, sf_proj) < ws_crit` (verified in WAILUPE.LOG `new_w0_5` P3 RS `.425*` and
+    /// P1 RS `.85*`): Trial 0 evaluates directly at the projected elevation (below `ws_crit`,
+    /// without bumping to `ws_crit + 0.05*yc`), and does not pollute the subcritical brackets.
+    #[test]
+    fn trial0_below_critical_is_not_bumped_when_calc_critical_always_is_false() {
+        let make_rect = |station: f64, z0: f64, width: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, width, width],
+            y: vec![z0 + 8.0, z0, z0, z0 + 8.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.035],
+            unit_system: UnitSystem::Metric,
+            is_overbank: None,
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let xs1 = make_rect(0.0, 0.0, 12.0);
+        let xs2 = make_rect(100.0, 0.50, 10.0);
+        let t1 = xs1.generate_lookup_table(40);
+        let t2 = xs2.generate_lookup_table(40);
+        let reach = StepReach {
+            length_channel: 100.0,
+            length_left: 100.0,
+            length_right: 100.0,
+            contraction: 0.1,
+            expansion: 0.3,
+            friction: FrictionSlopeMethod::AverageConveyance,
+        };
+        let q = 35.0; // yc2 = 1.077 m -> ws_crit(xs2) = 1.577 m
+        let yc2 = (q * q / (G_METRIC * 100.0)).cbrt();
+        // Both depth_proj = 1.550 m and sf_proj = 1.560 m are strictly below ws_crit = 1.577 m.
+        let y1 = 1.05;
+        let prev_sf = Some(0.0051);
+        let mut tols_off = StepTolerances::default();
+        tols_off.max_trials = 0;
+        tols_off.calc_critical_always = false;
+        let mut tols_on = tols_off;
+        tols_on.calc_critical_always = true;
+        let out_off = solve_step_varying_flow_outcome_with_options(
+            &t1,
+            Some(&xs1),
+            None,
+            y1,
+            &t2,
+            Some(&xs2),
+            None,
+            0.50,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+            prev_sf,
+            tols_off,
+        )
+        .expect("off outcome");
+        let out_on = solve_step_varying_flow_outcome_with_options(
+            &t1,
+            Some(&xs1),
+            None,
+            y1,
+            &t2,
+            Some(&xs2),
+            None,
+            0.50,
+            yc2,
+            q,
+            q,
+            &reach,
+            true,
+            false,
+            false,
+            prev_sf,
+            tols_on,
+        )
+        .expect("on outcome");
+        assert!(
+            (out_off.err - out_on.err).abs() > 1e-3,
+            "expected Trial 0 at sf_proj=1.560 m (off) vs ws_crit+0.05*yc=1.631 m (on): off={out_off:?}, on={out_on:?}"
         );
     }
 }
