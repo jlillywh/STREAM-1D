@@ -530,6 +530,45 @@ fn hecras_wailupe_mixed() {
     }
 }
 
+/// Acceptance test for the planned "bridge upstream step follows the STD_REAL trial sequence" work
+/// (docs/development/BRIDGE_STDSTEP_LATTICE_PLAN.md). RS `.6` is the upstream bounding section of
+/// Wailupe bridge `.595`; HEC-RAS stops its bridge `B_STDSTP` at its own trial lattice, STREAM-1D
+/// currently takes an exact root, so these profiles differ by 0.06 to 0.45 ft. Remove `#[ignore]`
+/// when the plan lands; run now with `cargo test --release --test hecras_examples -- --ignored`.
+#[test]
+#[ignore = "planned: bridge upstream step uses the STD_REAL trial lattice (see docs/development/BRIDGE_STDSTEP_LATTICE_PLAN.md)"]
+fn wailupe_bridge_upstream_rs_06_matches_hecras_trial_lattice() {
+    let json = include_str!("../verification/fixtures/hecras_wailupe.json");
+    let fixture: WailupeFixture = serde_json::from_str(json).expect("fixture");
+    // (case, HEC-RAS 7.0.2 level at RS .6 in ft)
+    let cases: &[(&str, f64)] = &[
+        ("w0_5_wailupe_lower_p3", 33.7112),
+        ("w0_75_wailupe_lower_p2", 33.2839),
+        ("w0_9_wailupe_lower_p1", 33.2501),
+        ("w1_2_wailupe_lower_p1", 34.8452),
+    ];
+    let mut failures = Vec::new();
+    for &(name, hec) in cases {
+        let case = fixture.cases.iter().find(|c| c.name == name).expect(name);
+        let mut payload = fixture.base_payloads[&case.geometry].clone();
+        payload.flow_rate = case.flow_rate;
+        payload.flow_rates = Some(case.flow_rates.clone());
+        payload.downstream_wsel = Some(case.downstream_wsel);
+        payload.upstream_wsel = Some(case.upstream_wsel);
+        payload.friction_slope_method = Some(case.friction_slope_method);
+        payload.regime = case.regime;
+        let rs = &fixture.river_stations[&case.geometry];
+        let idx = rs.iter().position(|r| r == ".6").expect("RS .6");
+        assert!((case.hecras_wsel[idx] - hec).abs() < 5e-4, "{name}: fixture RS .6 is {}", case.hecras_wsel[idx]);
+        let got = solve_steady(&payload).wsel[idx];
+        println!("{name}: RS .6 got {got:.4}, HEC-RAS {hec:.4} ({:+.4} ft)", got - hec);
+        if (got - hec).abs() > 0.01 {
+            failures.push(format!("{name}: {got:.4} vs {hec:.4}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Example 9 Plan 2 (`ex_mix9b`, MIXFLOW.g02/p02.hdf): sluice-gate pressure sets the upstream
 /// level at RS 8 (1284.389 ft) while RS 6 keeps the Energy (`B_D_S_MX`) supercritical exit
 /// (1277.951 ft, below critical depth 1279.09 ft and distinct from Plan 1's Momentum exit
