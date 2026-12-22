@@ -2315,11 +2315,7 @@ fn solve_step_varying_flow_outcome_with_options(
                 err: abs_err,
             }
         } else {
-            let crit_sf = if is_subcritical {
-                crit_eval.map(|(_, sf)| sf).or(fallback_sf)
-            } else {
-                fallback_sf.or_else(|| crit_eval.map(|(_, sf)| sf))
-            };
+            let crit_sf = crit_eval.map(|(_, sf)| sf).or(fallback_sf);
             StepOutcome {
                 wsel: ws_crit_local,
                 case: StandardStepCase::CriticalDepth,
@@ -10699,7 +10695,9 @@ mod tests {
                 let proj_matches = if expect_below_peak {
                     d1 < z_peak - 0.05
                 } else {
-                    d1 > z_peak + 0.05 && d1 < ws_crit2 - 0.05 && residual_at(cand, d1) > 0.005
+                    let r0 = residual_at(cand, d1);
+                    let t1 = d1 + (-0.7 * r0).clamp(-0.14 * d1, 0.14 * d1);
+                    d1 > z_peak + 0.05 && d1 < ws_crit2 - 0.05 && r0 > 0.005 && t1 > z_peak
                 };
                 if r_lo < -0.005 && r_hi > 0.005 && r_top < -0.005 && proj_matches {
                     y1_two_roots = Some(cand);

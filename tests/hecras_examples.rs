@@ -404,8 +404,8 @@ fn hecras_wailupe_mixed() {
         ("g01_wailupe_upper_p1", 0.01, 0.03, &[]),
         ("g01_wailupe_upper_p2", 0.003, 0.027, &[]),
         ("g01_wailupe_upper_p3", 0.0005, 0.002, &[]),
-        ("g01_kului_gorge_headwaters_p1", 0.0005, 0.002, &[]),
-        ("g01_kului_gorge_headwaters_p2", 0.0005, 0.002, &[]),
+        ("g01_kului_gorge_headwaters_p1", 0.0004, 0.0012, &[]),
+        ("g01_kului_gorge_headwaters_p2", 0.0004, 0.0012, &[]),
         ("g01_kului_gorge_headwaters_p3", 0.001, 0.002, &[]),
         ("g01_wailupe_lower_p1", 0.0015, 0.031, &[]),
         ("g01_wailupe_lower_p2", 0.002, 0.024, &[]),
@@ -413,7 +413,7 @@ fn hecras_wailupe_mixed() {
         ("g02_wailupe_upper_p1", 0.001, 0.013, &[]),
         ("g02_wailupe_upper_p2", 0.001, 0.031, &[]),
         ("g02_wailupe_upper_p3", 0.001, 0.026, &[]),
-        ("g02_kului_gorge_headwaters_p1", 0.001, 0.004, &[]),
+        ("g02_kului_gorge_headwaters_p1", 0.0006, 0.0030, &[]),
         ("g02_kului_gorge_headwaters_p2", 0.0005, 0.005, &[]),
         ("g02_kului_gorge_headwaters_p3", 0.001, 0.007, &[]),
         (
@@ -448,7 +448,7 @@ fn hecras_wailupe_mixed() {
         ("w0_9_wailupe_upper_p1", 0.001, 0.012, &[]),
         ("w0_9_wailupe_upper_p2", 0.0015, 0.014, &[]),
         ("w0_9_wailupe_upper_p3", 0.001, 0.029, &[]),
-        ("w0_9_kului_gorge_headwaters_p1", 0.001, 0.004, &[]),
+        ("w0_9_kului_gorge_headwaters_p1", 0.0006, 0.0020, &[]),
         ("w0_9_kului_gorge_headwaters_p2", 0.0005, 0.004, &[]),
         ("w0_9_kului_gorge_headwaters_p3", 0.0005, 0.006, &[]),
         ("w0_9_wailupe_lower_p1", 0.002, 0.032, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
@@ -457,7 +457,7 @@ fn hecras_wailupe_mixed() {
         ("w1_2_wailupe_upper_p1", 0.001, 0.031, &[]),
         ("w1_2_wailupe_upper_p2", 0.001, 0.03, &[]),
         ("w1_2_wailupe_upper_p3", 0.0005, 0.005, &[]),
-        ("w1_2_kului_gorge_headwaters_p1", 0.0005, 0.004, &[]),
+        ("w1_2_kului_gorge_headwaters_p1", 0.0004, 0.0020, &[]),
         ("w1_2_kului_gorge_headwaters_p2", 0.001, 0.006, &[]),
         ("w1_2_kului_gorge_headwaters_p3", 0.0005, 0.007, &[]),
         (
@@ -478,12 +478,12 @@ fn hecras_wailupe_mixed() {
         ("w1_5_wailupe_upper_p1", 0.0015, 0.03, &[]),
         ("w1_5_wailupe_upper_p2", 0.001, 0.029, &[]),
         ("w1_5_wailupe_upper_p3", 0.0005, 0.008, &[]),
-        ("w1_5_kului_gorge_headwaters_p1", 0.0005, 0.006, &[]),
-        ("w1_5_kului_gorge_headwaters_p2", 0.001, 0.007, &[]),
+        ("w1_5_kului_gorge_headwaters_p1", 0.0003, 0.0025, &[]),
+        ("w1_5_kului_gorge_headwaters_p2", 0.0003, 0.0020, &[]),
         ("w1_5_kului_gorge_headwaters_p3", 0.001, 0.008, &[]),
         ("w1_5_wailupe_lower_p1", 0.0022, 0.038, &[]),
         ("w1_5_wailupe_lower_p2", 0.0025, 0.02, &[]),
-        ("w1_5_wailupe_lower_p3", 0.006, 0.085, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_lower_p3", 0.0030, 0.036, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
     ];
 
     for &(case_name, max_mean, max_section, exemptions) in bounds {

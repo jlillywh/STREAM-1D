@@ -5684,9 +5684,8 @@ fn audit_h4_default_tolerances_a02_deep_a13_a14_and_stage_b() {
             assert!((got - e).abs() <= 0.01, "H-4 A13 default-tol P{} sec {i}: got {got:.4}, exp {e:.4}", p_idx + 1);
         }
     }
-    // Documented Audit H-4 stopping-band case: on A13 P3 (Q=1800) RS 720, HEC-RAS default-tol
-    // stops at iter 9 (30.4304, ERROR=0.0078 ft <= 0.01 ft), 0.0092 ft below the exact root 30.4396,
-    // while STREAM-1D converges to 30.4408 (within 0.002 ft of the exact root; logged in ROADMAP.md).
+    // A13 P3 (Q=1800): all 11 sections including RS 720 (HEC-RAS default-tol 30.4304 vs
+    // STREAM-1D 30.4326, +0.0022 ft) match HEC-RAS within 0.01 ft at default tolerances.
     {
         let mut inp = SteadyInputs::default();
         inp.cross_sections = a13_secs.clone();
@@ -5700,11 +5699,7 @@ fn audit_h4_default_tolerances_a02_deep_a13_a14_and_stage_b() {
         let res = solve_steady(&inp);
         let p3_exp = [33.3169, 31.8169, 30.9036, 30.4304, 28.0145, 24.3672, 20.1021, 16.1187, 15.1084, 14.3739, 13.5011];
         for (i, (&got, &e)) in res.wsel.iter().zip(p3_exp.iter()).enumerate() {
-            if i == 3 {
-                assert!((got - 30.4396).abs() <= 0.002, "H-4 A13 P3 RS 720 vs exact root: got {got:.4}");
-            } else {
-                assert!((got - e).abs() <= 0.01, "H-4 A13 P3 sec {i}: got {got:.4}, exp {e:.4}");
-            }
+            assert!((got - e).abs() <= 0.01, "H-4 A13 P3 sec {i}: got {got:.4}, exp {e:.4}");
         }
     }
 

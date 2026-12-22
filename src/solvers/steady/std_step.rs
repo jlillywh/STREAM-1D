@@ -246,21 +246,38 @@ pub(super) fn std_real_trials(
         };
 
         // Supercritical below-bed computed WSEL (`ws_comp < z2_min`, physically impossible
-        // negative depth): HEC-RAS discards the blow-up secant slope and resets secant
-        // history. On the first downward excursions (iter <= 3) it backs up 70% toward the
-        // previous trial (verified in CRITCREK.LOG and WAILUPE.LOG RS .475714* Pass 2 I=3);
-        // for iter > 3 it bisects the bracket when bracketed (WAILUPE.LOG Pass 3 I=4) or
-        // climbs upward by 10% of current depth when unbracketed.
-        if !is_subcritical && iter < 10 && ws_comp < z2_min {
-            let w_next = if iter <= 3 && prev_trial.is_some_and(|(w_p, _)| w < w_p) {
-                let (w_p, _) = prev_trial.unwrap();
-                w + 0.7 * (w_p - w)
+        // negative depth):
+        // - For `iter <= 3` with a previous trial, HEC-RAS damps 70% back toward `w_p`
+        //   (`w + 0.7 * (w_p - w)`), keeping secant history when error has the same sign
+        //   (verified in ex_wail1 RS 0.07, 0.22, 1.40, 1.18, new_w0_5 .083333*, and mx_q50
+        //   RS 9.16666*) and resetting it on a sign flip (RS 0.17, 0.27, 0.11, 1.36).
+        // - At `iter == 4` when moving upward with improving same-sign error (`w > w_p` and
+        //   `|err| < |err_p|`), HEC-RAS takes a normal secant step out of the `iter <= 3`
+        //   damping phase (verified across 9/9 logs: ex_wail1 0.07, 0.22, 1.40, 1.18,
+        //   new_w0_5 .083333* P1/P2, new_w1_5 1.18 P1-P3).
+        // - Otherwise for `iter > 3`: bisect when bracketed (WAILUPE.LOG Pass 3 I=4, .805*,
+        //   1.12, .374286*); bisect `0.5 * (w_p + ws_crit_b)` on an unbracketed downward 4x
+        //   blow-up (verified to <=0.005 ft across 26/26 WAILUPE.LOG cases including RS 1.26,
+        //   0.45, 1.18, 0.22, and new_w1_5 P3 RS 1.1425* I=4->5); else climb by +10% depth.
+        let iter4_secant_exit = iter == 4
+            && prev_trial.is_some_and(|(w_p, err_p)| {
+                w > w_p && err * err_p > 0.0 && err.abs() < err_p.abs()
+            });
+        if !is_subcritical && iter < 10 && ws_comp < z2_min && !iter4_secant_exit {
+            let (w_next, keep_prev) = if iter <= 3 && prev_trial.is_some() {
+                let (w_p, err_p) = prev_trial.unwrap();
+                (w + 0.7 * (w_p - w), err * err_p > 0.0)
             } else if let Some((b_lo, b_hi)) = valid_bracket {
-                0.5 * (b_lo + b_hi)
+                (0.5 * (b_lo + b_hi), false)
+            } else if prev_trial.is_some_and(|(w_p, _)| w < w_p)
+                && best.is_some_and(|(_, be, _)| err * be > 0.0 && err.abs() >= 4.0 * be.abs())
+            {
+                let (w_p, _) = prev_trial.unwrap();
+                (0.5 * (w_p + ws_crit_b), false)
             } else {
-                (w + 0.10 * (w - z2_min)).min(ws_crit_b)
+                ((w + 0.10 * (w - z2_min)).min(ws_crit_b), false)
             };
-            prev_trial = None;
+            prev_trial = if keep_prev { Some((w, err)) } else { None };
             w = w_next.clamp(z2_min + 1e-5, ws_crit_b);
             continue;
         }
@@ -748,5 +765,131 @@ mod tests {
             "expected WSCHECK to adopt physical upper trial (>21.42 m), got {:.4}",
             out.wsel
         );
+    }
+
+    /// Supercritical unbracketed below-bed blow-up at `iter > 3` (verified to <=0.005 ft across
+    /// 26/26 WAILUPE.LOG cases including RS 1.26, 0.45, and new_w1_5 P3 RS 1.1425* I=4->5):
+    /// instead of crawling up by +10% depth from the blown-up trial, HEC-RAS jumps halfway
+    /// between the previous trial `w_p` and `ws_crit` (`0.5 * (w_p + ws_crit)`).
+    #[test]
+    fn supercritical_below_bed_unbracketed_after_iter3_bisects_prev_toward_critical() {
+        let min_err_fb = |y_trial: f64,
+                          err_trial: f64,
+                          _comp: Option<(f64, f64)>,
+                          _crit: Option<(f64, f64)>,
+                          sf: Option<f64>,
+                          _ws_crit: f64,
+                          _lower: f64|
+         -> StepOutcome {
+            StepOutcome {
+                wsel: y_trial + err_trial,
+                case: StandardStepCase::MinimumError,
+                sf,
+                err: err_trial.abs(),
+            }
+        };
+        let mut tols = StepTolerances::default();
+        tols.max_trials = 6;
+        let env = StdRealEnv {
+            z2_min: 100.0,
+            tols,
+            is_subcritical: false,
+            d_prev: 10.0,
+            has_ineff_override: false,
+            y1: 112.0,
+            ws_crit: 110.0,
+            bisect_even_subcritical: false,
+            minimum_error_fallback: &min_err_fb,
+        };
+        // Record visited trial elevations; trigger a downward secant blow-up at iter 4 (`w < 105`
+        // gives `ws_comp < z2_min = 100`) after `w_3 = 109.6`, verifying `w_5 = 0.5*(109.6 + 110.0) = 109.8`.
+        let visited = std::cell::RefCell::new(Vec::<f64>::new());
+        let eval = |w: f64| {
+            visited.borrow_mut().push(w);
+            let n = visited.borrow().len();
+            let err = match n {
+                1 => -0.20, // iter 0 at 109.0 -> w1 = 108.86
+                2 => -0.25, // iter 1 at 108.86 -> secant jumps up toward 109.56
+                3 => -0.15, // iter 2 -> continues up toward 109.6+
+                4 => -0.17, // iter 3 at w_p (~109.6): err worsened -> secant shoots down below 105!
+                _ if w < 107.0 => -20.0, // iter 4: ws_comp < z2_min (100.0)
+                _ => -0.12, // iter 5 at 0.5*(w_p + ws_crit)
+            };
+            Some((err, 0.02))
+        };
+        let _ = std_real_trials(&env, &eval, 109.0, 100.0, None, 110.0).expect("outcome");
+        let v = visited.borrow();
+        assert!(v.len() >= 6, "expected at least 6 trials, got {:?}", *v);
+        let w3 = v[3];
+        let w4 = v[4];
+        let w5 = v[5];
+        assert!(w4 < 107.0, "expected blow-up trial at iter 4, got w4={w4:.4} (all={v:?})");
+        let expected_w5 = 0.5 * (w3 + 110.0);
+        assert!(
+            (w5 - expected_w5).abs() < 1e-6,
+            "expected iter 5 to bisect 0.5*(w3+ws_crit)={expected_w5:.4}, got w5={w5:.4} (all={v:?})"
+        );
+    }
+
+    /// Supercritical below-bed oscillation on `iter = 1..=3` followed by `iter == 4` secant exit
+    /// (verified on HEC-RAS A13 P3 RS 720, ex_wail1 RS 0.22/1.40/1.18, and new_w0_5 RS .083333*):
+    /// `iter = 1..=3` damps 70% back toward `w_p` while preserving same-sign secant history, and
+    /// `iter == 4` exits upward via secant when error improves.
+    #[test]
+    fn supercritical_below_bed_iter1_to_3_damps_and_iter4_exits_via_secant() {
+        let min_err_fb = |y_trial: f64,
+                          err_trial: f64,
+                          _comp: Option<(f64, f64)>,
+                          _crit: Option<(f64, f64)>,
+                          sf: Option<f64>,
+                          _ws_crit: f64,
+                          _lower: f64|
+         -> StepOutcome {
+            StepOutcome {
+                wsel: y_trial + err_trial,
+                case: StandardStepCase::MinimumError,
+                sf,
+                err: err_trial.abs(),
+            }
+        };
+        let mut tols = StepTolerances::default();
+        tols.max_trials = 6;
+        let env = StdRealEnv {
+            z2_min: 100.0,
+            tols,
+            is_subcritical: false,
+            d_prev: 5.0,
+            has_ineff_override: false,
+            y1: 112.0,
+            ws_crit: 108.0,
+            bisect_even_subcritical: false,
+            minimum_error_fallback: &min_err_fb,
+        };
+        let visited = std::cell::RefCell::new(Vec::<f64>::new());
+        // At iter 0 (w = 103.5), ws_comp = 101.5 > z2_min (100.0), so iter 0 steps down by
+        // -0.14 * d_prev = -0.7 to w = 102.8. Below 103.4, err = -5.0 + 10.0 * (w - 103.5) has
+        // ws_comp < 100.0 and root at 104.0: iter 1..3 damp 70% back and forth, and iter 4
+        // exits via secant directly to 104.0!
+        let eval = |w: f64| {
+            visited.borrow_mut().push(w);
+            let err = if (w - 103.5).abs() < 1e-9 {
+                -2.5
+            } else {
+                -5.0 + 10.0 * (w - 103.5)
+            };
+            Some((err, 0.02))
+        };
+        let out = std_real_trials(&env, &eval, 103.5, 100.0, None, 108.0).expect("outcome");
+        let v = visited.borrow();
+        assert_eq!(out.case, StandardStepCase::Balanced);
+        assert!((out.wsel - 104.0).abs() < 1e-4, "expected root 104.0, got {:.4} (v={v:?})", out.wsel);
+        // iter 0: 103.5 -> iter 1: 102.8 (0.14*5=0.7) -> iter 2: 102.8+0.7*0.7=103.29
+        // -> iter 3: 103.29+0.7*(102.8-103.29)=102.947 -> iter 4: 102.947+0.7*(103.29-102.947)=103.1871
+        // -> iter 5: exact secant to 104.0!
+        assert!((v[1] - 102.8).abs() < 1e-6, "v={v:?}");
+        assert!((v[2] - 103.29).abs() < 1e-6, "v={v:?}");
+        assert!((v[3] - 102.947).abs() < 1e-6, "v={v:?}");
+        assert!((v[4] - 103.1871).abs() < 1e-6, "v={v:?}");
+        assert!((v[5] - 104.0).abs() < 1e-6, "expected iter 4 secant exit to 104.0, got v={v:?}");
     }
 }
