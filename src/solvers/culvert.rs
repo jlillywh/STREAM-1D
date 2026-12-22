@@ -1826,7 +1826,7 @@ impl CulvertGeometry {
 fn solve_inlet_control_elevation(
     geom: &CulvertGeometry,
     q_cfs: f64,
-    span_ft: f64,
+    _span_ft: f64,
     rise_ft: f64,
     len_ft: f64,
     z_up_ft: f64,
@@ -1936,7 +1936,7 @@ fn solve_gvf_step(
     for _ in 0..40 {
         let y2 = 0.5 * (low + high);
         
-        let (area2, k2, sf2, v2, hv2) = if y2 >= geom.rise {
+        let (_area2, _k2, sf2, _v2, hv2) = if y2 >= geom.rise {
             let area_full = geom.effective_area(geom.rise, d_b);
             let p_full = geom.effective_perimeter(geom.rise, d_b);
             let r_full = if p_full > 1e-9 { area_full / p_full } else { 0.0 };
@@ -2388,6 +2388,7 @@ fn inlet_control_burps_to_full_outlet(
     f_tw >= f_sup
 }
 
+#[cfg(test)]
 fn compute_gvf_outlet_control(
     geom: &CulvertGeometry,
     q_cfs: f64,
@@ -2457,9 +2458,6 @@ fn solve_culvert_barrel_internal(params: &CulvertSolveParams, q: f64) -> BarrelS
 
     let (span_ft, len_ft) = apply_barrel_skew(params.skew_deg, span_ft, len_ft);
     let geom = CulvertGeometry::new(params, span_ft, rise_ft);
-
-    let d_eff = (rise_ft - db_ft).max(0.01);
-    let a_full_eff = geom.effective_area(rise_ft, db_ft);
 
     let us_vel_ft = if params.units == UnitSystem::Metric {
         params.us_velocity / FT_TO_M
@@ -2682,6 +2680,7 @@ pub(crate) fn weir_flow_us(
     cw * length_ft * head.powf(1.5) * factor
 }
 
+#[cfg(test)]
 pub(crate) fn roadway_profile_weir_flow(
     cw_us: f64,
     wsel_ft: f64,

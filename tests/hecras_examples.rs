@@ -423,17 +423,7 @@ fn hecras_wailupe_mixed() {
             ],
         ),
         ("g02_wailupe_lower_p2", 0.008, 0.05, &[]),
-        (
-            "g02_wailupe_lower_p3",
-            0.010,
-            0.065,
-            &[
-                (".475714", 0.95, "0.10 ft supercritical WSCHECK threshold edge at levee crest (HEC-RAS err 0.1026 vs 0.0999 ft)"),
-                (".467143", 0.26, "downstream propagation from .475714"),
-                ("0.40", 0.68, "two balanced subcritical roots straddle levee crest 20.02 ft (19.65 confined vs 20.24 overtopped)"),
-                (".391429", 0.14, "slice critical-depth difference below 0.40"),
-            ],
-        ),
+        ("g02_wailupe_lower_p3", 0.003, 0.015, &[]),
         // Scaled-flow WAILUPE.g02/p02 runs (0.5x, 0.75x, 0.9x, 1.2x, 1.5x).
         ("w0_5_wailupe_upper_p1", 0.002, 0.010, &[]),
         ("w0_5_wailupe_upper_p2", 0.002, 0.010, &[]),
@@ -451,8 +441,8 @@ fn hecras_wailupe_mixed() {
         ("w0_75_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
         ("w0_75_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w0_75_wailupe_lower_p1", 0.005, 0.035, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
-        ("w0_75_wailupe_lower_p2", 0.006, 0.135, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
-        ("w0_75_wailupe_lower_p3", 0.008, 0.140, &[("0.12", 0.025, "pressure+weir at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p2", 0.003, 0.045, &[("0.12", 0.01, "sluice pressure at bridge 0.105")]),
+        ("w0_75_wailupe_lower_p3", 0.004, 0.060, &[("0.12", 0.010, "pressure+weir at bridge 0.105")]),
         ("w0_9_wailupe_upper_p1", 0.006, 0.025, &[]),
         ("w0_9_wailupe_upper_p2", 0.005, 0.02, &[]),
         ("w0_9_wailupe_upper_p3", 0.008, 0.06, &[]),
@@ -470,7 +460,7 @@ fn hecras_wailupe_mixed() {
         ("w1_2_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w1_2_wailupe_lower_p1", 0.008, 0.460, &[("0.12", 0.01, "pressure+weir at bridge 0.105")]),
         ("w1_2_wailupe_lower_p2", 0.007, 0.070, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
-        ("w1_2_wailupe_lower_p3", 0.005, 0.025, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_2_wailupe_lower_p3", 0.004, 0.015, &[]),
         ("w1_5_wailupe_upper_p1", 0.008, 0.04, &[]),
         ("w1_5_wailupe_upper_p2", 0.006, 0.035, &[]),
         ("w1_5_wailupe_upper_p3", 0.002, 0.010, &[]),
@@ -478,7 +468,7 @@ fn hecras_wailupe_mixed() {
         ("w1_5_kului_gorge_headwaters_p2", 0.002, 0.010, &[]),
         ("w1_5_kului_gorge_headwaters_p3", 0.002, 0.010, &[]),
         ("w1_5_wailupe_lower_p1", 0.006, 0.230, &[]),
-        ("w1_5_wailupe_lower_p2", 0.005, 0.070, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
+        ("w1_5_wailupe_lower_p2", 0.003, 0.020, &[]),
         ("w1_5_wailupe_lower_p3", 0.006, 0.085, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
     ];
 

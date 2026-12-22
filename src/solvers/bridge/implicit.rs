@@ -3,9 +3,10 @@
 use crate::geometry::GeometryTable;
 
 use super::geometry::BridgeGeometry;
+#[cfg(test)]
+use super::low_flow::classify_low_flow;
 use super::low_flow::{
-    classify_low_flow, solve_low_flow_class_a, solve_low_flow_class_b, solve_low_flow_class_c,
-    upstream_energy_grade,
+    solve_low_flow_class_a, solve_low_flow_class_b, solve_low_flow_class_c, upstream_energy_grade,
 };
 use super::types::LowFlowClass;
 
@@ -22,6 +23,7 @@ pub(crate) struct BridgeHeadwaterImplicitResidual {
 }
 
 /// B1: classify once per residual evaluation; caller pins `pinned` across the Preissmann step.
+#[cfg(test)]
 pub(crate) fn bridge_implicit_pin_class(
     q_metric: f64,
     tw_m: f64,
@@ -104,6 +106,7 @@ fn hw_escalates_to_high_flow(
     egl > geom.low_chord_max_m
 }
 
+#[cfg(test)]
 fn centered_hw_derivatives(
     q_metric: f64,
     tw_m: f64,
@@ -153,6 +156,7 @@ fn centered_hw_derivatives(
 }
 
 /// Headwater residual: R = y_hw − HW_low(y_tw, Q) with pinned low-flow class.
+#[cfg(test)]
 pub(crate) fn bridge_headwater_implicit_rhs(
     y_hw_metric: f64,
     y_tw_metric: f64,

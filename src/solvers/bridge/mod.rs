@@ -14,8 +14,8 @@ mod types;
 pub mod wspro;
 
 pub use ice_debris::{ice_debris_params_for_bridge, BridgeIceDebrisParams};
+#[cfg(test)]
 pub(crate) use geometry::build_bridge_geometry;
-pub(crate) use section::bridge_q_to_metric_magnitude;
 pub use section::{
     apply_bridge_skew, mirror_bridge_section_context, BridgeFlowDirection, BridgeFrictionLengths,
     BridgeFrictionWeighting, BridgeSectionContext,

@@ -352,7 +352,7 @@ fn hecras_unsteady_projects() {
     let json = include_str!("../verification/fixtures/hecras_unsteady.json");
     let projects: Projects = serde_json::from_str(json).expect("fixture");
     // Mean difference of all levels and of the highest levels (ft), and of the flows (% of the highest).
-    let limits = [(0.08, 0.05, 0.5), (0.13, 0.15, 0.3)];
+    let limits = [(0.040, 0.050, 0.45), (0.085, 0.040, 0.10)];
     for (case, limit) in projects.cases.iter().zip(limits) {
         let result = run(&case.inputs);
         let (mut levels, mut flows, mut peaks) = (Vec::new(), Vec::new(), Vec::new());

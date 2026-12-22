@@ -915,9 +915,23 @@ impl FourSectionBridge<'_> {
             if let (Some(x), Some(y)) = (ra, rb) {
                 let (r_lo, r_hi) = if a < b { (x, y) } else { (y, x) };
                 if r_lo < 0.0 && r_hi > 0.0 {
-                    let cand = refine((a, x), (b, y), |w| residual(w));
-                    if residual(cand).is_some_and(|r| r.is_finite() && r.abs() <= max_jump) {
-                        return Some(cand);
+                    let mut cand = refine((a, x), (b, y), |w| residual(w));
+                    if let Some(r) = residual(cand) {
+                        if r.is_finite() && r.abs() <= max_jump {
+                            // At an upward step discontinuity (r(z-) < 0 < r(z+)), midpoint
+                            // rounding of `refine` can arbitrarily land on z- or z+. Step onto
+                            // the upper side (r >= 0) so energy is deterministically conserved
+                            // (`EG >= EG_1 + HL`, matching HEC-RAS WSCHECK `w - r` upward step).
+                            if r < -1e-4 {
+                                let cand_hi = cand + 1e-6;
+                                if residual(cand_hi).is_some_and(|rh| {
+                                    rh.is_finite() && rh >= 0.0 && rh <= max_jump
+                                }) {
+                                    cand = cand_hi;
+                                }
+                            }
+                            return Some(cand);
+                        }
                     }
                 }
             }
@@ -1551,6 +1565,7 @@ impl FourSectionBridge<'_> {
         (bd, bu, two)
     }
 
+    #[cfg(test)]
     pub(crate) fn momentum_answer(&self, tailwater: f64, q: f64) -> f64 {
         self.momentum_profile(tailwater, q).2
     }
@@ -5444,5 +5459,16 @@ mod tests {
             "resolved bench crossing must not emit fallback warning: {:?}",
             br.root_fallback.get()
         );
+        // Must deterministically settle on the upper (r >= 0, EG >= target_eg) side of the
+        // upward step discontinuity so downstream bridge steps never drop energy across the bench.
+        for frac in [0.15, 0.35, 0.5, 0.65, 0.85] {
+            let tgt = eg_lo + frac * (eg_hi - eg_lo);
+            let w_f = br.level_for_energy(tgt, q);
+            let eg_f = br.energy_grade(Section::Two, w_f, q);
+            assert!(
+                eg_f >= tgt - 1e-6,
+                "frac={frac}: subcritical_step_crossing landed on lower side of step (eg={eg_f:.6} < target={tgt:.6})"
+            );
+        }
     }
 }

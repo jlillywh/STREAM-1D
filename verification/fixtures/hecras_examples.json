@@ -2,7 +2,7 @@
   "cases": [
     {
       "name": "beaver_creek_pressure_weir",
-      "source": "HEC-RAS Applications Guide, Example 2",
+      "source": "HEC-RAS 7.0.2 Example 2 (BEAVCREK.p03.hdf, Profile 3, Q=14000 cfs)",
       "payload": {
         "reach_lengths_left": [
           440,
@@ -2570,27 +2570,27 @@
         ]
       },
       "hecras_wsel": [
-        220.01,
-        219.01,
-        218.49,
-        218.27,
-        218.14,
-        217.96,
-        217.32,
-        215.62,
-        214.64,
-        213.33,
-        212.54,
+        220.0222,
+        219.0439,
+        218.5341,
+        218.3151,
+        218.1861,
+        218.0109,
+        217.3265,
+        215.6465,
+        214.6364,
+        213.333,
+        212.5445,
         211.8
       ],
       "hecras_tributary_wsel": null,
       "bridge_flow_type": "weir",
-      "max_mean": 0.03,
-      "max_difference": 0.06
+      "max_mean": 0.005,
+      "max_difference": 0.012
     },
     {
       "name": "beaver_creek_high_flow_energy",
-      "source": "HEC-RAS Applications Guide, Example 2",
+      "source": "HEC-RAS 7.0.2 Example 2 (BEAVCREK.p04.hdf, Profile 3, Q=14000 cfs)",
       "payload": {
         "reach_lengths_left": [
           440,
@@ -5160,23 +5160,23 @@
         ]
       },
       "hecras_wsel": [
-        219.95,
-        218.87,
-        218.29,
-        218.03,
-        217.88,
-        217.65,
-        217.11,
-        215.62,
-        214.64,
-        213.33,
-        212.54,
+        219.9754,
+        218.9374,
+        218.3862,
+        218.1452,
+        218.0007,
+        217.8004,
+        217.0351,
+        215.6459,
+        214.6364,
+        213.333,
+        212.5445,
         211.8
       ],
       "hecras_tributary_wsel": null,
       "bridge_flow_type": "energy",
-      "max_mean": 0.08,
-      "max_difference": 0.2
+      "max_mean": 0.004,
+      "max_difference": 0.01
     },
     {
       "name": "putah_creek_mixed_flow",
@@ -16070,8 +16070,8 @@
       ],
       "hecras_tributary_wsel": null,
       "bridge_flow_type": "weir",
-      "max_mean": 0.015,
-      "max_difference": 0.035
+      "max_mean": 0.008,
+      "max_difference": 0.02
     },
     {
       "name": "putah_creek_mixed_flow_pressure_6000",
@@ -18249,8 +18249,8 @@
       ],
       "hecras_tributary_wsel": null,
       "bridge_flow_type": "weir",
-      "max_mean": 0.015,
-      "max_difference": 0.03
+      "max_mean": 0.008,
+      "max_difference": 0.022
     },
     {
       "name": "stream_junction_energy",
@@ -39837,8 +39837,8 @@
         -4.0
       ],
       "gate_flow": 20000,
-      "max_mean": 0.015,
-      "max_difference": 0.015,
+      "max_mean": 0.005,
+      "max_difference": 0.01,
       "source": "HEC-RAS 7.0.2 Example 12 (NIT.p01.hdf, all 35 sections; 1998 HEC-RAS 2.x printed manual had RS 41.76 WSEL=6.12, Q_gate=20000)"
     },
     {
@@ -47715,8 +47715,8 @@
         6.7091
       ],
       "gate_flow": 39855.05,
-      "max_mean": 0.04,
-      "max_difference": 0.04,
+      "max_mean": 0.01,
+      "max_difference": 0.015,
       "source": "HEC-RAS 7.0.2 Example 12 (NIT.p01.hdf, all 35 sections; 1998 HEC-RAS 2.x printed manual had RS 41.76 WSEL=9.76, Q_gate=39909.71)"
     },
     {
@@ -55593,8 +55593,8 @@
         14.2667
       ],
       "gate_flow": 39966.84,
-      "max_mean": 0.025,
-      "max_difference": 0.025,
+      "max_mean": 0.01,
+      "max_difference": 0.015,
       "source": "HEC-RAS 7.0.2 Example 12 (NIT.p01.hdf, all 35 sections; 1998 HEC-RAS 2.x printed manual had RS 41.76 WSEL=17.89, Q_gate=38770.94)"
     },
     {
