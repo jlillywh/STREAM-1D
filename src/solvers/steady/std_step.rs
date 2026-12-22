@@ -376,10 +376,29 @@ pub(super) fn std_real_trials(
                 }
             };
             // If a sign-change bracket is known and the step jumps outside it, bisect.
+            // In subcritical flow before critical-depth probing (`probe_stage == 0`), if an
+            // inverted bracket (`wn < wp`, e.g. across a non-monotonic overbank terrace as in
+            // WAILUPE.LOG new_w1_5 P1 RS .84* I=3..20) attempts to step downward (`cand <= wp`)
+            // onto an unphysical wrong-sign root, HEC-RAS's `cand <= wsl || cand >= wsh` check
+            // bisects to `0.5 * (wp + wn)` instead.
             // At the Phase 1 -> Phase 2 handoff (iter == 10 in supercritical), HEC-RAS takes
             // the secant step before starting bracketed alternation at iter >= 11 (verified in
             // WAILUPE.LOG RS .475714* I=10 -> 23.88).
-            if is_subcritical || iter != 10 {
+            if is_subcritical {
+                if let Some((b_lo, b_hi)) = valid_bracket {
+                    let cand = w + step;
+                    if (b_hi - b_lo) > 1e-9 && (cand <= b_lo || cand >= b_hi) {
+                        step = 0.5 * (b_lo + b_hi) - w;
+                    }
+                } else if probe_stage == 0 {
+                    if let (Some((wn, _)), Some((wp, _))) = (neg_bracket, pos_bracket) {
+                        let cand = w + step;
+                        if wp > wn + 1e-9 && cand <= wp {
+                            step = 0.5 * (wp + wn) - w;
+                        }
+                    }
+                }
+            } else if iter != 10 {
                 if let Some((b_lo, b_hi)) = valid_bracket {
                     let cand = w + step;
                     if (b_hi - b_lo) > 1e-9 && (cand <= b_lo || cand >= b_hi) {
@@ -664,6 +683,66 @@ mod tests {
         assert!(
             (got - 11.75).abs() <= tol,
             "expected under-deck root ~11.75 below high_chord {high_chord}, got {got}"
+        );
+    }
+
+    /// Inverted subcritical bracket (`wn < wp` before critical-depth probing, matching HEC-RAS
+    /// WAILUPE.LOG `new_w1_5` P1 RS `.84*` I=3..20): when a non-monotonic overbank terrace creates
+    /// `err < 0` at `wn` and `err > 0` at `wp > wn`, a downward secant step (`cand <= wp`) toward
+    /// the unphysical wrong-sign root must bisect to `0.5 * (wp + wn)` so `WSCHECK` keeps the
+    /// physical upper `MinimumError` trial instead of converging onto the wrong-sign crossing.
+    #[test]
+    fn inverted_subcritical_bracket_bisects_instead_of_taking_wrong_sign_root() {
+        let min_err_fb = |y_trial: f64,
+                          err_trial: f64,
+                          _comp: Option<(f64, f64)>,
+                          _crit: Option<(f64, f64)>,
+                          sf: Option<f64>,
+                          _ws_crit: f64,
+                          _lower: f64|
+         -> StepOutcome {
+            StepOutcome {
+                wsel: y_trial + err_trial,
+                case: StandardStepCase::MinimumError,
+                sf,
+                err: err_trial.abs(),
+            }
+        };
+        let env = StdRealEnv {
+            z2_min: 17.0,
+            tols: StepTolerances::default(),
+            is_subcritical: true,
+            d_prev: 3.5,
+            has_ineff_override: false,
+            y1: 20.5,
+            ws_crit: 20.96,
+            bisect_even_subcritical: false,
+            minimum_error_fallback: &min_err_fb,
+        };
+        // Non-monotonic error mirroring WAILUPE new_w1_5 P1 RS .84* (m):
+        // err < 0 at 21.12 -> 21.04 -> 20.96 (err decreases on last step so secant jumps up),
+        // err = +0.015 m at 21.43 (wrong-sign zero crossing near 21.38 m).
+        let eval = |w: f64| {
+            let e = if w <= 21.04 {
+                -0.075 - 0.20 * (21.04 - w)
+            } else if w <= 21.25 {
+                -0.075 - 0.45 * (w - 21.04)
+            } else {
+                -0.17 + 1.03 * (w - 21.25)
+            };
+            Some((e, 0.015))
+        };
+        let out = std_real_trials(&env, &eval, 21.12, 20.96, None, 20.96).expect("outcome");
+        assert!(
+            matches!(out.case, StandardStepCase::MinimumError),
+            "expected MinimumError (not wrong-sign Balanced root), got {:?} at {:.4}",
+            out.case,
+            out.wsel
+        );
+        assert!(
+            out.wsel > 21.42,
+            "expected WSCHECK to adopt physical upper trial (>21.42 m), got {:.4}",
+            out.wsel
         );
     }
 }

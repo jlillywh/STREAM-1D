@@ -479,7 +479,7 @@ fn hecras_wailupe_mixed() {
         ("w1_5_kului_gorge_headwaters_p1", 0.0005, 0.006, &[]),
         ("w1_5_kului_gorge_headwaters_p2", 0.001, 0.007, &[]),
         ("w1_5_kului_gorge_headwaters_p3", 0.001, 0.008, &[]),
-        ("w1_5_wailupe_lower_p1", 0.0045, 0.229, &[]),
+        ("w1_5_wailupe_lower_p1", 0.0022, 0.038, &[]),
         ("w1_5_wailupe_lower_p2", 0.0025, 0.02, &[]),
         ("w1_5_wailupe_lower_p3", 0.006, 0.085, &[("0.12", 0.02, "pressure+weir at bridge 0.105")]),
     ];
