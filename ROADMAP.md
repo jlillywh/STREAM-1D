@@ -117,6 +117,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 
 4. **Wailupe RS `.6` edges (blocked twice, documented):** `w0_5_wailupe_lower_p3` (`-0.1349 ft`), `w0_9_wailupe_lower_p1` (`-0.0988 ft`), `w1_2_wailupe_lower_p1` (`+0.4472 ft`) are all RS `.6`, the upstream bounding section (Section 2) of bridge `.595`, solved inside `FourSectionBridge` (not in the `STD_REAL` loop; a `STD_REAL` trace shows no RS `.6` trials). HEC-RAS stops its bridge `B_STDSTP` at its own iteration lattice (`err <= 0.01 ft`, Phase 2 `+0.10 ft` probes: `33.49, 33.60 (err 0.0102), 33.71`), while our bridge root finder takes a different point inside the flat `|res| < 0.01 ft` band (`33.5763`, res `-0.0064 ft`; exact energy root ~`33.68`). Proposed approach: drive the bridge upstream energy step with the same `STD_REAL` trial sequence as `steady.rs` instead of `root_from`. Larger change; needs its own plan and the `new_w0_5`/`new_w0_9` `WAILUPE.LOG` `B_STDSTP` blocks.
 
+5. **Example bounds tightened (done):** 63 loose Critical Creek and Wailupe example bounds in `tests/hecras_examples.rs` lowered to measured actual + 5% (max) / +30% (mean); none raised, exempted cases untouched; `12/12` examples pass.
+
 ## Next (Priority Order)
 
 1. **Merge PR #75 (`feat/stage-f-edges-2 -> main`)** once all GitHub checks are green and CEO approves, and confirm post-merge `main` CI green.
