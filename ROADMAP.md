@@ -135,5 +135,4 @@ Baseline read-only audit against `/home/jason/MissionControl/handoffs/orders/WEB
 
 ## Open CEO Questions
 
-1. May we merge STREAM-1D engine PR #75 (`feat/stage-f-edges-2 -> main`) once all GitHub CI checks are green? **Recommendation: Yes.**
-   Details: Lands six verified Stage F improvements (`415c88e`, `0d4bb45`, `8b200f9`, `5e73630`, `cd63ae7`, `cee6e0d`) + parity doc sync (`52dcf42`) with zero compiler warnings, `511/511` lib, `12/12` examples, `50/50` steady ladder, `7/7` unsteady ladder, `12/12` unsteady, `25/25` WASM contract, and `.agy/limits.py da65671 HEAD`: `77 77 lowered 133 raised 0`. PR: `https://github.com/jlillywh/STREAM-1D/pull/75`.
+*(None open. Answered: Q `0c03b634cc4f` - merge engine PR #75 once all GitHub checks are green: **approved by the CEO and merged** at `e139ae4` with 4/4 checks green on head `16c38b2`; post-merge `main` CI run `50976595521` in progress, to be recorded here when it finishes.)*
