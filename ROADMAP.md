@@ -18,7 +18,7 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
   - `cd63ae7`: settled `FourSectionBridge::subcritical_step_crossing` deterministically on the upper (`r >= 0`, energy-conserving) side of upward step discontinuities, dropping `w0_75_wailupe_lower_p2` `0.1204 -> 0.0405 ft` (bound tightened `0.006/0.135 -> 0.003/0.045`).
   - `cee6e0d` & `52dcf42`: updated `beaver_creek_pressure_weir` (`0.003/0.010 ft`) and `beaver_creek_high_flow_energy` (`0.002/0.004 ft`) in `hecras_examples.json` to CEO-approved HEC-RAS 7.0.2 (`BEAVCREK.p03.hdf`/`p04.hdf`), tightened 7 example bounds (`putah_creek_4200/6000`, `inline_gates_3/5/7`), and synced `docs/reference/hecras_parity.md`.
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Dedicated worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. CEO staging items #1–#6 (`5b567959`, `1.15.1`) and P0 #7 WASM startup hang (`dcd1e893`) were folded by Chief into `release/2026-12-21 @ 0925cd06` and cleanly merged into post-release **`feat/stream1d-web-next-after-1221`** at **`a2bd35d9`** (`88/88` Django + `30/30` worker stress + `axe-core` PASS). P0 #8 (`77661415` on `fix/stream1d-staging-1221`, **`1.15.2`**) adds progress-aware init watchdog (`15s` stall / `120s` cap), immutable content-hashed cacheable WASM (`/tools/stream1d/wasm/<hash>/stream1d_bg.wasm`), non-killing long-solve elapsed monitor, and extended 30x + Fast/Slow 3G + 22 s long-solve stress tests (`stream1d_release.py check --since staging/main` PASS, `82/82` Django + all UI suites PASS; reported to Chief for `release/2026-12-21`). Ready for **`1.16`** after `release/2026-12-21` ships.
+- **Web companion:** Worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. **SHIPPED TO PRODUCTION** (Heroku v1047, tag `release-2026-12-21` @ `b5796805`, all live checks passed): STREAM-1D `1.15.2` with CEO staging items #1-#6, P0 #7 startup-hang fix (`dcd1e893`) and P0 #8 progress-aware watchdog, immutable hashed WASM and non-killing long solves (`77661415`). Post-release branch `feat/stream1d-web-next-after-1221` now contains the release (merge `dd7faf58`). Next web version: **`1.16`**.
 
 ## Done
 
@@ -112,12 +112,12 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 ## Active
 
 1. **PR #75 (`feat/stage-f-edges-2 -> main`, `https://github.com/jlillywh/STREAM-1D/pull/75`):** Opened with 6 verified Stage F commits (`415c88e`, `0d4bb45`, `8b200f9`, `5e73630`, `cd63ae7`, `cee6e0d`) + `docs/reference/hecras_parity.md` (`52dcf42`), `0` compiler warnings, `511/511` lib, `12/12` examples, `50/50` steady ladder, `7/7` unsteady ladder, `12/12` unsteady, `25/25` WASM contract, and `.agy/limits.py`: `lowered 133, raised 0`. Awaiting CI green + CEO merge approval.
-2. **Web companion (`feat/stream1d-web-next-after-1221` @ `a2bd35d9`, `fix/stream1d-staging-1221` @ `77661415` `1.15.2`):** Post-release branch synced with `release/2026-12-21 @ 0925cd06`; Item 8 (`77661415`, `1.15.2`) reported to Chief for `release/2026-12-21`. Next: once `release/2026-12-21` ships, merge final `release/2026-12-21` into `feat/stream1d-web-next-after-1221`, rebuild WASM from `main` (post-PR #75), and prepare `1.16`.
+2. **Web companion (`feat/stream1d-web-next-after-1221` @ `dd7faf58`):** Contains production `release-2026-12-21` (`1.15.2`). Next: rebuild WASM from the latest verified engine, bump to `1.16`, run `stream1d_release.py check --since production/main` plus the full browser suite, then prepare the PR (no push or deploy without the Chief).
 
 ## Next (Priority Order)
 
 1. **Merge PR #75 (`feat/stage-f-edges-2 -> main`)** once all GitHub checks are green and CEO approves, and confirm post-merge `main` CI green.
-2. **Web companion release `1.16` (after CEO approves staging -> prod for `release/2026-12-21`):** Merge final `release/2026-12-21` (including P0 #8 `77661415` `1.15.2`) into `feat/stream1d-web-next-after-1221`, rebuild WASM with latest `feat/stage-f-edges-2`, bump `stream1d/__init__.py` + `CHANGELOG.md` + release notes to `1.16`, run `stream1d_release.py check` + full browser suite, and prepare PR.
+2. **Web companion release `1.16`:** Rebuild WASM with the latest verified engine on `feat/stream1d-web-next-after-1221`, bump `stream1d/__init__.py` + `CHANGELOG.md` + release notes to `1.16`, run `stream1d_release.py check` + the full browser suite, and prepare the PR for the Chief.
 
 ## Quality Gaps (STREAM-1D Web — `lillywhite_web/stream1d`)
 
