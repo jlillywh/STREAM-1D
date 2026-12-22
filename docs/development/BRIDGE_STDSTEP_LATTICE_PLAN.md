@@ -1,6 +1,6 @@
 # Plan: bridge upstream step follows the HEC-RAS STD_REAL trial sequence
 
-Status: plan only (no engine change yet). Acceptance test: `wailupe_bridge_upstream_rs_06_matches_hecras_trial_lattice`
+Status: step 1 (extraction) done and committed; steps 2 and 3 open. Acceptance test: `wailupe_bridge_upstream_rs_06_matches_hecras_trial_lattice`
 in `tests/hecras_examples.rs` (currently `#[ignore]`).
 
 ## Problem
@@ -36,6 +36,7 @@ HEC-RAS 7.0.2 there by 0.06 to 0.45 ft while every other section is within about
    `err = WS_computed - WS_assumed`. Move the trial loop (about 420 lines: Trial 0/1 damping, secant, supercritical
    rules, Phase 2 probe, brackets, minimum-error fallback) into a pure function
    `std_real_trials(eval, bounds, tolerances) -> Option<StepOutcome>` in a new module `solvers/std_step.rs`.
+   **Done:** `src/solvers/steady/std_step.rs` holds `std_real_trials` (moved verbatim; the caller passes the trial evaluator and a small `StdRealEnv`). Bit-identity gate (temporary hook hashing inputs and outcome bits of every `solve_step_varying_flow_outcome_with_options` call, sorted multiset compared before/after): 16 suites, about 73,000 calls, identical in every suite (lib, hecras_examples, hecras_ladder, hecras_ladder_unsteady, unsteady, wasm_json_contract, lateral_structures, robustness, bad_input, baldeagle, 6 bridge verifications, culvert). Hook scripts: `scratch/agy/bitid/` (not committed). Three unit tests cover `std_real_trials`.
    Gate: every existing test and `.agy/limits.py` output identical, bit for bit
    (`cargo test --release`, 50 steady ladder, 7 unsteady ladder, examples; compare the printed per-case numbers
    before and after).
