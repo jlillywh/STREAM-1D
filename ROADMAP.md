@@ -18,7 +18,7 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
   - `cd63ae7`: settled `FourSectionBridge::subcritical_step_crossing` deterministically on the upper (`r >= 0`, energy-conserving) side of upward step discontinuities, dropping `w0_75_wailupe_lower_p2` `0.1204 -> 0.0405 ft` (bound tightened `0.006/0.135 -> 0.003/0.045`).
   - `cee6e0d` & `52dcf42`: updated `beaver_creek_pressure_weir` (`0.003/0.010 ft`) and `beaver_creek_high_flow_energy` (`0.002/0.004 ft`) in `hecras_examples.json` to CEO-approved HEC-RAS 7.0.2 (`BEAVCREK.p03.hdf`/`p04.hdf`), tightened 7 example bounds (`putah_creek_4200/6000`, `inline_gates_3/5/7`), and synced `docs/reference/hecras_parity.md`.
 - **HEC-RAS runner:** `16ac067` hardens `run2.ps1`, `run_hecras.py`, and `.agy/ladder_gate.py` so every run unconditionally terminates its child `Ras*` process tree on exit, timeout, or `SIGTERM` (0 leaked `Ras*` processes).
-- **Web companion:** Worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. **SHIPPED TO PRODUCTION** (Heroku v1047, tag `release-2026-12-21` @ `b5796805`, all live checks passed): STREAM-1D `1.15.2` with CEO staging items #1-#6, P0 #7 startup-hang fix (`dcd1e893`) and P0 #8 progress-aware watchdog, immutable hashed WASM and non-killing long solves (`77661415`). Post-release branch `feat/stream1d-web-next-after-1221` now contains the release (merge `dd7faf58`). Next web version: **`1.16`**.
+- **Web companion:** Worktree `/home/jason/Lillywhite_Consulting-stream1d-web`. **SHIPPED TO PRODUCTION** (Heroku v1047, tag `release-2026-12-21` @ `b5796805`, all live checks passed): STREAM-1D `1.15.2` with CEO staging items #1-#6, P0 #7 startup-hang fix (`dcd1e893`) and P0 #8 progress-aware watchdog, immutable hashed WASM and non-killing long solves (`77661415`). Post-release branch `feat/stream1d-web-next-after-1221` now contains the release (merge `dd7faf58`). Next web version: **`1.16`** (ready: `46953ad4` on `feat/stream1d-web-next-after-1221`, WASM rebuilt from engine `a44a8f2`; 90/90 Django, release check vs `production/main`, 10 Node/UI suites incl. Slow/Fast 3G + 22 s solve PASS; waits for the Chief to schedule staging).
 
 ## Done
 
@@ -112,7 +112,8 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 ## Active
 
 1. **PR #75 (`feat/stage-f-edges-2 -> main`, `https://github.com/jlillywh/STREAM-1D/pull/75`):** Opened with 6 verified Stage F commits (`415c88e`, `0d4bb45`, `8b200f9`, `5e73630`, `cd63ae7`, `cee6e0d`) + `docs/reference/hecras_parity.md` (`52dcf42`), `0` compiler warnings, `511/511` lib, `12/12` examples, `50/50` steady ladder, `7/7` unsteady ladder, `12/12` unsteady, `25/25` WASM contract, and `.agy/limits.py`: `lowered 133, raised 0`. Awaiting CI green + CEO merge approval.
-2. **Web companion (`feat/stream1d-web-next-after-1221` @ `dd7faf58`):** Contains production `release-2026-12-21` (`1.15.2`). Next: rebuild WASM from the latest verified engine, bump to `1.16`, run `stream1d_release.py check --since production/main` plus the full browser suite, then prepare the PR (no push or deploy without the Chief).
+2. **Web companion (`feat/stream1d-web-next-after-1221` @ `46953ad4`, `1.16`):** Contains production `release-2026-12-21` plus the WASM rebuild and release note; verified locally, waiting for the Chief to schedule staging (no push or deploy by me).
+3. **Parked draft:** supercritical below-bed trial-step parity (`scratch/agy/supercritical_below_bed_draft.patch`) fixes `w1_5_wailupe_lower_p3` and A13 RS 720 but pushes `critical_creek_p02_q150` RS 10.200 to `0.0125 ft` and `w0_75_wailupe_upper_p1` RS 1.408 to `0.0100 ft`; needs a HEC-RAS RS 10.2 trial trace before retry.
 
 ## Next (Priority Order)
 
