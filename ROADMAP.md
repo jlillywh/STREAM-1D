@@ -7,6 +7,15 @@ Single source of truth for STREAM-1D engine parity (`night/ladder` in `/home/jas
 - **Engine audit:** `/home/jason/MissionControl/handoffs/stream1d_engine_audit.md`
 - **Preview artifacts:** `/home/jason/MissionControl/previews/stream1d/latest.png`, `/home/jason/MissionControl/previews/stream1d/demo.webm`
 
+## Vision (CEO 2026-12-22)
+
+1. **Phase A: 100% parity with HEC-RAS 7.0.2, done systematically one feature at a time.**
+   - Keep a parity matrix (`docs/HECRAS_PARITY_MATRIX.md`): one row per HEC-RAS steady-flow feature. Examples: cross sections, ineffective flow areas, levees, blocked obstructions, contraction/expansion losses, bridges (energy, momentum, Yarnell, WSPRO, pressure/weir), culverts (all shapes, inlet/outlet control), inline and lateral structures, junctions and flow splits, mixed-flow regime, critical depth methods, friction slope methods, conveyance subdivision, multiple profiles, boundary conditions.
+   - Columns: supported (`yes`/`partial`/`no`), verification examples, worst residual vs `0.01 ft`, documented exceptions.
+   - Work down the matrix in order of how often engineers use each feature. A row is DONE only when its examples are within `0.01 ft`, or carry a CEO-approved exception with a plan to remove it.
+2. **Phase B (starts only when Phase A is complete):** Push into unsteady flow, using the same matrix approach for HEC-RAS unsteady features.
+3. **Next always comes from the matrix.** Report progress to the Chief as `"X of Y features at parity"`.
+
 ## Current State
 
 - **Main Branch (`main`):** PR #75 (`https://github.com/jlillywh/STREAM-1D/pull/75`) **merged into `main`** at **`e139ae4`** (CEO approved Q `0c03b634cc4f`, `4/4` PR CI green on `16c38b2`; **post-merge `main` CI run `50976595521` confirmed green**) — landing 6 Stage F Wailupe/Beaver/Putah/unsteady improvements (`415c88e`..`52dcf42`), `0` compiler warnings, and `.agy/limits.py da65671 HEAD`: `lowered 133, raised 0`. Earlier merges: PR #74 (`a0cce39`, Stage F01 Bogue Chitto/Napa/Baxter/Beaver/Pine Creek), PR #73 (`d694b19`, Stage G `G01`–`G07`), PR #72 (`f1ca580`, Stages C–E + F01/F03), PR #71 (`bbfd899`, Stages A–B + Audit `H-1`–`H-4` & `M-1`–`M-7`).
