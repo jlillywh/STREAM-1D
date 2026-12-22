@@ -2574,33 +2574,37 @@ fn solve_step_varying_flow_outcome_with_options(
                 continue;
             }
 
-            // Supercritical divergence escape (iter < 10, unbracketed, |de| >= 0.01 ft):
+            // Supercritical divergence escape (iter < 10, unbracketed):
             // when |err| grows to >= 4x the best trial so far with the same sign, HEC-RAS
-            // rejects the diverging secant step: -30% depth from `best_w` when err > 0 (verified
-            // in WAILUPE .203333, .195, 1.09), or halfway between the clamped secant target and
-            // `ws_crit` (preserving secant history) when err < 0 (verified to 0.001 ft in WAILUPE
-            // w0_75/w1_2 .821667* and w1_5 0.89).
+            // rejects the diverging step:
+            // - err > 0: jump downward to 70% of the damped depth above bed (even when |de| < 0.01
+            //   ft, verified to 0.0006 ft in WAILUPE w0_75 P3 RS 1.09* iter 8->9: 103.0806 vs
+            //   103.08, plus .203333, .195).
+            // - err < 0 (requires |de| >= 0.01 ft): halfway between the clamped secant target and
+            //   `ws_crit` (preserving secant history) when iter == 9 or w_sec >= ws_crit, else
+            //   halfway between `best_w` and `ws_crit` (verified to 0.001 ft in WAILUPE w0_75/w1_2
+            //   .821667* and w1_5 0.89).
             if !is_subcritical
                 && iter < 10
                 && (neg_bracket.is_none() || pos_bracket.is_none())
             {
-                if let Some((w_p, err_p)) = prev_trial {
-                    if (err - err_p).abs() >= SECANT_DE_GUARD {
-                        if let Some((best_w, best_err, _)) = best {
-                            if err * best_err > 0.0 && err.abs() >= 4.0 * best_err.abs() {
-                                if err > 0.0 {
-                                    prev_trial = None;
-                                    w = (z2_min + 0.70 * (best_w - z2_min)).max(z2_min + 1e-5);
+                if let Some((best_w, best_err, _)) = best {
+                    if err * best_err > 0.0 && err.abs() >= 4.0 * best_err.abs() {
+                        if err > 0.0 {
+                            prev_trial = None;
+                            let w_damped = w + 0.7 * err;
+                            w = (z2_min + 0.70 * (w_damped - z2_min)).max(z2_min + 1e-5);
+                            continue;
+                        } else if let Some((w_p, err_p)) = prev_trial {
+                            if (err - err_p).abs() >= SECANT_DE_GUARD {
+                                let w_sec = w - err * (w - w_p) / (err - err_p);
+                                if iter == 9 || w_sec >= ws_crit_b {
+                                    let w_clamped = w_sec.clamp(z2_min + 1e-5, ws_crit_b);
+                                    prev_trial = Some((w, err));
+                                    w = 0.5 * (w_clamped + ws_crit_b);
                                 } else {
-                                    let w_sec = w - err * (w - w_p) / (err - err_p);
-                                    if iter == 9 || w_sec >= ws_crit_b {
-                                        let w_clamped = w_sec.clamp(z2_min + 1e-5, ws_crit_b);
-                                        prev_trial = Some((w, err));
-                                        w = 0.5 * (w_clamped + ws_crit_b);
-                                    } else {
-                                        prev_trial = None;
-                                        w = 0.5 * (best_w + ws_crit_b);
-                                    }
+                                    prev_trial = None;
+                                    w = 0.5 * (best_w + ws_crit_b);
                                 }
                                 continue;
                             }
@@ -12261,5 +12265,54 @@ mod tests {
             wsel_ds,
             crit_ds
         );
+    }
+
+    #[test]
+    fn supercritical_4x_positive_divergence_escapes_stalled_phase1_steps() {
+        // Steep trapezoidal reach where Trial 0 starts slightly above the physical supercritical
+        // root (err > 0) and slow 0.7-damped Phase 1 steps (|de| < 0.01 ft) grow to >= 4x best_err.
+        // Mirroring HEC-RAS WAILUPE RS 1.09* iter 8->9, the err > 0 4x divergence escape must fire
+        // even when |de| < 0.01 ft, jumping to 70% of damped depth above bed and converging to
+        // within 0.01 ft of the exact tight-tolerance supercritical root.
+        let make_xs = |station: f64, z: f64| CrossSection {
+            station,
+            x: vec![0.0, 10.0, 20.0, 30.0],
+            y: vec![z + 10.0, z, z, z + 10.0],
+            n_stations: vec![0.0],
+            n_values: vec![0.035],
+            unit_system: UnitSystem::Metric,
+            is_overbank: None,
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let base = SteadyInputs {
+            cross_sections: vec![make_xs(30.0, 1.08), make_xs(15.0, 0.54), make_xs(0.0, 0.0)],
+            flow_rate: 120.0,
+            regime: 1, // supercritical
+            upstream_bc_type: Some(1), // critical depth upstream
+            ..Default::default()
+        };
+        let default_res = solve_steady(&base);
+        let tight_res = solve_steady(&SteadyInputs {
+            std_step_tol: Some(0.0001 * FT_TO_M),
+            ..base
+        });
+        for i in 1..3 {
+            assert!(
+                default_res.wsel[i] < default_res.critical_wsel[i],
+                "idx {i} must remain supercritical ({:.4} < {:.4})",
+                default_res.wsel[i],
+                default_res.critical_wsel[i]
+            );
+            assert!(
+                (default_res.wsel[i] - tight_res.wsel[i]).abs() <= 0.01 * FT_TO_M,
+                "idx {i} default-tol supercritical step ({:.5} m) drifted from tight-tol root ({:.5} m)",
+                default_res.wsel[i],
+                tight_res.wsel[i]
+            );
+        }
     }
 }
