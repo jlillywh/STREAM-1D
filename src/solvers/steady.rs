@@ -2656,22 +2656,13 @@ fn solve_step_varying_flow_outcome_with_options(
                 let dw_prev = w - w_p;
                 let de = err - err_p;
                 let de_min = if iter < 10
-                    || (valid_bracket.is_none() && iter == 10)
+                    || (valid_bracket.is_none() && (iter == 10 || is_subcritical))
                 {
                     SECANT_DE_GUARD
                 } else {
                     1e-7
                 };
                 let mut step = if is_subcritical
-                    && iter >= 10
-                    && valid_bracket.is_none()
-                    && de.abs() < SECANT_DE_GUARD
-                {
-                    // HEC-RAS Phase 2 subcritical probe (iter >= 10, unbracketed, |de| < 0.01 ft;
-                    // verified in WAILUPE.LOG RS 0.09, .322857*, .433333*, and new_w0_68 0.45):
-                    // step to ws_comp +/- 0.10 ft to escape flat-residual stalls.
-                    err + err.signum() * (0.10 * FT_TO_M)
-                } else if is_subcritical
                     && iter >= 11
                     && valid_bracket.is_none()
                     && ws_comp < lower_bound
@@ -2681,10 +2672,21 @@ fn solve_step_varying_flow_outcome_with_options(
                     // wrong-sign secant slope (verified in WAILUPE.LOG RS .433333* I=11 -> 20.55):
                     // step downward toward critical depth instead of bouncing back upward.
                     0.5 * (lower_bound - w)
-                } else if de.abs() >= de_min && dw_prev.abs() >= 1e-9 {
-                    -err * dw_prev / de
                 } else {
-                    0.7 * err
+                    let base = if de.abs() >= de_min && dw_prev.abs() >= 1e-9 {
+                        -err * dw_prev / de
+                    } else {
+                        0.7 * err
+                    };
+                    if is_subcritical && iter >= 10 && valid_bracket.is_none() {
+                        // HEC-RAS Phase 2 subcritical probe (iter >= 10, unbracketed):
+                        // add err.signum() * 0.10 ft to the normal step (0.7*err when
+                        // |de| < 0.01 ft, secant when |de| >= 0.01 ft), verified to <=0.005 ft
+                        // across WAILUPE.LOG RS .595/.6*, .322857*, .433333*, 0.09, and 1.175.
+                        base + err.signum() * (0.10 * FT_TO_M)
+                    } else {
+                        base
+                    }
                 };
                 // If a sign-change bracket is known and the step jumps outside it, bisect.
                 // At the Phase 1 -> Phase 2 handoff (iter == 10 in supercritical), HEC-RAS takes
@@ -12310,6 +12312,58 @@ mod tests {
             assert!(
                 (default_res.wsel[i] - tight_res.wsel[i]).abs() <= 0.01 * FT_TO_M,
                 "idx {i} default-tol supercritical step ({:.5} m) drifted from tight-tol root ({:.5} m)",
+                default_res.wsel[i],
+                tight_res.wsel[i]
+            );
+        }
+    }
+
+    #[test]
+    fn subcritical_phase2_probe_escapes_flat_overbank_stall() {
+        // Compound channel with a wide rough left overbank bench (n=0.12) above a smooth main
+        // channel (n=0.035), where sudden overbank wetting produces a flat residual slope
+        // (|de| < 0.01 ft through Phase 1) and Phase 2 (iter >= 10, unbracketed) adds
+        // +/- 0.10 ft to both 0.7*err and secant steps (WAILUPE.LOG RS .595/.6*, .322857*, 0.09).
+        let make_compound = |station: f64, z: f64| CrossSection {
+            station,
+            x: vec![0.0, 0.0, 120.0, 120.0, 132.0, 132.0],
+            y: vec![z + 8.0, z + 2.4, z + 2.4, z, z, z + 8.0],
+            n_stations: vec![0.0, 120.0],
+            n_values: vec![0.12, 0.035],
+            unit_system: UnitSystem::Metric,
+            is_overbank: Some(vec![true, true, false, false, false, false]),
+            blocked_obstructions: None,
+            coeff_contraction: Some(0.1),
+            coeff_expansion: Some(0.3),
+            ineffective_flow_areas: None,
+            guide_banks: None,
+        };
+        let base = SteadyInputs {
+            cross_sections: vec![
+                make_compound(30.0, 0.30),
+                make_compound(15.0, 0.15),
+                make_compound(0.0, 0.0),
+            ],
+            flow_rate: 95.0,
+            regime: 0, // subcritical
+            downstream_wsel: Some(2.65),
+            ..Default::default()
+        };
+        let default_res = solve_steady(&base);
+        let tight_res = solve_steady(&SteadyInputs {
+            std_step_tol: Some(0.0001 * FT_TO_M),
+            ..base
+        });
+        for i in 0..3 {
+            assert!(
+                default_res.wsel[i] > default_res.critical_wsel[i],
+                "idx {i} must remain subcritical ({:.4} > {:.4})",
+                default_res.wsel[i],
+                default_res.critical_wsel[i]
+            );
+            assert!(
+                (default_res.wsel[i] - tight_res.wsel[i]).abs() <= 0.01 * FT_TO_M,
+                "idx {i} default-tol subcritical step ({:.5} m) drifted from tight-tol root ({:.5} m)",
                 default_res.wsel[i],
                 tight_res.wsel[i]
             );
